@@ -3,11 +3,11 @@ use std::sync::RwLock;
 
 use crate::json::Json;
 use crate::model::{
-    Anchor, CaptureStatus, DEFAULT_BROWSER_LLM_MODEL, DEFAULT_LOCAL_LLM_ENDPOINT, Fingerprint,
-    Floorplan, HeatmapGrid, HistoryPoint, InferredWall, LayerSummary, LinkState, MeshNode,
-    MotionEvent, Point2D, ProposedWall, RoomStatus, SignalFrame, SimulatorState, TelemetrySnapshot,
-    TrackedSignal, TrackedTarget, WallInferenceConfig, WallInferenceStatus,
-    is_allowed_browser_llm_model, now_ms,
+    Anchor, CaptureStatus, DEFAULT_BROWSER_LLM_MODEL, DEFAULT_LOCAL_LLM_ENDPOINT,
+    DensePoseProfile, Fingerprint, Floorplan, HeatmapGrid, HistoryPoint, InferredWall,
+    LayerSummary, LinkState, MeshNode, MotionEvent, Point2D, ProposedWall, RoomStatus,
+    SignalFrame, SimulatorState, TelemetrySnapshot, TrackedSignal, TrackedTarget,
+    WallInferenceConfig, WallInferenceStatus, is_allowed_browser_llm_model, now_ms,
 };
 use crate::rfmath::{
     band_from_freq_channel, band_tx_power_1m, clamp, dist, estimate_distance_m, find_room,
@@ -126,6 +126,388 @@ const MAX_FLOORPLAN_ANCHORS: usize = 128;
 const MAX_FLOORPLAN_FINGERPRINTS: usize = 512;
 const MAX_FINGERPRINT_SIGNALS: usize = 64;
 const MAX_MESH_OVERRIDES: usize = 128;
+
+// RF DensePose-inspired person Re-ID parameters
+const DENSEPOSE_DIM: usize = 12;
+const DENSEPOSE_PARTS: usize = 6;
+const DENSEPOSE_CSI_STRONG_SIM: f64 = 0.86;
+const DENSEPOSE_SPATIAL_MIN_SIM: f64 = 0.60;
+const DENSEPOSE_CROSSING_FREEZE_M: f64 = 1.6;
+
+#[derive(Debug, Clone)]
+struct DensePoseObs {
+    valid: bool,
+    has_csi: bool,
+    embedding: [f64; DENSEPOSE_DIM],
+    body_parts: [f64; DENSEPOSE_PARTS],
+    shadow_db: f64,
+    gait_hz: f64,
+    height_est_m: f64,
+}
+
+impl DensePoseObs {
+    fn empty() -> Self {
+        Self {
+            valid: false,
+            has_csi: false,
+            embedding: [0.0; DENSEPOSE_DIM],
+            body_parts: [1.0 / 6.0; DENSEPOSE_PARTS],
+            shadow_db: 0.0,
+            gait_hz: 0.0,
+            height_est_m: 1.70,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DensePoseState {
+    signature_id: String,
+    has_csi: bool,
+    obs_count: u32,
+    ema_embedding: [f64; DENSEPOSE_DIM],
+    ema_parts: [f64; DENSEPOSE_PARTS],
+    shadow_db: f64,
+    gait_hz: f64,
+    height_est_m: f64,
+    reid_confidence: f64,
+    reid_matches: u32,
+    sig_locked: bool,
+    last_reid_event_ms: i64,
+}
+
+impl DensePoseState {
+    fn default_for_id(target_id: &str) -> Self {
+        Self {
+            signature_id: compute_signature_id(target_id, &[0.0; DENSEPOSE_DIM], false),
+            has_csi: false,
+            obs_count: 0,
+            ema_embedding: [0.0; DENSEPOSE_DIM],
+            ema_parts: [1.0 / 6.0; DENSEPOSE_PARTS],
+            shadow_db: 0.0,
+            gait_hz: 0.0,
+            height_est_m: 1.70,
+            reid_confidence: 0.0,
+            reid_matches: 0,
+            sig_locked: false,
+            last_reid_event_ms: 0,
+        }
+    }
+
+    fn from_obs(target_id: &str, obs: &DensePoseObs) -> Self {
+        if !obs.valid {
+            return Self::default_for_id(target_id);
+        }
+        Self {
+            signature_id: compute_signature_id(target_id, &obs.embedding, obs.has_csi),
+            has_csi: obs.has_csi,
+            obs_count: 1,
+            ema_embedding: obs.embedding,
+            ema_parts: obs.body_parts,
+            shadow_db: obs.shadow_db,
+            gait_hz: obs.gait_hz,
+            height_est_m: obs.height_est_m,
+            reid_confidence: if obs.has_csi { 0.86 } else { 0.72 },
+            reid_matches: 0,
+            sig_locked: false,
+            last_reid_event_ms: 0,
+        }
+    }
+
+    fn update(&mut self, target_id: &str, obs: &DensePoseObs, similarity: f64, frozen: bool) {
+        if !obs.valid {
+            return;
+        }
+        self.obs_count = self.obs_count.saturating_add(1);
+        if obs.has_csi && !self.has_csi {
+            // Upgrade from RSSI-only fallback to full CSI DensePose signature.
+            self.has_csi = true;
+            self.ema_embedding = obs.embedding;
+            self.ema_parts = obs.body_parts;
+            self.shadow_db = obs.shadow_db;
+            self.gait_hz = obs.gait_hz;
+            self.height_est_m = obs.height_est_m;
+            self.reid_confidence = clamp(similarity.max(0.84), 0.0, 1.0);
+            self.signature_id = compute_signature_id(target_id, &self.ema_embedding, true);
+            self.sig_locked = false;
+            return;
+        }
+
+        let alpha = if frozen {
+            0.03
+        } else if self.obs_count <= 3 {
+            0.42
+        } else {
+            0.18
+        };
+        for i in 0..DENSEPOSE_DIM {
+            self.ema_embedding[i] = (1.0 - alpha) * self.ema_embedding[i] + alpha * obs.embedding[i];
+        }
+        normalize_vec12(&mut self.ema_embedding);
+
+        let mut part_sum = 0.0;
+        for b in 0..DENSEPOSE_PARTS {
+            self.ema_parts[b] = (1.0 - alpha) * self.ema_parts[b] + alpha * obs.body_parts[b];
+            part_sum += self.ema_parts[b];
+        }
+        if part_sum > 1e-6 {
+            for b in 0..DENSEPOSE_PARTS {
+                self.ema_parts[b] /= part_sum;
+            }
+        }
+        self.shadow_db = (1.0 - alpha) * self.shadow_db + alpha * obs.shadow_db;
+        self.gait_hz = (1.0 - alpha) * self.gait_hz + alpha * obs.gait_hz;
+        self.height_est_m = clamp(
+            (1.0 - alpha) * self.height_est_m + alpha * obs.height_est_m,
+            1.48,
+            2.02,
+        );
+        if similarity.is_finite() && similarity > 0.0 {
+            self.reid_confidence = clamp(0.55 * self.reid_confidence + 0.45 * similarity, 0.0, 1.0);
+        }
+        if !self.sig_locked && self.obs_count >= 3 {
+            self.signature_id = compute_signature_id(target_id, &self.ema_embedding, self.has_csi);
+            self.sig_locked = true;
+        }
+    }
+
+    fn to_profile(&self, active: bool, speed_mps: f64) -> DensePoseProfile {
+        let mode = if self.has_csi {
+            "csi_densepose"
+        } else {
+            "rssi_gait_profile"
+        };
+        let posture = if !active {
+            "stationary"
+        } else if speed_mps >= 1.95 {
+            "running"
+        } else if speed_mps >= 0.28 {
+            "walking"
+        } else if self.has_csi
+            && self.shadow_db > 1.2
+            && (self.ema_parts[0] + self.ema_parts[1]) < 0.34
+        {
+            "crouching"
+        } else {
+            "standing"
+        };
+        let mut parts = [0.0; DENSEPOSE_PARTS];
+        for b in 0..DENSEPOSE_PARTS {
+            parts[b] = round3(clamp(self.ema_parts[b], 0.0, 1.0));
+        }
+        let emb: Vec<f64> = self.ema_embedding.iter().map(|&v| round3(v)).collect();
+        DensePoseProfile {
+            signature_id: self.signature_id.clone(),
+            mode: mode.to_string(),
+            posture: posture.to_string(),
+            reid_confidence: round2(clamp(self.reid_confidence, 0.0, 1.0)),
+            reid_matches: self.reid_matches,
+            height_est_m: round2(clamp(self.height_est_m, 1.48, 2.02)),
+            gait_hz: round2(clamp(self.gait_hz, 0.0, 3.5)),
+            body_parts: parts,
+            embedding: emb,
+        }
+    }
+}
+
+fn normalize_vec12(v: &mut [f64; DENSEPOSE_DIM]) {
+    let mut sq = 0.0;
+    for &x in v.iter() {
+        if x.is_finite() {
+            sq += x * x;
+        }
+    }
+    let norm = sq.sqrt();
+    if norm > 1e-9 && norm.is_finite() {
+        for x in v.iter_mut() {
+            *x = if x.is_finite() { *x / norm } else { 0.0 };
+        }
+    } else {
+        for x in v.iter_mut() {
+            *x = 0.0;
+        }
+    }
+}
+
+fn cosine_sim12(a: &[f64; DENSEPOSE_DIM], b: &[f64; DENSEPOSE_DIM]) -> f64 {
+    let mut dot = 0.0;
+    let mut na = 0.0;
+    let mut nb = 0.0;
+    for i in 0..DENSEPOSE_DIM {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = (na * nb).sqrt();
+    if denom <= 1e-9 || !denom.is_finite() {
+        return 0.0;
+    }
+    clamp(dot / denom, 0.0, 1.0)
+}
+
+fn compute_signature_id(seed_id: &str, emb: &[f64; DENSEPOSE_DIM], has_csi: bool) -> String {
+    let mut has_energy = false;
+    let mut h: u64 = 14695981039346656037;
+    let mode_byte = if has_csi { b'C' } else { b'R' };
+    h ^= mode_byte as u64;
+    h = h.wrapping_mul(1099511628211);
+    for &x in emb.iter() {
+        if x.abs() > 1e-4 {
+            has_energy = true;
+        }
+        let q = clamp(x * 12.0, -16.0, 16.0).round() as i32;
+        h ^= (q as u32) as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    if !has_energy {
+        h = stable_hash(seed_id);
+    }
+    format!("dp-{:08x}", (h & 0xffff_ffff) as u32)
+}
+
+fn estimate_rssi_cadence_hz(window: &[f64], sample_rate_hz: f64) -> f64 {
+    if window.len() < 4 {
+        return 0.0;
+    }
+    let mean = window.iter().sum::<f64>() / window.len() as f64;
+    let mut state: i8 = 0;
+    let mut transitions = 0usize;
+    for &v in window {
+        let diff = v - mean;
+        if diff >= 0.32 {
+            if state == -1 {
+                transitions += 1;
+            }
+            state = 1;
+        } else if diff <= -0.32 {
+            if state == 1 {
+                transitions += 1;
+            }
+            state = -1;
+        }
+    }
+    let dur_s = (window.len() - 1) as f64 / clamp(sample_rate_hz, 1.0, 30.0);
+    if dur_s <= 1e-4 {
+        return 0.0;
+    }
+    clamp((transitions as f64 * 0.5) / dur_s, 0.0, 3.5)
+}
+
+/// Solves exact maximum-cardinality, minimum-total-cost assignment for small bipartite graphs
+/// (active targets <= 3, resting gallery <= 8, candidate peaks <= 3).
+fn solve_optimal_assignment(costs: &[Vec<Option<f64>>]) -> Vec<Option<usize>> {
+    let rows = costs.len();
+    if rows == 0 {
+        return Vec::new();
+    }
+    let cols = costs[0].len();
+    if cols == 0 {
+        return vec![None; rows];
+    }
+
+    // Iterate over the smaller dimension so recursion depth is bounded by min(rows, cols) <= 3.
+    if rows <= cols {
+        let mut best_match = vec![None; rows];
+        let mut best_count = 0usize;
+        let mut best_cost = f64::INFINITY;
+        let mut cur = vec![None; rows];
+        let mut used_col = vec![false; cols];
+
+        fn dfs_rows(
+            r: usize,
+            rows: usize,
+            cols: usize,
+            costs: &[Vec<Option<f64>>],
+            used_col: &mut [bool],
+            cur: &mut [Option<usize>],
+            matched: usize,
+            cost_sum: f64,
+            best_count: &mut usize,
+            best_cost: &mut f64,
+            best_match: &mut [Option<usize>],
+        ) {
+            if matched + (rows - r) < *best_count {
+                return;
+            }
+            if r == rows {
+                if matched > *best_count || (matched == *best_count && cost_sum + 1e-9 < *best_cost)
+                {
+                    *best_count = matched;
+                    *best_cost = cost_sum;
+                    best_match.copy_from_slice(cur);
+                }
+                return;
+            }
+            for c in 0..cols {
+                if !used_col[c] {
+                    if let Some(edge_cost) = costs[r][c] {
+                        used_col[c] = true;
+                        cur[r] = Some(c);
+                        dfs_rows(
+                            r + 1,
+                            rows,
+                            cols,
+                            costs,
+                            used_col,
+                            cur,
+                            matched + 1,
+                            cost_sum + edge_cost,
+                            best_count,
+                            best_cost,
+                            best_match,
+                        );
+                        cur[r] = None;
+                        used_col[c] = false;
+                    }
+                }
+            }
+            // Also consider leaving row r unmatched.
+            dfs_rows(
+                r + 1,
+                rows,
+                cols,
+                costs,
+                used_col,
+                cur,
+                matched,
+                cost_sum,
+                best_count,
+                best_cost,
+                best_match,
+            );
+        }
+
+        dfs_rows(
+            0,
+            rows,
+            cols,
+            costs,
+            &mut used_col,
+            &mut cur,
+            0,
+            0.0,
+            &mut best_count,
+            &mut best_cost,
+            &mut best_match,
+        );
+        best_match
+    } else {
+        // Transpose: search over columns (cols < rows) and map back to row -> Option<col>.
+        let mut t_costs = vec![vec![None; rows]; cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                t_costs[c][r] = costs[r][c];
+            }
+        }
+        let col_to_row = solve_optimal_assignment(&t_costs);
+        let mut row_to_col = vec![None; rows];
+        for (c, maybe_r) in col_to_row.into_iter().enumerate() {
+            if let Some(r) = maybe_r {
+                row_to_col[r] = Some(c);
+            }
+        }
+        row_to_col
+    }
+}
 
 fn sanitize_hex_color(raw: &str, fallback: &str) -> String {
     let s = raw.trim();
@@ -368,6 +750,7 @@ struct TargetState {
     trail: Vec<Point2D>,
     last_update_ms: i64,
     missed: i32,
+    densepose: DensePoseState,
 }
 
 struct FadedTrail {
@@ -380,6 +763,7 @@ struct FadedTrail {
     method: String,
     last_seen_ms: i64,
     trail: Vec<Point2D>,
+    densepose: DensePoseState,
 }
 
 #[derive(Clone)]
@@ -1568,6 +1952,8 @@ impl Mapper {
                     .copied()
                     .filter(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff)
                     .collect();
+                let speed_mps = round2(tg.tracker.vx.hypot(tg.tracker.vy));
+                let dp_profile = Some(tg.densepose.to_profile(true, speed_mps));
                 TrackedTarget {
                     id: tg.id.clone(),
                     label: tg.label.clone(),
@@ -1578,12 +1964,13 @@ impl Mapper {
                     layer: tlayer,
                     vx: round2(tg.tracker.vx),
                     vy: round2(tg.tracker.vy),
-                    speed_mps: round2(tg.tracker.vx.hypot(tg.tracker.vy)),
+                    speed_mps,
                     confidence: round2(tg.confidence),
                     room_id,
                     room_name,
                     method: tg.method.clone(),
                     trail: visible_trail,
+                    densepose: dp_profile,
                 }
             })
             .collect();
@@ -1599,6 +1986,7 @@ impl Mapper {
             if valid_pts.len() < 2 {
                 continue;
             }
+            let dp_profile = Some(ft.densepose.to_profile(false, 0.0));
             targets.push(TrackedTarget {
                 id: ft.id.clone(),
                 label: ft.label.clone(),
@@ -1615,6 +2003,7 @@ impl Mapper {
                 room_name: String::new(),
                 method: ft.method.clone(),
                 trail: valid_pts,
+                densepose: dp_profile,
             });
         }
 
@@ -2657,9 +3046,175 @@ impl MapperInner {
         (self.trail_retention_min() as i64) * 60 * 1000
     }
 
+    fn estimated_sample_rate_hz(&self) -> f64 {
+        if self.frame_timestamps_ms.len() >= 2 {
+            let span_s = (*self.frame_timestamps_ms.last().unwrap()
+                - *self.frame_timestamps_ms.first().unwrap()) as f64
+                / 1000.0;
+            if span_s > 0.1 {
+                return clamp((self.frame_timestamps_ms.len() - 1) as f64 / span_s, 1.0, 30.0);
+            }
+        }
+        7.5
+    }
+
+    fn extract_densepose_observation(
+        &self,
+        px: f64,
+        py: f64,
+        links: &[LinkState],
+    ) -> DensePoseObs {
+        let mut weighted: Vec<(f64, &SignalTracker)> = Vec::new();
+        let mut closest_fallback: Option<(f64, &SignalTracker)> = None;
+
+        for lk in links {
+            if lk.kind == "backhaul" {
+                continue;
+            }
+            let Some(st) = self.find_signal_for_link(&lk.key) else {
+                continue;
+            };
+            let ex = fresnel_excess_path(lk.x1, lk.y1, lk.x2, lk.y2, px, py);
+            let w = (-ex / 0.55).exp() * (0.12 + lk.motion_score);
+            if w > 0.025 {
+                weighted.push((w, st));
+            }
+            match closest_fallback {
+                None => closest_fallback = Some((ex, st)),
+                Some((best_ex, _)) if ex < best_ex => closest_fallback = Some((ex, st)),
+                _ => {}
+            }
+        }
+        if weighted.is_empty() {
+            if let Some((_, st)) = closest_fallback {
+                weighted.push((0.25, st));
+            } else {
+                return DensePoseObs::empty();
+            }
+        }
+
+        let fps = self.estimated_sample_rate_hz();
+
+        let mut w_sum = 0.0;
+        let mut shadow_sum = 0.0;
+        let mut disp_sum = 0.0;
+        let mut csi_e_sum = 0.0;
+        let mut cad_sum = 0.0;
+        let mut csi_bands = [0.0_f64; DENSEPOSE_PARTS];
+        let mut csi_w_sum = 0.0;
+
+        for (w, st) in weighted {
+            w_sum += w;
+            shadow_sum += w * st.delta_db;
+            disp_sum += w * st.std_dev;
+            csi_e_sum += w * st.csi_energy;
+            cad_sum += w * estimate_rssi_cadence_hz(&st.window, fps);
+
+            if st.last_csi.len() >= DENSEPOSE_PARTS && st.baseline_csi.len() == st.last_csi.len() {
+                let n = st.last_csi.len();
+                let mut band_acc = [0.0_f64; DENSEPOSE_PARTS];
+                let mut band_cnt = [0usize; DENSEPOSE_PARTS];
+                for k in 0..n {
+                    let b = (k * DENSEPOSE_PARTS) / n;
+                    let rel = (st.last_csi[k] - st.baseline_csi[k]).abs()
+                        / (st.baseline_csi[k].abs() + 4.0);
+                    if rel.is_finite() {
+                        band_acc[b] += rel;
+                        band_cnt[b] += 1;
+                    }
+                }
+                for b in 0..DENSEPOSE_PARTS {
+                    if band_cnt[b] > 0 {
+                        csi_bands[b] += w * (band_acc[b] / band_cnt[b] as f64);
+                    }
+                }
+                csi_w_sum += w;
+            }
+        }
+        if w_sum <= 1e-9 {
+            return DensePoseObs::empty();
+        }
+
+        let shadow_db = shadow_sum / w_sum;
+        let disp_db = disp_sum / w_sum;
+        let csi_e = csi_e_sum / w_sum;
+        let gait_hz = clamp(cad_sum / w_sum, 0.0, 3.5);
+
+        let has_csi = csi_w_sum > 1e-6;
+        let mut body_parts = [1.0 / 6.0; DENSEPOSE_PARTS];
+        let height_est_m;
+
+        if has_csi {
+            let mut b_tot = 0.0;
+            for b in 0..DENSEPOSE_PARTS {
+                csi_bands[b] /= csi_w_sum;
+                b_tot += csi_bands[b];
+            }
+            if b_tot > 1e-6 {
+                for b in 0..DENSEPOSE_PARTS {
+                    body_parts[b] = csi_bands[b] / b_tot;
+                }
+            }
+            height_est_m = clamp(
+                1.52
+                    + 0.34 * clamp(shadow_db / 9.0, 0.0, 1.0)
+                    + 0.30 * (body_parts[0] + body_parts[1] - 0.32),
+                1.48,
+                2.02,
+            );
+        } else {
+            let shadow_norm = clamp(shadow_db / 7.5, 0.0, 1.0);
+            let disp_norm = clamp(disp_db / 3.0, 0.0, 1.0);
+            let cad_norm = clamp(gait_hz / 2.2, 0.0, 1.0);
+            let raw = [
+                0.14 + 0.10 * shadow_norm,
+                0.30 + 0.16 * shadow_norm,
+                0.11 + 0.08 * disp_norm,
+                0.11 + 0.08 * disp_norm,
+                0.17 + 0.10 * cad_norm,
+                0.17 + 0.10 * cad_norm,
+            ];
+            let sum: f64 = raw.iter().sum();
+            for b in 0..DENSEPOSE_PARTS {
+                body_parts[b] = raw[b] / sum;
+            }
+            height_est_m = clamp(1.58 + 0.32 * clamp(shadow_db / 8.0, 0.0, 1.0), 1.52, 1.96);
+        }
+
+        let mut emb = [0.0_f64; DENSEPOSE_DIM];
+        for b in 0..DENSEPOSE_PARTS {
+            emb[b] = body_parts[b] * 2.4;
+        }
+        emb[6] = clamp(shadow_db / 10.0, 0.0, 1.2) * 0.75;
+        emb[7] = clamp(disp_db / 4.0, 0.0, 1.2) * 0.55;
+        emb[8] = clamp(gait_hz / 2.5, 0.0, 1.2) * 0.65;
+        emb[9] = clamp(
+            ((body_parts[0] + body_parts[1]) / (body_parts[4] + body_parts[5] + 0.05)) * 0.35,
+            0.0,
+            1.2,
+        );
+        emb[10] = clamp(
+            ((body_parts[2] + body_parts[3]) / (body_parts[0] + body_parts[1] + 0.05)) * 0.45,
+            0.0,
+            1.2,
+        );
+        emb[11] = clamp(csi_e * 0.65, 0.0, 0.8);
+        normalize_vec12(&mut emb);
+
+        DensePoseObs {
+            valid: true,
+            has_csi,
+            embedding: emb,
+            body_parts,
+            shadow_db,
+            gait_hz,
+            height_est_m,
+        }
+    }
+
     fn update_targets(&mut self, now_ms: i64, dt: f64, links: &[LinkState]) {
         let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
-        let mut peaks: Vec<(f64, f64, f64, &'static str)> = Vec::new();
+        let mut peaks: Vec<(f64, f64, f64, &'static str, DensePoseObs)> = Vec::new();
 
         if !links.is_empty() {
             let cols = self.motion_grid.cols;
@@ -2708,23 +3263,25 @@ impl MapperInner {
                     cx = wx / w_sum;
                     cy = wy / w_sum;
                 }
-                peaks.push((cx, cy, clamp(val, 0.25, 0.98), "rti"));
+                let obs = self.extract_densepose_observation(cx, cy, links);
+                peaks.push((cx, cy, clamp(val, 0.25, 0.98), "rti", obs));
             }
         }
 
         if peaks.is_empty() {
             if let Some((x, y, conf)) = self.localize_by_knn(now_ms) {
-                peaks.push((x, y, conf, "knn"));
+                let obs = self.extract_densepose_observation(x, y, links);
+                peaks.push((x, y, conf, "knn", obs));
             } else if links.iter().filter(|l| l.kind != "backhaul").count() < 2 {
                 if let Some((x, y, conf)) = self.localize_by_trilateration(now_ms) {
-                    peaks.push((x, y, conf, "trilateration"));
+                    let obs = self.extract_densepose_observation(x, y, links);
+                    peaks.push((x, y, conf, "trilateration", obs));
                 }
             }
         }
 
         // Prune expired points beyond the configured visible trail window (1-60m, default 10m),
-        // while retaining resting target identities across long stationary periods so
-        // resumed movement keeps the original target instead of spawning a new one.
+        // while retaining resting target identities and DensePose embeddings across long pauses.
         let trail_cutoff = now_ms - self.trail_retention_ms();
         let identity_cutoff = now_ms - TARGET_IDENTITY_RETENTION_MS;
         for ft in &mut self.faded_trails {
@@ -2735,28 +3292,59 @@ impl MapperInner {
                 || (ft.last_seen_ms > 0 && ft.last_seen_ms >= identity_cutoff)
         });
 
+        let mut old_targets = std::mem::take(&mut self.targets);
         let mut used_peak = vec![false; peaks.len()];
-        let mut alive = Vec::new();
-        let mut newly_faded: Vec<FadedTrail> = Vec::new();
-        for mut tg in std::mem::take(&mut self.targets) {
-            // Keep only trail points within the 10-minute retention window.
-            tg.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
 
-            let mut best_idx = None;
-            let mut best_dist = 3.8;
+        // Joint spatial (velocity-predicted) + DensePose cosine optimal assignment.
+        let mut cost_matrix: Vec<Vec<Option<f64>>> = vec![vec![None; peaks.len()]; old_targets.len()];
+        let mut sim_matrix: Vec<Vec<f64>> = vec![vec![0.0; peaks.len()]; old_targets.len()];
+        let pred_dt = clamp(dt, 0.05, 0.65);
+
+        for (ti, tg) in old_targets.iter().enumerate() {
+            let pred_x = tg.tracker.x + clamp(tg.tracker.vx * pred_dt, -1.2, 1.2);
+            let pred_y = tg.tracker.y + clamp(tg.tracker.vy * pred_dt, -1.2, 1.2);
             for (pi, pk) in peaks.iter().enumerate() {
-                if used_peak[pi] {
+                let d_curr = dist(tg.tracker.x, tg.tracker.y, pk.0, pk.1);
+                let d_pred = dist(pred_x, pred_y, pk.0, pk.1);
+                if d_curr >= 3.8 && d_pred >= 3.8 {
                     continue;
                 }
-                let d = dist(tg.tracker.x, tg.tracker.y, pk.0, pk.1);
-                if d < best_dist {
-                    best_dist = d;
-                    best_idx = Some(pi);
+                let d_eff = 0.65 * d_pred + 0.35 * d_curr;
+                let mut cost = d_eff / 3.8;
+                let mut sim = 0.0;
+                if tg.densepose.obs_count >= 2 && pk.4.valid {
+                    sim = cosine_sim12(&tg.densepose.ema_embedding, &pk.4.embedding);
+                    let bio_w = if tg.densepose.has_csi && pk.4.has_csi {
+                        2.4
+                    } else {
+                        1.1
+                    };
+                    cost += bio_w * (1.0 - sim);
                 }
+                sim_matrix[ti][pi] = sim;
+                cost_matrix[ti][pi] = Some(cost);
             }
-            if let Some(pi) = best_idx {
-                let pk = peaks[pi];
+        }
+        let assignments = solve_optimal_assignment(&cost_matrix);
+
+        // Precompute proximity to peer active targets so crossing Fresnel zones do not blend signatures.
+        let peer_positions: Vec<(f64, f64)> = old_targets
+            .iter()
+            .map(|t| (t.tracker.x, t.tracker.y))
+            .collect();
+
+        let mut alive = Vec::new();
+        let mut newly_faded: Vec<FadedTrail> = Vec::new();
+        for (ti, mut tg) in old_targets.drain(..).enumerate() {
+            tg.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
+
+            if let Some(pi) = assignments.get(ti).copied().flatten() {
                 used_peak[pi] = true;
+                let pk = &peaks[pi];
+                let sim = sim_matrix[ti][pi];
+                let near_peer = peer_positions.iter().enumerate().any(|(oi, &(ox, oy))| {
+                    oi != ti && dist(pk.0, pk.1, ox, oy) < DENSEPOSE_CROSSING_FREEZE_M
+                });
                 tg.prev_vx = tg.tracker.vx;
                 tg.prev_vy = tg.tracker.vy;
                 tg.tracker.update(pk.0, pk.1, dt);
@@ -2764,6 +3352,7 @@ impl MapperInner {
                 tg.method = pk.3.to_string();
                 tg.last_update_ms = now_ms;
                 tg.missed = 0;
+                tg.densepose.update(&tg.id, &pk.4, sim, near_peer);
                 let pt = Point2D {
                     x: round2(tg.tracker.x),
                     y: round2(tg.tracker.y),
@@ -2785,7 +3374,7 @@ impl MapperInner {
                 if tg.missed < 7 && now_ms - tg.last_update_ms < 1400 {
                     alive.push(tg);
                 } else if !tg.trail.is_empty() {
-                    // Archive stationary target: visible trail persists 10m, identity persists for re-acquisition.
+                    // Archive stationary target: visible trail persists per setting, DensePose identity persists 24h.
                     let (tz, tlayer) = self.estimate_target_elevation(tg.tracker.x, tg.tracker.y);
                     newly_faded.push(FadedTrail {
                         id: tg.id,
@@ -2797,6 +3386,7 @@ impl MapperInner {
                         method: tg.method,
                         last_seen_ms: tg.last_update_ms.max(now_ms),
                         trail: tg.trail,
+                        densepose: tg.densepose,
                     });
                 }
             }
@@ -2810,38 +3400,26 @@ impl MapperInner {
             }
         }
 
-        // Re-acquire stationary/archived targets before minting any new target ID so a target
-        // that stops moving for a long period and starts again keeps its original identity.
+        // Re-acquire stationary/archived people via joint spatial + DensePose biometric matching
+        // before minting any new person ID.
         let was_room_calm = self.targets.is_empty();
-        // Pass 1: spatial re-acquisition within TARGET_REACQUIRE_GATE_M across all unmatched peaks.
-        for (pi, pk) in peaks.iter().enumerate() {
-            if used_peak[pi] || self.targets.len() >= 3 {
-                continue;
-            }
-            if let Some(fi) = self.find_reacquirable_resting_target(pk.0, pk.1, false) {
-                used_peak[pi] = true;
-                self.reactivate_resting_target(fi, *pk, now_ms, trail_cutoff);
-            }
+        self.reacquire_resting_targets(&peaks, &mut used_peak, false, now_ms, trail_cutoff);
+        if was_room_calm {
+            self.reacquire_resting_targets(&peaks, &mut used_peak, true, now_ms, trail_cutoff);
         }
-        // Pass 2: if the room was completely calm (0 active targets), resume the closest resting
-        // target even if the first detected wakeup peak shifted across the room after a long pause;
-        // otherwise spawn a new target for genuinely concurrent entrants.
+
+        // Spawn genuinely new people for any remaining unmatched peaks.
         for (pi, pk) in peaks.iter().enumerate() {
             if used_peak[pi] || self.targets.len() >= 3 {
                 continue;
-            }
-            if was_room_calm {
-                if let Some(fi) = self.find_reacquirable_resting_target(pk.0, pk.1, true) {
-                    used_peak[pi] = true;
-                    self.reactivate_resting_target(fi, *pk, now_ms, trail_cutoff);
-                    continue;
-                }
             }
             used_peak[pi] = true;
             self.next_target_seq += 1;
             let seq = self.next_target_seq;
+            let id = format!("target-{seq}");
+            let dp = DensePoseState::from_obs(&id, &pk.4);
             self.targets.push(TargetState {
-                id: format!("target-{seq}"),
+                id,
                 label: format!("Person {seq}"),
                 tracker: Tracker2D::new(pk.0, pk.1),
                 prev_vx: 0.0,
@@ -2851,87 +3429,162 @@ impl MapperInner {
                 trail: vec![Point2D { x: round2(pk.0), y: round2(pk.1), ts_ms: now_ms }],
                 last_update_ms: now_ms,
                 missed: 0,
+                densepose: dp,
             });
         }
     }
 
-    fn reactivate_resting_target(
+    fn reacquire_resting_targets(
         &mut self,
-        faded_idx: usize,
-        pk: (f64, f64, f64, &'static str),
+        peaks: &[(f64, f64, f64, &'static str, DensePoseObs)],
+        used_peak: &mut [bool],
+        allow_any_distance: bool,
         now_ms: i64,
         trail_cutoff: i64,
     ) {
-        let mut ft = self.faded_trails.remove(faded_idx);
-        ft.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
-        let pt = Point2D {
-            x: round2(pk.0),
-            y: round2(pk.1),
-            ts_ms: now_ms,
-        };
-        if ft
-            .trail
-            .last()
-            .map(|last| dist(last.x, last.y, pt.x, pt.y) >= 0.05 || now_ms - last.ts_ms >= 500)
-            .unwrap_or(true)
-        {
-            ft.trail.push(pt);
-            thin_trail(&mut ft.trail, MAX_TRAIL_POINTS);
+        let capacity = 3usize.saturating_sub(self.targets.len());
+        if capacity == 0 || self.faded_trails.is_empty() {
+            return;
         }
-        self.targets.push(TargetState {
-            id: ft.id,
-            label: ft.label,
-            tracker: Tracker2D::new(pk.0, pk.1),
-            prev_vx: 0.0,
-            prev_vy: 0.0,
-            confidence: pk.2,
-            method: pk.3.to_string(),
-            trail: ft.trail,
-            last_update_ms: now_ms,
-            missed: 0,
-        });
-    }
+        let unmatched_peaks: Vec<usize> = (0..peaks.len()).filter(|&pi| !used_peak[pi]).collect();
+        if unmatched_peaks.is_empty() {
+            return;
+        }
+        let eligible_faded: Vec<usize> = (0..self.faded_trails.len())
+            .filter(|&fi| !self.targets.iter().any(|t| t.id == self.faded_trails[fi].id))
+            .collect();
+        if eligible_faded.is_empty() {
+            return;
+        }
 
-    fn find_reacquirable_resting_target(
-        &self,
-        px: f64,
-        py: f64,
-        allow_any_distance: bool,
-    ) -> Option<usize> {
-        let mut best_spatial: Option<(usize, f64, i64)> = None;
-        let mut best_any: Option<(usize, f64, i64)> = None;
-        for (i, ft) in self.faded_trails.iter().enumerate() {
-            if self.targets.iter().any(|t| t.id == ft.id) {
-                continue;
-            }
-            let d = dist(ft.x, ft.y, px, py);
-            let ts = ft.last_seen_ms;
-            if d <= TARGET_REACQUIRE_GATE_M {
-                let better = match best_spatial {
-                    None => true,
-                    Some((_, bd, bts)) => d + 0.15 < bd || ((d - bd).abs() <= 0.15 && ts > bts),
+        let max_room_d = self.floorplan.width_m.hypot(self.floorplan.height_m).max(6.0);
+        let mut costs: Vec<Vec<Option<f64>>> =
+            vec![vec![None; unmatched_peaks.len()]; eligible_faded.len()];
+        let mut sims: Vec<Vec<f64>> = vec![vec![0.0; unmatched_peaks.len()]; eligible_faded.len()];
+
+        for (ri, &fi) in eligible_faded.iter().enumerate() {
+            let ft = &self.faded_trails[fi];
+            for (ci, &pi) in unmatched_peaks.iter().enumerate() {
+                let pk = &peaks[pi];
+                let d = dist(ft.x, ft.y, pk.0, pk.1);
+                let bio_ready = ft.densepose.obs_count >= 2 && pk.4.valid;
+                let sim = if bio_ready {
+                    cosine_sim12(&ft.densepose.ema_embedding, &pk.4.embedding)
+                } else {
+                    0.0
                 };
-                if better {
-                    best_spatial = Some((i, d, ts));
-                }
-            }
-            if allow_any_distance {
-                let better_any = match best_any {
-                    None => true,
-                    Some((_, bd, bts)) => d + 0.5 < bd || ((d - bd).abs() <= 0.5 && ts > bts),
+                sims[ri][ci] = sim;
+
+                let both_csi = bio_ready && ft.densepose.has_csi && pk.4.has_csi;
+                let strong_csi_match = both_csi && sim >= DENSEPOSE_CSI_STRONG_SIM;
+                let spatial_ok =
+                    d <= TARGET_REACQUIRE_GATE_M && (!bio_ready || sim >= DENSEPOSE_SPATIAL_MIN_SIM);
+
+                let eligible = if allow_any_distance {
+                    true
+                } else {
+                    strong_csi_match || spatial_ok
                 };
-                if better_any {
-                    best_any = Some((i, d, ts));
+                if !eligible {
+                    continue;
                 }
+
+                let norm_d = clamp(d / max_room_d, 0.0, 1.5);
+                let cost = if both_csi {
+                    // Prioritize DensePose biometric match over spatial distance so crossing or
+                    // resuming across the room picks the exact same person.
+                    2.8 * (1.0 - sim) + 0.55 * norm_d
+                } else if bio_ready {
+                    1.35 * (1.0 - sim) + 0.85 * norm_d
+                } else {
+                    norm_d
+                };
+                costs[ri][ci] = Some(cost);
             }
         }
-        if let Some((idx, _, _)) = best_spatial {
-            return Some(idx);
+
+        let assignment = solve_optimal_assignment(&costs);
+        // Collect matched (faded_idx, peak_idx, sim) and sort by descending faded_idx for safe removal.
+        let mut matched_pairs: Vec<(usize, usize, f64, f64)> = Vec::new();
+        for (ri, maybe_ci) in assignment.into_iter().enumerate() {
+            if let Some(ci) = maybe_ci {
+                let fi = eligible_faded[ri];
+                let pi = unmatched_peaks[ci];
+                let cost = costs[ri][ci].unwrap_or(99.0);
+                matched_pairs.push((fi, pi, sims[ri][ci], cost));
+            }
         }
-        if allow_any_distance {
-            return best_any.map(|(idx, _, _)| idx);
+        matched_pairs.sort_by(|a, b| a.3.total_cmp(&b.3));
+        matched_pairs.truncate(capacity);
+        matched_pairs.sort_by(|a, b| b.0.cmp(&a.0));
+
+        for (fi, pi, sim, _) in matched_pairs {
+            used_peak[pi] = true;
+            let pk = &peaks[pi];
+            let mut ft = self.faded_trails.remove(fi);
+            ft.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
+            let pt = Point2D {
+                x: round2(pk.0),
+                y: round2(pk.1),
+                ts_ms: now_ms,
+            };
+            if ft
+                .trail
+                .last()
+                .map(|last| dist(last.x, last.y, pt.x, pt.y) >= 0.05 || now_ms - last.ts_ms >= 500)
+                .unwrap_or(true)
+            {
+                ft.trail.push(pt);
+                thin_trail(&mut ft.trail, MAX_TRAIL_POINTS);
+            }
+            ft.densepose.reid_matches = ft.densepose.reid_matches.saturating_add(1);
+            let match_score = if sim > 0.0 {
+                sim
+            } else {
+                clamp(pk.2, 0.55, 0.90)
+            };
+            ft.densepose.update(&ft.id, &pk.4, match_score, false);
+            ft.densepose.reid_confidence = clamp(match_score, 0.0, 1.0);
+
+            let pause_ms = now_ms.saturating_sub(ft.last_seen_ms);
+            let jump_m = dist(ft.x, ft.y, pk.0, pk.1);
+            let should_log = (pause_ms >= 2000 || jump_m >= 2.5)
+                && (ft.densepose.last_reid_event_ms == 0
+                    || now_ms.saturating_sub(ft.densepose.last_reid_event_ms) >= 12_000);
+            if should_log {
+                ft.densepose.last_reid_event_ms = now_ms;
+            }
+
+            let sig_copy = ft.densepose.signature_id.clone();
+            let label_copy = ft.label.clone();
+            let pct = (ft.densepose.reid_confidence * 100.0).round() as i32;
+            let mode_tag = if ft.densepose.has_csi {
+                "CSI DensePose"
+            } else {
+                "RSSI Gait"
+            };
+            self.targets.push(TargetState {
+                id: ft.id,
+                label: ft.label,
+                tracker: Tracker2D::new(pk.0, pk.1),
+                prev_vx: 0.0,
+                prev_vy: 0.0,
+                confidence: pk.2,
+                method: pk.3.to_string(),
+                trail: ft.trail,
+                last_update_ms: now_ms,
+                missed: 0,
+                densepose: ft.densepose,
+            });
+            if should_log {
+                self.push_event(
+                    "info",
+                    "DensePose Re-ID",
+                    &format!("Re-identified {label_copy} ({sig_copy}, {pct}% {mode_tag})"),
+                    match_score,
+                );
+            }
         }
-        None
     }
 
     fn localize_by_knn(&self, now_ms: i64) -> Option<(f64, f64, f64)> {
@@ -4594,6 +5247,7 @@ mod tests {
                     Point2D { x: 3.0, y: 3.0, ts_ms: t0 - 5 * 60 * 1000 }, // 5m old (kept)
                     Point2D { x: 4.0, y: 4.0, ts_ms: t0 - 2 * 60 * 1000 }, // 2m old (kept)
                 ],
+                densepose: DensePoseState::default_for_id("target-99"),
             });
             inner.faded_trails.push(FadedTrail {
                 id: "target-98".into(),
@@ -4608,6 +5262,7 @@ mod tests {
                     Point2D { x: 1.0, y: 1.0, ts_ms: t0 - 12 * 60 * 1000 }, // 12m old (expired)
                     Point2D { x: 2.0, y: 2.0, ts_ms: t0 - 11 * 60 * 1000 }, // 11m old (expired)
                 ],
+                densepose: DensePoseState::default_for_id("target-98"),
             });
         }
         let snap2 = m.snapshot(cs, ss);
@@ -5266,6 +5921,7 @@ mod tests {
                     Point2D { x: 3.0, y: 3.0, ts_ms: t0 - 26 * 60 * 1000 },
                     Point2D { x: 4.0, y: 4.0, ts_ms: t0 - 25 * 60 * 1000 },
                 ],
+                densepose: DensePoseState::default_for_id("target-7"),
             });
         }
 
@@ -5662,5 +6318,298 @@ mod tests {
                 .any(|s| s.source_node == "local" && s.bssid == "aa:bb:cc:11:22:01"),
             "trusted local Wi-Fi AP must be protected from external UDP/HTTP flood eviction"
         );
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestBiometricWalker {
+        x: f64,
+        y: f64,
+        speed: f64,
+        body_gain: f64,
+        gait_rate: f64,
+        parts: [f64; 6],
+    }
+
+    fn synth_densepose_frame(
+        ts_ms: i64,
+        fp: &Floorplan,
+        walkers: &[TestBiometricWalker],
+        phase: f64,
+    ) -> SignalFrame {
+        let aps: Vec<&Anchor> = fp.anchors.iter().filter(|a| a.role != "sensor").collect();
+        let sensors: Vec<&Anchor> = fp.anchors.iter().filter(|a| a.role == "sensor").collect();
+        let mut samples = Vec::new();
+        for (ai, ap) in aps.iter().enumerate() {
+            for (si, rx) in sensors.iter().enumerate() {
+                let d = dist(ap.x, ap.y, rx.x, rx.y);
+                let wloss = wall_attenuation_along_ray(ap.x, ap.y, rx.x, rx.y, &fp.walls);
+                let base_rssi = predict_rssi(ap.tx_power_1m, fp.calibration.path_loss_exponent, d, wloss);
+                let mut total_loss = 0.0;
+                let mut band_mod = [0.0_f64; 6];
+                let mut gait_num = 0.0;
+                let mut gait_den = 0.0;
+                for w in walkers {
+                    let ex = fresnel_excess_path(ap.x, ap.y, rx.x, rx.y, w.x, w.y);
+                    let inf = (-ex / 0.28).exp();
+                    if inf > 0.05 && w.speed > 0.05 {
+                        let osc = 0.55 + 0.45 * (phase * w.gait_rate + (ai * 3 + si) as f64).sin();
+                        total_loss += inf * w.body_gain * (4.2 + 3.0 * osc);
+                        let wd = inf * (0.25 + w.speed * 0.65) * (0.82 + 0.18 * w.body_gain);
+                        gait_num += wd * w.gait_rate;
+                        gait_den += wd;
+                        for b in 0..6 {
+                            band_mod[b] += wd * (1.2 + 24.0 * w.parts[b]);
+                        }
+                    }
+                }
+                let eff_gait = if gait_den > 1e-6 { gait_num / gait_den } else { 1.2 };
+                let rssi = clamp(base_rssi - total_loss, -98.0, -20.0);
+                let base_amp = 22.0 + (base_rssi + 95.0) * 0.35;
+                let mut csi = Vec::with_capacity(52);
+                for k in 0..52 {
+                    let kf = k as f64 / 52.0;
+                    let band = (k * 6) / 52;
+                    let static_env = base_amp * (0.88 + 0.2 * (kf * std::f64::consts::PI * 3.0 + (ai + si) as f64).sin());
+                    let pol = if (k + ai) % 2 == 0 { 1.0 } else { -1.0 };
+                    let env_mod = 0.62 + 0.38 * (kf * std::f64::consts::PI * 7.0 + phase * eff_gait + (ai * 2 + si) as f64).sin();
+                    csi.push(round2((static_env + pol * band_mod[band] * env_mod).max(1.0)));
+                }
+                samples.push(SignalSample {
+                    source_node: rx.node_id.clone(),
+                    bssid: ap.bssid.clone(),
+                    ssid: ap.label.clone(),
+                    channel: 36 + (ai as i32) * 8,
+                    freq_mhz: 5180 + (ai as i32) * 40,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: round1(rssi),
+                    noise: -95.0,
+                    link_quality: 0.8,
+                    csi,
+                });
+            }
+        }
+        SignalFrame {
+            timestamp_ms: ts_ms,
+            source_mode: SourceMode::Simulator,
+            interface: "sim0".into(),
+            samples,
+        }
+    }
+
+    fn densepose_test_floorplan() -> Floorplan {
+        let mut fp = test_floorplan();
+        fp.walls.clear();
+        fp.anchors = vec![
+            Anchor { id: "ap-nw".into(), label: "AP-NW".into(), role: "ap".into(), bssid: "aa:bb:cc:00:00:01".into(), node_id: String::new(), x: 1.0, y: 1.0, tx_power_1m: -38.0 },
+            Anchor { id: "ap-ne".into(), label: "AP-NE".into(), role: "ap".into(), bssid: "aa:bb:cc:00:00:02".into(), node_id: String::new(), x: 9.0, y: 1.0, tx_power_1m: -38.0 },
+            Anchor { id: "ap-sw".into(), label: "AP-SW".into(), role: "ap".into(), bssid: "aa:bb:cc:00:00:03".into(), node_id: String::new(), x: 1.0, y: 7.0, tx_power_1m: -38.0 },
+            Anchor { id: "ap-se".into(), label: "AP-SE".into(), role: "ap".into(), bssid: "aa:bb:cc:00:00:04".into(), node_id: String::new(), x: 9.0, y: 7.0, tx_power_1m: -38.0 },
+            Anchor { id: "rx-w".into(), label: "RX-W".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-w".into(), x: 2.2, y: 4.0, tx_power_1m: 0.0 },
+            Anchor { id: "rx-c".into(), label: "RX-C".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-c".into(), x: 5.0, y: 4.0, tx_power_1m: 0.0 },
+            Anchor { id: "rx-e".into(), label: "RX-E".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-e".into(), x: 7.8, y: 4.0, tx_power_1m: 0.0 },
+        ];
+        fp
+    }
+
+    #[test]
+    fn test_densepose_csi_biometric_reid_across_opposite_sides() {
+        let fp = densepose_test_floorplan();
+        let m = Mapper::new(fp.clone());
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // 1. Calm baseline.
+        for i in 0..8 {
+            m.process_frame(synth_densepose_frame(t0 + i * 150, &fp, &[], 0.0));
+        }
+
+        // Person A (tall, head+torso dominant) on West; Person B (compact, leg/stride dominant) on East.
+        // Positioned near intersecting AP<->RX Fresnel corridors on opposite sides of the room.
+        let person_a = TestBiometricWalker {
+            x: 1.6,
+            y: 2.5,
+            speed: 1.2,
+            body_gain: 1.38,
+            gait_rate: 0.92,
+            parts: [0.26, 0.40, 0.10, 0.10, 0.07, 0.07],
+        };
+        let person_b = TestBiometricWalker {
+            x: 8.4,
+            y: 2.5,
+            speed: 1.35,
+            body_gain: 0.92,
+            gait_rate: 1.62,
+            parts: [0.08, 0.14, 0.12, 0.12, 0.27, 0.27],
+        };
+
+        // 2. Establish both identities simultaneously so both lock distinct CSI DensePose signatures.
+        for i in 0..12 {
+            let sway = ((i % 3) as f64 - 1.0) * 0.22;
+            let mut wa = person_a;
+            wa.x = 1.6 + sway * 0.5;
+            wa.y = 2.5 + sway;
+            let mut wb = person_b;
+            wb.x = 8.4 - sway * 0.5;
+            wb.y = 2.5 - sway;
+            m.process_frame(synth_densepose_frame(
+                t0 + (8 + i) * 150,
+                &fp,
+                &[wa, wb],
+                (i as f64) * 0.7,
+            ));
+        }
+
+        let snap_both = m.snapshot(cs.clone(), ss.clone());
+        let active_both: Vec<_> = snap_both.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active_both.len(), 2, "expected 2 active people, got {:?}", active_both);
+
+        let west_t = active_both.iter().find(|t| t.x < 5.0).expect("west person");
+        let east_t = active_both.iter().find(|t| t.x > 5.0).expect("east person");
+        let dp_a = west_t.densepose.as_ref().expect("Person A densepose");
+        let dp_b = east_t.densepose.as_ref().expect("Person B densepose");
+        assert_eq!(dp_a.mode, "csi_densepose");
+        assert_eq!(dp_b.mode, "csi_densepose");
+        assert!(dp_a.signature_id.starts_with("dp-"));
+        assert!(dp_b.signature_id.starts_with("dp-"));
+        assert_ne!(dp_a.signature_id, dp_b.signature_id, "distinct bodies should produce distinct signatures");
+        assert!(dp_a.height_est_m > dp_b.height_est_m, "torso-heavy taller body should estimate taller stature");
+
+        let id_a = west_t.id.clone();
+        let sig_a = dp_a.signature_id.clone();
+
+        // 3. Both stop moving long enough to archive into resting faded_trails.
+        let t_calm = t0 + 24 * 150;
+        for i in 0..24 {
+            m.process_frame(synth_densepose_frame(t_calm + i * 200, &fp, &[], 0.0));
+        }
+        let snap_rest = m.snapshot(cs.clone(), ss.clone());
+        assert!(
+            snap_rest.targets.iter().all(|t| !t.active),
+            "expected both people resting after calm period"
+        );
+
+        // 4. Person A now wakes up on the EAST side (spatially RIGHT WHERE Person B rested!).
+        // DensePose biometric matching must re-identify id_a rather than spatially closer id_b!
+        let t_wake = t_calm + 26 * 200;
+        for i in 0..8 {
+            let sway = ((i % 3) as f64 - 1.0) * 0.20;
+            let mut wa_east = person_a;
+            wa_east.x = 8.4 + sway * 0.5;
+            wa_east.y = 2.5 + sway;
+            m.process_frame(synth_densepose_frame(
+                t_wake + i * 150,
+                &fp,
+                &[wa_east],
+                (i as f64) * 0.65,
+            ));
+        }
+        let snap_reid = m.snapshot(cs, ss);
+        let active_reid: Vec<_> = snap_reid.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active_reid.len(), 1, "expected 1 re-identified person, got {:?}", active_reid);
+        assert_eq!(
+            active_reid[0].id, id_a,
+            "RF DensePose must re-identify Person A ({id_a}) even on Person B's side of the room, got {:?}",
+            active_reid[0]
+        );
+        let dp_reid = active_reid[0].densepose.as_ref().expect("reid densepose");
+        assert_eq!(dp_reid.signature_id, sig_a, "biometric signature_id must stay locked across re-ID");
+        assert!(dp_reid.reid_matches >= 1, "reid_matches should increment on biometric re-acquisition");
+        assert!(
+            snap_reid.events.iter().any(|e| e.room_name == "DensePose Re-ID"),
+            "expected DensePose Re-ID activity event"
+        );
+    }
+
+    #[test]
+    fn test_densepose_optimal_assignment_prevents_crossing_swap() {
+        let mut emb_a = [0.0; DENSEPOSE_DIM];
+        emb_a[0] = 0.55;
+        emb_a[1] = 0.72;
+        emb_a[6] = 0.42;
+        normalize_vec12(&mut emb_a);
+
+        let mut emb_b = [0.0; DENSEPOSE_DIM];
+        emb_b[4] = 0.64;
+        emb_b[5] = 0.64;
+        emb_b[8] = 0.42;
+        normalize_vec12(&mut emb_b);
+
+        // Two targets cross within 0.35m; Peak 0 is slightly closer spatially to Target 1,
+        // while Peak 0's DensePose signature matches Target 0 and Peak 1 matches Target 1.
+        let sim_aa = cosine_sim12(&emb_a, &emb_a);
+        let sim_ab = cosine_sim12(&emb_a, &emb_b);
+        assert!(sim_aa > 0.99 && sim_ab < 0.25);
+
+        let costs = vec![
+            vec![
+                Some(0.45 / 3.8 + 2.4 * (1.0 - sim_aa)), // Target 0 -> Peak 0 (right person)
+                Some(0.30 / 3.8 + 2.4 * (1.0 - sim_ab)), // Target 0 -> Peak 1 (spatially closer, wrong person)
+            ],
+            vec![
+                Some(0.30 / 3.8 + 2.4 * (1.0 - sim_ab)), // Target 1 -> Peak 0 (wrong person)
+                Some(0.45 / 3.8 + 2.4 * (1.0 - sim_aa)), // Target 1 -> Peak 1 (right person)
+            ],
+        ];
+        let assigned = solve_optimal_assignment(&costs);
+        assert_eq!(assigned, vec![Some(0), Some(1)], "optimal biometric assignment must prevent crossing ID swap");
+    }
+
+    #[test]
+    fn test_densepose_rssi_only_fallback_mode_and_bounds() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        for i in 0..8 {
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:en0:connected:ch161".into(),
+                    ssid: "OfficeWiFi (connected)".into(),
+                    channel: 161,
+                    freq_mhz: 5805,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: -46.0,
+                    noise: -95.0,
+                    link_quality: 0.85,
+                    csi: Vec::new(),
+                }],
+            });
+        }
+        for i in 8..16 {
+            let dip = if i % 2 == 0 { -2.5 } else { -4.5 };
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:en0:connected:ch161".into(),
+                    ssid: "OfficeWiFi (connected)".into(),
+                    channel: 161,
+                    freq_mhz: 5805,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: -46.0 + dip,
+                    noise: -95.0,
+                    link_quality: 0.78,
+                    csi: Vec::new(),
+                }],
+            });
+        }
+        let snap = m.snapshot(cs, ss);
+        let active = snap.targets.iter().find(|t| t.active).expect("active RSSI-only target");
+        let dp = active.densepose.as_ref().expect("RSSI-only densepose fallback");
+        assert_eq!(dp.mode, "rssi_gait_profile");
+        assert!(dp.signature_id.starts_with("dp-"));
+        assert_eq!(dp.body_parts.len(), 6);
+        assert_eq!(dp.embedding.len(), 12);
+        assert!(dp.height_est_m >= 1.48 && dp.height_est_m <= 2.02);
+        assert!(dp.reid_confidence >= 0.0 && dp.reid_confidence <= 1.0);
+        let part_sum: f64 = dp.body_parts.iter().sum();
+        assert!((part_sum - 1.0).abs() < 0.03, "body_parts must sum to ~1.0, got {part_sum}");
+        assert!(dp.embedding.iter().all(|v| v.is_finite()));
     }
 }

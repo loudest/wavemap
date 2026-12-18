@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap - Wi-Fi Movement Detector</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220' stroke='%2306b6d4' stroke-width='2'/%3E%3Cpath d='M7 16a12.5 12.5 0 0 1 18 0' fill='none' stroke='%2306b6d4' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M11 20a7 7 0 0 1 10 0' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='24.5' r='2.2' fill='%2306b6d4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=3d27" />
+  <link rel="stylesheet" href="/styles.css?v=3d28" />
 </head>
 <body>
   <div class="app-shell">
@@ -112,6 +112,7 @@
             <button class="layer-btn" data-layer="above" title="Show upper floor (+Z) and switch to 3D">Above (+Z)</button>
             <button class="layer-btn" data-layer="below" title="Show lower floor (-Z) and switch to 3D">Below (-Z)</button>
             <span class="toolbar-sep" aria-hidden="true"></span>
+            <button class="layer-btn layer-pose active" data-layer="pose" title="Show RF DensePose body silhouette and biometric Re-ID ring">Pose</button>
             <button class="layer-btn layer-walls active" data-layer="walls" title="Show walls inferred from movement analysis">Walls</button>
             <button class="layer-btn active" data-layer="heatmap" title="Show RF signal &amp; motion heatmap">Heatmap</button>
             <button class="layer-btn active" data-layer="links" title="Show RF sensing links">Mesh Links</button>
@@ -289,7 +290,18 @@
           </div>
         </section>
 
-        <!-- 3. Movement Activity Log -->
+        <!-- 3. Tracked People (RF DensePose Re-ID) -->
+        <section class="panel" id="people-panel">
+          <div class="panel-header">
+            <h2>Tracked People</h2>
+            <span id="densepose-mode-tag" class="tag mono">Re-ID Ready</span>
+          </div>
+          <div id="people-list" class="people-list">
+            <div class="hint">No people tracked yet. RF DensePose locks person signatures on movement.</div>
+          </div>
+        </section>
+
+        <!-- 4. Movement Activity Log -->
         <section class="panel panel-grow">
           <div class="panel-header">
             <h2>Movement Activity</h2>
@@ -543,6 +555,6 @@
     </div>
   </aside>
 
-  <script src="/app.js?v=3d27"></script>
+  <script src="/app.js?v=3d28"></script>
 </body>
 </html>

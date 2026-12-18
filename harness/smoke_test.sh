@@ -95,6 +95,8 @@ try:
     assert "detectBrowserOS" in js and "applySourceModeOptions" in js, "app.js missing browser OS source filtering"
     assert "gen-8" in js and "gen-legacy" in js, "app.js missing Wi-Fi 8 / legacy Wi-Fi 1-3 badge classes"
     assert ">PEOPLE<" in html and "People (" in html, "index.html must use People label instead of Targets"
+    assert 'data-layer="pose"' in html and 'id="people-list"' in html, "index.html missing DensePose Pose toggle or Tracked People list"
+    assert "drawDensePoseOverlay2D" in js and "drawDensePoseOverlay3D" in js, "app.js missing DensePose 2D/3D overlays"
     assert "btn-auto-orbit" in html and "btn-center-2d" in html, "index.html missing Auto Orbit or Center button"
     assert "slider-trail-ttl" in html and 'max="60"' in html, "index.html missing custom 1-60m trail slider"
     assert "wall-mode-group" in html and 'data-wall-mode="edge"' in html and 'data-wall-mode="browser_llm"' in html and 'data-wall-mode="local_llm"' in html, (
@@ -150,6 +152,13 @@ try:
                 assert str(tg.get("label", "")).startswith("Person "), (
                     f"expected friendly 'Person N' label, got {tg.get('label')!r}"
                 )
+                dp = tg.get("densepose")
+                assert isinstance(dp, dict), f"expected densepose profile on active person, got {tg}"
+                assert str(dp.get("signature_id", "")).startswith("dp-"), f"invalid signature_id: {dp}"
+                assert dp.get("mode") == "csi_densepose", f"expected csi_densepose in simulator, got {dp}"
+                assert len(dp.get("body_parts", [])) == 6, f"expected 6 body_parts, got {dp}"
+                assert len(dp.get("embedding", [])) == 12, f"expected 12-D embedding, got {dp}"
+                assert 0.0 <= float(dp.get("reid_confidence", -1)) <= 1.0, f"invalid reid_confidence: {dp}"
                 saw_active_trail = True
                 break
         if saw_active_trail:
@@ -189,7 +198,15 @@ try:
     assert resumed_ids and resumed_ids.issubset(orig_archived_ids), (
         f"expected resumed movement to keep original target ID from {orig_archived_ids}, got {resumed_ids}"
     )
-    print(f"  target identity persistence on resume ok ({sorted(resumed_ids)})")
+    resumed_dp = [
+        t.get("densepose", {})
+        for t in st_res.get("targets", [])
+        if t.get("active", True) and t.get("id") in resumed_ids
+    ]
+    assert any(int(d.get("reid_matches", 0)) >= 1 for d in resumed_dp), (
+        f"expected densepose.reid_matches >= 1 after resume, got {resumed_dp}"
+    )
+    print(f"  target identity + DensePose Re-ID persistence on resume ok ({sorted(resumed_ids)})")
 
     # 5c. Custom visible dotted trails timeframe (default 10m, configurable up to 60m)
     st_trail_def = req_json("GET", "/api/state")

@@ -46,7 +46,7 @@ Always include a unit suffix (`ms`, `s`, or `m`, e.g. `20s`) on `--duration` for
 | Method & Path | Description |
 | --- | --- |
 | `GET /api/health` | Returns `{"status":"ok","backend":"rust|go","os":"...","arch":"..."}`. |
-| `GET /api/state` | Returns current `floorplan`, `telemetry` snapshot, and `recordings` list. |
+| `GET /api/state` | Returns current `floorplan`, `telemetry` snapshot (each `targets[]` entry includes a `densepose` RF Re-ID profile with `signature_id`, `mode`, `posture`, `reid_confidence`, `reid_matches`, `height_est_m`, `gait_hz`, 6-zone `body_parts`, and 12-D `embedding`), and `recordings` list. |
 | `GET /api/stream` | Server-Sent Events (`text/event-stream`) pushing JSON telemetry snapshots at `--hz` (capped at `32` concurrent clients). |
 
 ### Floorplan & RF Fingerprints

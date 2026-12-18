@@ -23,6 +23,7 @@
       above: false,
       room: true,
       below: false,
+      pose: true,
       walls: true,
       wireframe: true,
       heatmap: true,
@@ -71,6 +72,7 @@
       strataHtml: "",
       meshListHtml: "",
       signalHtml: "",
+      peopleHtml: "",
       eventHtml: "",
     },
   };
@@ -149,6 +151,8 @@
     csiBinsTag: document.getElementById("csi-bins-tag"),
     signalCountTag: document.getElementById("signal-count-tag"),
     signalTbody: document.getElementById("signal-tbody"),
+    denseposeModeTag: document.getElementById("densepose-mode-tag"),
+    peopleList: document.getElementById("people-list"),
     eventCountTag: document.getElementById("event-count-tag"),
     eventList: document.getElementById("event-list"),
     toast: document.getElementById("toast"),
@@ -1140,6 +1144,139 @@
     ctx.restore();
   }
 
+  function drawDensePoseOverlay2D(ctx, sx, sy, tg, pal) {
+    const dp = tg.densepose;
+    if (!dp) return;
+    const reid = Number.isFinite(Number(dp.reid_confidence))
+      ? Math.max(0.1, Math.min(1, Number(dp.reid_confidence)))
+      : 0.7;
+    const parts = Array.isArray(dp.body_parts) && dp.body_parts.length === 6
+      ? dp.body_parts
+      : [0.16, 0.24, 0.15, 0.15, 0.15, 0.15];
+    const heading = Math.hypot(tg.vx || 0, tg.vy || 0) > 0.15
+      ? Math.atan2(tg.vy || 0, tg.vx || 0)
+      : 0;
+    const shoulderHalf = 13.5 + Math.min(5, (parts[1] || 0.2) * 14);
+    const torsoDepth = 6.5;
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // Outer RF DensePose biometric Re-ID confidence arc
+    const ringR = 17.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(${pal.rgb}, 0.20)`;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([3, 3]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * reid);
+    ctx.strokeStyle = `rgba(${pal.rgb}, 0.88)`;
+    ctx.lineWidth = 2.1;
+    ctx.stroke();
+
+    // Top-down DensePose shoulder / torso silhouette oriented along travel heading
+    ctx.rotate(heading);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, torsoDepth, shoulderHalf, 0, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${pal.rgb}, 0.14)`;
+    ctx.fill();
+    ctx.strokeStyle = `rgba(${pal.rgb}, 0.65)`;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // Left / right arm scatter nodes
+    const lArmAlpha = Math.min(0.95, 0.35 + (parts[2] || 0.15) * 2.1);
+    const rArmAlpha = Math.min(0.95, 0.35 + (parts[3] || 0.15) * 2.1);
+    ctx.fillStyle = `rgba(${pal.rgb}, ${lArmAlpha.toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(1, -shoulderHalf, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = `rgba(${pal.rgb}, ${rArmAlpha.toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(1, shoulderHalf, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawDensePoseOverlay3D(ctx, cam, tg, ly, pal) {
+    const dp = tg.densepose;
+    if (!dp) return;
+    const floorZ = ly === "above" ? 3.4 : ly === "below" ? -3.0 : 0.0;
+    const rawH = Number.isFinite(Number(dp.height_est_m)) ? Number(dp.height_est_m) : 1.72;
+    const crouchScale = dp.posture === "crouching" ? 0.72 : 1.0;
+    const h = Math.max(1.1, Math.min(2.1, rawH * crouchScale));
+    const parts = Array.isArray(dp.body_parts) && dp.body_parts.length === 6
+      ? dp.body_parts
+      : [0.16, 0.24, 0.15, 0.15, 0.15, 0.15];
+
+    const spd = Math.hypot(tg.vx || 0, tg.vy || 0);
+    const dirX = spd > 0.12 ? (tg.vx || 0) / spd : 1.0;
+    const dirY = spd > 0.12 ? (tg.vy || 0) / spd : 0.0;
+    const rightX = -dirY;
+    const rightY = dirX;
+
+    const gaitHz = Math.max(0.4, Math.min(3.0, Number(dp.gait_hz) || 1.1));
+    const moving = dp.posture === "walking" || dp.posture === "running" || spd > 0.25;
+    const swing = moving ? Math.sin(state.sweepPhase * gaitHz * 2.1) * (dp.posture === "running" ? 0.34 : 0.22) : 0.0;
+    const bob = moving ? Math.abs(Math.cos(state.sweepPhase * gaitHz * 2.1)) * 0.05 : 0.0;
+
+    const pt3 = (fwd, lat, zOff) => cam.project(
+      tg.x + dirX * fwd + rightX * lat,
+      tg.y + dirY * fwd + rightY * lat,
+      floorZ + zOff + bob
+    );
+
+    const head = pt3(0, 0, h * 0.90);
+    const neck = pt3(0, 0, h * 0.79);
+    const pelvis = pt3(0, 0, h * 0.48);
+    const lSh = pt3(0, -0.22, h * 0.77);
+    const rSh = pt3(0, 0.22, h * 0.77);
+    const lHand = pt3(-swing * 0.9, -0.28, h * 0.50);
+    const rHand = pt3(swing * 0.9, 0.28, h * 0.50);
+    const lHip = pt3(0, -0.12, h * 0.47);
+    const rHip = pt3(0, 0.12, h * 0.47);
+    const lFoot = pt3(swing, -0.13, 0.02);
+    const rFoot = pt3(-swing, 0.13, 0.02);
+
+    const seg = (a, b, energy, width) => {
+      const alpha = Math.min(0.95, 0.40 + (energy || 0.15) * 2.2);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = `rgba(${pal.rgb}, ${alpha.toFixed(2)})`;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    };
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    // Legs
+    seg(lHip, lFoot, parts[4], 2.2);
+    seg(rHip, rFoot, parts[5], 2.2);
+    // Torso box & spine
+    seg(neck, pelvis, parts[1], 2.8);
+    seg(lSh, rSh, parts[1], 2.3);
+    seg(lHip, rHip, parts[1], 2.0);
+    // Arms
+    seg(lSh, lHand, parts[2], 2.0);
+    seg(rSh, rHand, parts[3], 2.0);
+    // Head node
+    const headAlpha = Math.min(0.96, 0.48 + (parts[0] || 0.15) * 2.1);
+    ctx.beginPath();
+    ctx.arc(head.x, head.y, 4.4, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${pal.rgb}, ${(headAlpha * 0.5).toFixed(2)})`;
+    ctx.fill();
+    ctx.strokeStyle = `rgba(${pal.rgb}, ${headAlpha.toFixed(2)})`;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function drawMeshNodesForLayer(ctx, cam, rect, youAnchor, mode2d, nodes, targetLayer) {
     if (!nodes || nodes.length === 0) return;
     const filtered = nodes.filter((mn) => {
@@ -1295,7 +1432,8 @@
             ctx.lineWidth = 1.6;
             ctx.stroke();
             ctx.globalAlpha = Math.max(0.45, fade);
-            drawBadge(ctx, ep.x + 8, ep.y + 3, `${formatPersonLabel(tg.label)} (${remTag})`, pal.badge, rect.width);
+            const restSig = tg.densepose?.signature_id ? ` | ${tg.densepose.signature_id.slice(0, 7)}` : "";
+            drawBadge(ctx, ep.x + 8, ep.y + 3, `${formatPersonLabel(tg.label)} (${remTag})${restSig}`, pal.badge, rect.width);
             ctx.restore();
           }
         }
@@ -1332,6 +1470,14 @@
         ctx.setLineDash([]);
       }
 
+      if (state.layers.pose && tg.densepose) {
+        if (mode2d) {
+          drawDensePoseOverlay2D(ctx, p.x, p.y, tg, pal);
+        } else {
+          drawDensePoseOverlay3D(ctx, cam, tg, ly, pal);
+        }
+      }
+
       if (mode2d) {
         draw2DTargetCircle(ctx, p.x, p.y, 7, pal);
       } else {
@@ -1339,9 +1485,16 @@
       }
 
       const personLabel = formatPersonLabel(tg.label);
+      const dpSig = tg.densepose?.signature_id ? tg.densepose.signature_id.slice(0, 7) : "";
+      const dpPct = Number.isFinite(Number(tg.densepose?.reid_confidence)) && Number(tg.densepose.reid_confidence) > 0
+        ? `${Math.round(Number(tg.densepose.reid_confidence) * 100)}%`
+        : "";
+      const dpTag = state.layers.pose && dpSig
+        ? ` | ${dpSig}${dpPct ? " " + dpPct : ""}`
+        : "";
       const labelText = mode2d
-        ? personLabel
-        : `${personLabel} [${ly.toUpperCase()}]`;
+        ? `${personLabel}${dpTag}`
+        : `${personLabel} [${ly.toUpperCase()}]${dpTag}`;
       drawBadge(ctx, p.x + 12, p.y + 3, labelText, pal.badge, rect.width);
       ctx.restore();
     });
@@ -2299,6 +2452,83 @@
       if (nextSignalHtml !== state.domCache.signalHtml) {
         state.domCache.signalHtml = nextSignalHtml;
         el.signalTbody.innerHTML = nextSignalHtml;
+      }
+    }
+
+    // Tracked People (RF DensePose Re-ID panel)
+    if (el.peopleList) {
+      const allPeople = Array.isArray(snap.targets) ? snap.targets : [];
+      const hasCsiPose = allPeople.some((t) => t.densepose?.mode === "csi_densepose");
+      const hasAnyPose = allPeople.some((t) => Boolean(t.densepose));
+      if (el.denseposeModeTag) {
+        if (hasCsiPose) {
+          el.denseposeModeTag.textContent = "CSI Pose";
+          el.denseposeModeTag.className = "tag tag-cyan mono";
+        } else if (hasAnyPose) {
+          el.denseposeModeTag.textContent = "RSSI Gait";
+          el.denseposeModeTag.className = "tag mono";
+        } else {
+          el.denseposeModeTag.textContent = "Re-ID Ready";
+          el.denseposeModeTag.className = "tag mono";
+        }
+      }
+      const partLabels = ["HD", "TR", "LA", "RA", "LL", "RL"];
+      const nextPeopleHtml = allPeople.length === 0
+        ? `<div class="hint">No people tracked yet. RF DensePose locks person signatures on movement.</div>`
+        : allPeople.slice(0, 6).map((tg, idx) => {
+            const pal = getTargetPalette(tg, idx);
+            const isActive = tg.active !== false;
+            const dp = tg.densepose || {};
+            const rawPosture = String(dp.posture || (isActive ? "standing" : "stationary")).toLowerCase();
+            const safePosture =
+              rawPosture === "walking" ||
+              rawPosture === "running" ||
+              rawPosture === "standing" ||
+              rawPosture === "crouching" ||
+              rawPosture === "stationary"
+                ? rawPosture
+                : (isActive ? "standing" : "stationary");
+            const postureLabel = safePosture === "stationary" ? "Resting" : safePosture;
+            const sigText = dp.signature_id ? String(dp.signature_id) : "learning...";
+            const confVal = Number(dp.reid_confidence);
+            const confPct = Number.isFinite(confVal) && confVal > 0 ? `${Math.round(confVal * 100)}%` : "--";
+            const matches = Math.max(0, Math.round(Number(dp.reid_matches) || 0));
+            const reidBadge = matches > 0
+              ? `<span class="person-reid-pill mono" title="Biometric re-identifications across pauses or crossings">Re-ID x${matches}</span>`
+              : "";
+            const hEst = Number.isFinite(Number(dp.height_est_m)) ? `~${Number(dp.height_est_m).toFixed(2)}m` : "";
+            const gait = Number.isFinite(Number(dp.gait_hz)) && Number(dp.gait_hz) > 0.05
+              ? `${Number(dp.gait_hz).toFixed(1)}Hz`
+              : "";
+            const physMeta = [hEst, gait].filter(Boolean).join(" | ");
+            const parts = Array.isArray(dp.body_parts) && dp.body_parts.length === 6
+              ? dp.body_parts
+              : [0.16, 0.24, 0.15, 0.15, 0.15, 0.15];
+            const barsHtml = parts.map((val, bi) => {
+              const pct = Math.max(8, Math.min(100, Math.round((Number(val) || 0) * 260)));
+              return `<div class="part-cell"><div class="part-track"><div class="part-fill" style="width:${pct}%;background:${pal.core};"></div></div><span class="part-lbl mono">${partLabels[bi]}</span></div>`;
+            }).join("");
+            return `
+              <div class="person-card ${isActive ? "" : "resting"}" style="border-left-color:${pal.core};">
+                <div class="person-top">
+                  <span class="person-ident">
+                    <i class="person-dot" style="background:${pal.core};"></i>
+                    <span class="person-name">${escapeHTML(formatPersonLabel(tg.label))}</span>
+                    ${reidBadge}
+                  </span>
+                  <span class="person-posture posture-${safePosture}">${escapeHTML(postureLabel)}</span>
+                </div>
+                <div class="person-meta mono">
+                  <span class="person-sig" title="Locked RF DensePose biometric signature">${escapeHTML(sigText)} (${escapeHTML(confPct)})</span>
+                  <span>${escapeHTML(physMeta || (dp.mode === "csi_densepose" ? "CSI" : "RSSI"))}</span>
+                </div>
+                <div class="person-parts-bar" title="RF DensePose 6-zone energy: Head, Torso, L/R Arm, L/R Leg">${barsHtml}</div>
+              </div>
+            `;
+          }).join("");
+      if (nextPeopleHtml !== state.domCache.peopleHtml) {
+        state.domCache.peopleHtml = nextPeopleHtml;
+        el.peopleList.innerHTML = nextPeopleHtml;
       }
     }
 

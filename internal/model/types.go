@@ -247,23 +247,38 @@ type Point2D struct {
 	TS int64   `json:"ts,omitempty"`
 }
 
+// DensePoseProfile carries an RF DensePose-inspired biometric signature and posture
+// estimate used to keep the same person's identity across path crossings and long pauses.
+type DensePoseProfile struct {
+	SignatureID    string    `json:"signature_id"`
+	Mode           string    `json:"mode"`    // "csi_densepose" | "rssi_gait_profile"
+	Posture        string    `json:"posture"` // "standing" | "walking" | "running" | "crouching" | "stationary"
+	ReIDConfidence float64   `json:"reid_confidence"`
+	ReIDMatches    uint32    `json:"reid_matches"`
+	HeightEstM     float64   `json:"height_est_m"`
+	GaitHz         float64   `json:"gait_hz"`
+	BodyParts      []float64 `json:"body_parts"` // [head, torso, left_arm, right_arm, left_leg, right_leg]
+	Embedding      []float64 `json:"embedding"`  // 12-D L2-normalized RF DensePose Re-ID vector
+}
+
 // TrackedTarget represents an estimated moving person or tracked device in 3D space.
 type TrackedTarget struct {
-	ID         string    `json:"id"`
-	Label      string    `json:"label"`
-	Active     bool      `json:"active"`
-	X          float64   `json:"x"`
-	Y          float64   `json:"y"`
-	Z          float64   `json:"z"`
-	Layer      string    `json:"layer"`
-	VX         float64   `json:"vx"`
-	VY         float64   `json:"vy"`
-	SpeedMPS   float64   `json:"speed_mps"`
-	Confidence float64   `json:"confidence"` // 0..1
-	RoomID     string    `json:"room_id,omitempty"`
-	RoomName   string    `json:"room_name,omitempty"`
-	Method     string    `json:"method"` // "rti", "knn", "trilateration", "fused"
-	Trail      []Point2D `json:"trail"`
+	ID         string            `json:"id"`
+	Label      string            `json:"label"`
+	Active     bool              `json:"active"`
+	X          float64           `json:"x"`
+	Y          float64           `json:"y"`
+	Z          float64           `json:"z"`
+	Layer      string            `json:"layer"`
+	VX         float64           `json:"vx"`
+	VY         float64           `json:"vy"`
+	SpeedMPS   float64           `json:"speed_mps"`
+	Confidence float64           `json:"confidence"` // 0..1
+	RoomID     string            `json:"room_id,omitempty"`
+	RoomName   string            `json:"room_name,omitempty"`
+	Method     string            `json:"method"` // "rti", "knn", "trilateration", "fused"
+	Trail      []Point2D         `json:"trail"`
+	DensePose  *DensePoseProfile `json:"densepose,omitempty"`
 }
 
 // RoomStatus summarizes live occupancy and movement state for one room.

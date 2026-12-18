@@ -16,7 +16,7 @@
 - **Rust Preferred over Go**: Build and install scripts detect `cargo`/`rustc` first and fall back to Go only if Rust is unavailable.
 - **Zero External Dependencies**: Both `rust/Cargo.toml` and `go.mod` use standard libraries only, and `internal/server/web/` requires zero Node/npm build steps.
 - **Zero Swift**: MacOS CoreWLAN capture is implemented via native Objective-C runtime FFI in Rust and `system_profiler`/`networksetup` in Go.
-- **Strict Parity**: REST routes, SSE telemetry schemas, RF math, wall inference, static Mesh locking, person identity retention, trail bounds, and security controls stay synchronized across both backends.
+- **Strict Parity**: REST routes, SSE telemetry schemas, RF math, RF DensePose person Re-ID, wall inference, static Mesh locking, person identity retention, trail bounds, and security controls stay synchronized across both backends.
 
 ## Agentic Harness & Skills
 

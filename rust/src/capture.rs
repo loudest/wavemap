@@ -1908,6 +1908,9 @@ struct SimWalker {
     y: f64,
     vx: f64,
     vy: f64,
+    body_gain: f64,
+    gait_rate: f64,
+    part_weights: [f64; 6], // [head, torso, left_arm, right_arm, left_leg, right_leg]
     waypoints: Vec<Point2D>,
     wp_idx: usize,
     pause_until_ms: i64,
@@ -2240,7 +2243,10 @@ impl SimulatorController {
 
                 let mut total_body_loss = 0.0;
                 let mut total_doppler = 0.0;
-                for (wi, w) in walkers_snap.iter().enumerate() {
+                let mut band_mod = [0.0_f64; 6];
+                let mut walker_gait_num = 0.0;
+                let mut walker_gait_den = 0.0;
+                for w in &walkers_snap {
                     let excess = fresnel_excess_path(ap.x, ap.y, sensor.x, sensor.y, w.x, w.y);
                     let speed = w.vx.hypot(w.vy);
                     let spatial_weight = (-excess / 0.26).exp();
@@ -2251,16 +2257,27 @@ impl SimulatorController {
 
                     if influence > 0.05 {
                         let osc = 0.55
-                            + 0.45
-                                * (phase * (1.2 + 0.35 * wi as f64) + (ai * 3 + si) as f64).sin();
-                        let mut body_drop = influence * (4.2 + 3.4 * osc);
+                            + 0.45 * (phase * w.gait_rate + (ai * 3 + si) as f64).sin();
+                        let mut body_drop = influence * w.body_gain * (4.0 + 3.2 * osc);
                         if speed < 0.05 {
                             body_drop *= 0.35;
                         }
+                        let w_doppler =
+                            influence * (0.15 + speed * 0.65) * (0.82 + 0.18 * w.body_gain);
                         total_body_loss += body_drop;
-                        total_doppler += influence * (0.15 + speed * 0.65);
+                        total_doppler += w_doppler;
+                        walker_gait_num += w_doppler * w.gait_rate;
+                        walker_gait_den += w_doppler;
+                        for b in 0..6 {
+                            band_mod[b] += w_doppler * (1.2 + 24.0 * w.part_weights[b]);
+                        }
                     }
                 }
+                let eff_gait = if walker_gait_den > 1e-6 {
+                    walker_gait_num / walker_gait_den
+                } else {
+                    1.2
+                };
 
                 rssi = clamp(
                     rssi - total_body_loss + inner.rng.next_normal() * (0.22 + total_doppler * 0.95),
@@ -2272,13 +2289,20 @@ impl SimulatorController {
                 let base_amp = 18.0 + (rssi + 95.0) * 0.45;
                 for k in 0..52 {
                     let kf = k as f64 / 52.0;
+                    let band = (k * 6) / 52;
                     let static_env = base_amp
                         * (0.85 + 0.25 * (kf * std::f64::consts::PI * 3.0 + (ai + si) as f64).sin());
-                    let dyn_term = total_doppler
-                        * 5.2
-                        * (kf * std::f64::consts::PI * 7.0 + phase * 1.7 + (ai * 2 + si) as f64)
-                            .sin();
-                    let noise = inner.rng.next_normal() * (0.28 + total_doppler * 1.1);
+                    // Per-band RF DensePose scattering shift with constructive/destructive polarity
+                    // plus gait-rate Doppler modulation across the 52 OFDM subcarriers.
+                    let polarity = if (k + ai) % 2 == 0 { 1.0 } else { -1.0 };
+                    let env_mod = 0.58
+                        + 0.42
+                            * (kf * std::f64::consts::PI * 7.0
+                                + phase * eff_gait
+                                + (ai * 2 + si) as f64)
+                                .sin();
+                    let dyn_term = polarity * band_mod[band] * env_mod;
+                    let noise = inner.rng.next_normal() * (0.28 + total_doppler * 0.95);
                     csi.push(round2((static_env + dyn_term + noise).max(1.0)));
                 }
 
@@ -2316,6 +2340,9 @@ fn set_person_count_inner(inner: &mut SimInner, count: usize) {
             y: 3.2,
             vx: 0.0,
             vy: 0.0,
+            body_gain: 1.28,
+            gait_rate: 0.95,
+            part_weights: [0.24, 0.38, 0.11, 0.11, 0.08, 0.08],
             waypoints: vec![
                 Point2D { x: 3.0, y: 3.0, ts_ms: 0 },
                 Point2D { x: 5.8, y: 3.2, ts_ms: 0 },
@@ -2336,6 +2363,9 @@ fn set_person_count_inner(inner: &mut SimInner, count: usize) {
             y: 2.8,
             vx: 0.0,
             vy: 0.0,
+            body_gain: 0.76,
+            gait_rate: 1.58,
+            part_weights: [0.10, 0.18, 0.24, 0.24, 0.12, 0.12],
             waypoints: vec![
                 Point2D { x: 11.2, y: 2.5, ts_ms: 0 },
                 Point2D { x: 11.4, y: 7.6, ts_ms: 0 },
@@ -2353,6 +2383,9 @@ fn set_person_count_inner(inner: &mut SimInner, count: usize) {
             y: 7.8,
             vx: 0.0,
             vy: 0.0,
+            body_gain: 1.02,
+            gait_rate: 1.26,
+            part_weights: [0.10, 0.20, 0.10, 0.10, 0.25, 0.25],
             waypoints: vec![
                 Point2D { x: 2.4, y: 7.6, ts_ms: 0 },
                 Point2D { x: 6.5, y: 7.6, ts_ms: 0 },

@@ -911,6 +911,41 @@ impl LayerSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct DensePoseProfile {
+    pub signature_id: String,
+    pub mode: String,    // "csi_densepose" | "rssi_gait_profile"
+    pub posture: String, // "standing" | "walking" | "running" | "crouching" | "stationary"
+    pub reid_confidence: f64,
+    pub reid_matches: u32,
+    pub height_est_m: f64,
+    pub gait_hz: f64,
+    pub body_parts: [f64; 6], // [head, torso, left_arm, right_arm, left_leg, right_leg]
+    pub embedding: Vec<f64>,  // 12-D L2-normalized RF DensePose Re-ID vector
+}
+
+impl DensePoseProfile {
+    pub fn to_json(&self) -> Json {
+        let mut m = Json::obj();
+        m.insert("signature_id".into(), Json::Str(self.signature_id.clone()));
+        m.insert("mode".into(), Json::Str(self.mode.clone()));
+        m.insert("posture".into(), Json::Str(self.posture.clone()));
+        m.insert("reid_confidence".into(), Json::Num(self.reid_confidence));
+        m.insert("reid_matches".into(), Json::Num(self.reid_matches as f64));
+        m.insert("height_est_m".into(), Json::Num(self.height_est_m));
+        m.insert("gait_hz".into(), Json::Num(self.gait_hz));
+        m.insert(
+            "body_parts".into(),
+            Json::Arr(self.body_parts.iter().map(|&v| Json::Num(v)).collect()),
+        );
+        m.insert(
+            "embedding".into(),
+            Json::Arr(self.embedding.iter().map(|&v| Json::Num(v)).collect()),
+        );
+        Json::Obj(m)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TrackedTarget {
     pub id: String,
     pub label: String,
@@ -927,6 +962,7 @@ pub struct TrackedTarget {
     pub room_name: String,
     pub method: String,
     pub trail: Vec<Point2D>,
+    pub densepose: Option<DensePoseProfile>,
 }
 
 impl TrackedTarget {
@@ -951,6 +987,9 @@ impl TrackedTarget {
         }
         m.insert("method".into(), Json::Str(self.method.clone()));
         m.insert("trail".into(), Json::Arr(self.trail.iter().map(|p| p.to_json()).collect()));
+        if let Some(dp) = &self.densepose {
+            m.insert("densepose".into(), dp.to_json());
+        }
         Json::Obj(m)
     }
 }

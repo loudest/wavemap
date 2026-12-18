@@ -13,16 +13,19 @@ import (
 )
 
 type simWalker struct {
-	id         string
-	name       string
-	x          float64
-	y          float64
-	vx         float64
-	vy         float64
-	waypoints  []model.Point2D
-	wpIdx      int
-	pauseUntil time.Time
-	manualGoal *model.Point2D
+	id          string
+	name        string
+	x           float64
+	y           float64
+	vx          float64
+	vy          float64
+	bodyGain    float64
+	gaitRate    float64
+	partWeights [6]float64 // [head, torso, left_arm, right_arm, left_leg, right_leg]
+	waypoints   []model.Point2D
+	wpIdx       int
+	pauseUntil  time.Time
+	manualGoal  *model.Point2D
 }
 
 // SimulatorSource synthesizes realistic multi-wall RSSI and 52-subcarrier OFDM CSI frames
@@ -145,10 +148,13 @@ func (s *SimulatorSource) setPersonCountLocked(n int) {
 	}
 	presets := []*simWalker{
 		{
-			id:   "sim-1",
-			name: "Walker A",
-			x:    2.8,
-			y:    3.2,
+			id:          "sim-1",
+			name:        "Walker A",
+			x:           2.8,
+			y:           3.2,
+			bodyGain:    1.28,
+			gaitRate:    0.95,
+			partWeights: [6]float64{0.24, 0.38, 0.11, 0.11, 0.08, 0.08},
 			waypoints: []model.Point2D{
 				{X: 3.0, Y: 3.0},
 				{X: 5.8, Y: 3.2},
@@ -160,10 +166,13 @@ func (s *SimulatorSource) setPersonCountLocked(n int) {
 			},
 		},
 		{
-			id:   "sim-2",
-			name: "Walker B",
-			x:    10.5,
-			y:    2.8,
+			id:          "sim-2",
+			name:        "Walker B",
+			x:           10.5,
+			y:           2.8,
+			bodyGain:    0.76,
+			gaitRate:    1.58,
+			partWeights: [6]float64{0.10, 0.18, 0.24, 0.24, 0.12, 0.12},
 			waypoints: []model.Point2D{
 				{X: 11.2, Y: 2.5},
 				{X: 11.4, Y: 7.6},
@@ -172,10 +181,13 @@ func (s *SimulatorSource) setPersonCountLocked(n int) {
 			},
 		},
 		{
-			id:   "sim-3",
-			name: "Walker C",
-			x:    3.5,
-			y:    7.8,
+			id:          "sim-3",
+			name:        "Walker C",
+			x:           3.5,
+			y:           7.8,
+			bodyGain:    1.02,
+			gaitRate:    1.26,
+			partWeights: [6]float64{0.10, 0.20, 0.10, 0.10, 0.25, 0.25},
 			waypoints: []model.Point2D{
 				{X: 2.4, Y: 7.6},
 				{X: 6.5, Y: 7.6},
@@ -362,10 +374,13 @@ simOuter:
 			// Thermal receiver noise (low baseline jitter).
 			rssi += s.rng.NormFloat64() * 0.35
 
-			// Compute human-body Fresnel shadowing and Doppler multipath agitation.
+			// Compute human-body Fresnel shadowing and DensePose band-selective CSI scattering.
 			totalBodyLoss := 0.0
 			totalDoppler := 0.0
-			for wi, w := range s.walkers {
+			var bandMod [6]float64
+			walkerGaitNum := 0.0
+			walkerGaitDen := 0.0
+			for _, w := range s.walkers {
 				excess := rfmath.FresnelExcessPath(ap.X, ap.Y, sensor.X, sensor.Y, w.x, w.y)
 				speed := 0.0
 				if !s.paused {
@@ -378,14 +393,24 @@ simOuter:
 
 				if influence > 0.05 {
 					// Body attenuation (dB) + dynamic step modulation.
-					osc := 0.55 + 0.45*math.Sin(s.phase*(1.2+0.35*float64(wi))+float64(ai*3+si))
-					bodyDrop := influence * (4.2 + 3.4*osc)
+					osc := 0.55 + 0.45*math.Sin(s.phase*w.gaitRate+float64(ai*3+si))
+					bodyDrop := influence * w.bodyGain * (4.0 + 3.2*osc)
 					if speed < 0.05 {
 						bodyDrop *= 0.35
 					}
+					wDoppler := influence * (0.15 + speed*0.65) * (0.82 + 0.18*w.bodyGain)
 					totalBodyLoss += bodyDrop
-					totalDoppler += influence * (0.15 + speed*0.65)
+					totalDoppler += wDoppler
+					walkerGaitNum += wDoppler * w.gaitRate
+					walkerGaitDen += wDoppler
+					for b := 0; b < 6; b++ {
+						bandMod[b] += wDoppler * (1.2 + 24.0*w.partWeights[b])
+					}
 				}
+			}
+			effGait := 1.2
+			if walkerGaitDen > 1e-6 {
+				effGait = walkerGaitNum / walkerGaitDen
 			}
 
 			rssi = rfmath.Clamp(rssi-totalBodyLoss+s.rng.NormFloat64()*(0.22+totalDoppler*0.95), -98, -18)
@@ -395,11 +420,17 @@ simOuter:
 			baseAmp := 18.0 + (rssi+95.0)*0.45
 			for k := 0; k < 52; k++ {
 				kf := float64(k) / 52.0
+				band := (k * 6) / 52
 				// Static room multipath frequency-selective envelope.
 				staticEnv := baseAmp * (0.85 + 0.25*math.Sin(kf*math.Pi*3.0+float64(ai+si)))
-				// Dynamic perturbation across subcarriers caused by moving body reflection.
-				dyn := totalDoppler * 5.2 * math.Sin(kf*math.Pi*7.0+s.phase*1.7+float64(ai*2+si))
-				noise := s.rng.NormFloat64() * (0.28 + totalDoppler*1.1)
+				// Per-band RF DensePose scattering shift with constructive/destructive polarity.
+				polarity := -1.0
+				if (k+ai)%2 == 0 {
+					polarity = 1.0
+				}
+				envMod := 0.58 + 0.42*math.Sin(kf*math.Pi*7.0+s.phase*effGait+float64(ai*2+si))
+				dyn := polarity * bandMod[band] * envMod
+				noise := s.rng.NormFloat64() * (0.28 + totalDoppler*0.95)
 				csi[k] = math.Max(1.0, math.Round((staticEnv+dyn+noise)*100)/100)
 			}
 

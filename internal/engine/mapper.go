@@ -48,6 +48,7 @@ type targetState struct {
 	trail      []model.Point2D
 	lastUpdate time.Time
 	missed     int
+	densepose  densePoseState
 }
 
 // Mapper processes incoming SignalFrames into real-time room coverage maps,
@@ -69,7 +70,348 @@ const (
 	maxFloorplanFingerprints = 512
 	maxFingerprintSignals    = 64
 	maxMeshOverrides         = 128
+
+	// RF DensePose-inspired person Re-ID parameters
+	densePoseDim            = 12
+	densePoseParts          = 6
+	densePoseCSIStrongSim   = 0.86
+	densePoseSpatialMinSim  = 0.60
+	densePoseCrossingFreeze = 1.6
 )
+
+type densePoseObs struct {
+	valid      bool
+	hasCSI     bool
+	embedding  [densePoseDim]float64
+	bodyParts  [densePoseParts]float64
+	shadowDB   float64
+	gaitHz     float64
+	heightEstM float64
+}
+
+func emptyDensePoseObs() densePoseObs {
+	return densePoseObs{
+		bodyParts:  [densePoseParts]float64{1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0},
+		heightEstM: 1.70,
+	}
+}
+
+type densePoseState struct {
+	signatureID     string
+	hasCSI          bool
+	obsCount        uint32
+	emaEmbedding    [densePoseDim]float64
+	emaParts        [densePoseParts]float64
+	shadowDB        float64
+	gaitHz          float64
+	heightEstM      float64
+	reidConfidence  float64
+	reidMatches     uint32
+	sigLocked       bool
+	lastReIDEventAt time.Time
+}
+
+func defaultDensePoseState(targetID string) densePoseState {
+	var zero [densePoseDim]float64
+	return densePoseState{
+		signatureID: computeDensePoseSignatureID(targetID, &zero, false),
+		emaParts:    [densePoseParts]float64{1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0},
+		heightEstM:  1.70,
+	}
+}
+
+func newDensePoseStateFromObs(targetID string, obs densePoseObs) densePoseState {
+	if !obs.valid {
+		return defaultDensePoseState(targetID)
+	}
+	conf := 0.72
+	if obs.hasCSI {
+		conf = 0.86
+	}
+	return densePoseState{
+		signatureID:    computeDensePoseSignatureID(targetID, &obs.embedding, obs.hasCSI),
+		hasCSI:         obs.hasCSI,
+		obsCount:       1,
+		emaEmbedding:   obs.embedding,
+		emaParts:       obs.bodyParts,
+		shadowDB:       obs.shadowDB,
+		gaitHz:         obs.gaitHz,
+		heightEstM:     obs.heightEstM,
+		reidConfidence: conf,
+	}
+}
+
+func (dp *densePoseState) update(targetID string, obs densePoseObs, similarity float64, frozen bool) {
+	if !obs.valid {
+		return
+	}
+	if dp.obsCount < math.MaxUint32 {
+		dp.obsCount++
+	}
+	if obs.hasCSI && !dp.hasCSI {
+		dp.hasCSI = true
+		dp.emaEmbedding = obs.embedding
+		dp.emaParts = obs.bodyParts
+		dp.shadowDB = obs.shadowDB
+		dp.gaitHz = obs.gaitHz
+		dp.heightEstM = obs.heightEstM
+		sim := similarity
+		if sim < 0.84 {
+			sim = 0.84
+		}
+		dp.reidConfidence = rfmath.Clamp(sim, 0, 1)
+		dp.signatureID = computeDensePoseSignatureID(targetID, &dp.emaEmbedding, true)
+		dp.sigLocked = false
+		return
+	}
+
+	alpha := 0.18
+	if frozen {
+		alpha = 0.03
+	} else if dp.obsCount <= 3 {
+		alpha = 0.42
+	}
+	for i := 0; i < densePoseDim; i++ {
+		dp.emaEmbedding[i] = (1.0-alpha)*dp.emaEmbedding[i] + alpha*obs.embedding[i]
+	}
+	normalizeVec12(&dp.emaEmbedding)
+
+	partSum := 0.0
+	for b := 0; b < densePoseParts; b++ {
+		dp.emaParts[b] = (1.0-alpha)*dp.emaParts[b] + alpha*obs.bodyParts[b]
+		partSum += dp.emaParts[b]
+	}
+	if partSum > 1e-6 {
+		for b := 0; b < densePoseParts; b++ {
+			dp.emaParts[b] /= partSum
+		}
+	}
+	dp.shadowDB = (1.0-alpha)*dp.shadowDB + alpha*obs.shadowDB
+	dp.gaitHz = (1.0-alpha)*dp.gaitHz + alpha*obs.gaitHz
+	dp.heightEstM = rfmath.Clamp((1.0-alpha)*dp.heightEstM+alpha*obs.heightEstM, 1.48, 2.02)
+	if isFinite(similarity) && similarity > 0 {
+		dp.reidConfidence = rfmath.Clamp(0.55*dp.reidConfidence+0.45*similarity, 0, 1)
+	}
+	if !dp.sigLocked && dp.obsCount >= 3 {
+		dp.signatureID = computeDensePoseSignatureID(targetID, &dp.emaEmbedding, dp.hasCSI)
+		dp.sigLocked = true
+	}
+}
+
+func (dp *densePoseState) toProfile(targetID string, active bool, speedMPS float64) *model.DensePoseProfile {
+	sigID := dp.signatureID
+	if sigID == "" {
+		sigID = computeDensePoseSignatureID(targetID, &dp.emaEmbedding, dp.hasCSI)
+	}
+	mode := "rssi_gait_profile"
+	if dp.hasCSI {
+		mode = "csi_densepose"
+	}
+	posture := "standing"
+	if !active {
+		posture = "stationary"
+	} else if speedMPS >= 1.95 {
+		posture = "running"
+	} else if speedMPS >= 0.28 {
+		posture = "walking"
+	} else if dp.hasCSI && dp.shadowDB > 1.2 && (dp.emaParts[0]+dp.emaParts[1]) < 0.34 {
+		posture = "crouching"
+	}
+
+	parts := make([]float64, densePoseParts)
+	partSum := 0.0
+	for b := 0; b < densePoseParts; b++ {
+		partSum += dp.emaParts[b]
+	}
+	for b := 0; b < densePoseParts; b++ {
+		v := dp.emaParts[b]
+		if partSum <= 1e-6 {
+			v = 1.0 / 6.0
+		}
+		parts[b] = math.Round(rfmath.Clamp(v, 0, 1)*1000) / 1000
+	}
+	emb := make([]float64, densePoseDim)
+	for i := 0; i < densePoseDim; i++ {
+		emb[i] = math.Round(dp.emaEmbedding[i]*1000) / 1000
+	}
+	height := dp.heightEstM
+	if height <= 0 {
+		height = 1.70
+	}
+	return &model.DensePoseProfile{
+		SignatureID:    sigID,
+		Mode:           mode,
+		Posture:        posture,
+		ReIDConfidence: math.Round(rfmath.Clamp(dp.reidConfidence, 0, 1)*100) / 100,
+		ReIDMatches:    dp.reidMatches,
+		HeightEstM:     math.Round(rfmath.Clamp(height, 1.48, 2.02)*100) / 100,
+		GaitHz:         math.Round(rfmath.Clamp(dp.gaitHz, 0, 3.5)*100) / 100,
+		BodyParts:      parts,
+		Embedding:      emb,
+	}
+}
+
+func normalizeVec12(v *[densePoseDim]float64) {
+	sq := 0.0
+	for i := 0; i < densePoseDim; i++ {
+		if isFinite(v[i]) {
+			sq += v[i] * v[i]
+		}
+	}
+	norm := math.Sqrt(sq)
+	if norm > 1e-9 && isFinite(norm) {
+		for i := 0; i < densePoseDim; i++ {
+			if isFinite(v[i]) {
+				v[i] /= norm
+			} else {
+				v[i] = 0
+			}
+		}
+	} else {
+		for i := 0; i < densePoseDim; i++ {
+			v[i] = 0
+		}
+	}
+}
+
+func cosineSim12(a, b *[densePoseDim]float64) float64 {
+	var dot, na, nb float64
+	for i := 0; i < densePoseDim; i++ {
+		dot += a[i] * b[i]
+		na += a[i] * a[i]
+		nb += b[i] * b[i]
+	}
+	denom := math.Sqrt(na * nb)
+	if denom <= 1e-9 || !isFinite(denom) {
+		return 0
+	}
+	return rfmath.Clamp(dot/denom, 0, 1)
+}
+
+func computeDensePoseSignatureID(seedID string, emb *[densePoseDim]float64, hasCSI bool) string {
+	hasEnergy := false
+	var h uint64 = 14695981039346656037
+	modeByte := byte('R')
+	if hasCSI {
+		modeByte = byte('C')
+	}
+	h ^= uint64(modeByte)
+	h *= 1099511628211
+	for i := 0; i < densePoseDim; i++ {
+		if math.Abs(emb[i]) > 1e-4 {
+			hasEnergy = true
+		}
+		q := int32(math.Round(rfmath.Clamp(emb[i]*12.0, -16.0, 16.0)))
+		h ^= uint64(uint32(q))
+		h *= 1099511628211
+	}
+	if !hasEnergy {
+		h = goStableHash(seedID)
+	}
+	return fmt.Sprintf("dp-%08x", uint32(h&0xffffffff))
+}
+
+func estimateRSSICadenceHz(window []float64, sampleRateHz float64) float64 {
+	if len(window) < 4 {
+		return 0
+	}
+	sum := 0.0
+	for _, v := range window {
+		sum += v
+	}
+	mean := sum / float64(len(window))
+	state := 0
+	transitions := 0
+	for _, v := range window {
+		diff := v - mean
+		if diff >= 0.32 {
+			if state == -1 {
+				transitions++
+			}
+			state = 1
+		} else if diff <= -0.32 {
+			if state == 1 {
+				transitions++
+			}
+			state = -1
+		}
+	}
+	durS := float64(len(window)-1) / rfmath.Clamp(sampleRateHz, 1.0, 30.0)
+	if durS <= 1e-4 {
+		return 0
+	}
+	return rfmath.Clamp((float64(transitions)*0.5)/durS, 0, 3.5)
+}
+
+// solveOptimalAssignment solves exact maximum-cardinality, minimum-total-cost assignment
+// for small bipartite graphs (active targets <= 3, resting gallery <= 8, candidate peaks <= 3).
+// Entries in costs < 0 represent disallowed edges. Returns row -> col (-1 if unmatched).
+func solveOptimalAssignment(costs [][]float64) []int {
+	rows := len(costs)
+	if rows == 0 {
+		return nil
+	}
+	cols := len(costs[0])
+	res := make([]int, rows)
+	for i := range res {
+		res[i] = -1
+	}
+	if cols == 0 {
+		return res
+	}
+	if rows <= cols {
+		bestCount := 0
+		bestCost := math.Inf(1)
+		cur := make([]int, rows)
+		for i := range cur {
+			cur[i] = -1
+		}
+		usedCol := make([]bool, cols)
+
+		var dfs func(r, matched int, costSum float64)
+		dfs = func(r, matched int, costSum float64) {
+			if matched+(rows-r) < bestCount {
+				return
+			}
+			if r == rows {
+				if matched > bestCount || (matched == bestCount && costSum+1e-9 < bestCost) {
+					bestCount = matched
+					bestCost = costSum
+					copy(res, cur)
+				}
+				return
+			}
+			for c := 0; c < cols; c++ {
+				if !usedCol[c] && costs[r][c] >= 0 {
+					usedCol[c] = true
+					cur[r] = c
+					dfs(r+1, matched+1, costSum+costs[r][c])
+					cur[r] = -1
+					usedCol[c] = false
+				}
+			}
+			dfs(r+1, matched, costSum)
+		}
+		dfs(0, 0, 0)
+		return res
+	}
+
+	// Transpose when rows > cols so recursion depth is min(rows, cols) <= 3.
+	tCosts := make([][]float64, cols)
+	for c := 0; c < cols; c++ {
+		tCosts[c] = make([]float64, rows)
+		for r := 0; r < rows; r++ {
+			tCosts[c][r] = costs[r][c]
+		}
+	}
+	colToRow := solveOptimalAssignment(tCosts)
+	for c, r := range colToRow {
+		if r >= 0 && r < rows {
+			res[r] = c
+		}
+	}
+	return res
+}
 
 func sanitizeHexColor(raw, fallback string) string {
 	s := strings.TrimSpace(raw)
@@ -422,14 +764,15 @@ func isFinite(v float64) bool {
 }
 
 type fadedTrail struct {
-	id       string
-	label    string
-	x, y     float64
-	z        float64
-	layer    string
-	method   string
-	lastSeen time.Time
-	trail    []model.Point2D
+	id        string
+	label     string
+	x, y      float64
+	z         float64
+	layer     string
+	method    string
+	lastSeen  time.Time
+	trail     []model.Point2D
+	densepose densePoseState
 }
 
 type lockedMeshPlacement struct {
@@ -1660,6 +2003,7 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 				trail = append(trail, p)
 			}
 		}
+		speedMPS := math.Round(math.Hypot(tg.tracker.VX, tg.tracker.VY)*100) / 100
 		targets = append(targets, model.TrackedTarget{
 			ID:         tg.id,
 			Label:      tg.label,
@@ -1670,12 +2014,13 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 			Layer:      tlayer,
 			VX:         math.Round(tg.tracker.VX*100) / 100,
 			VY:         math.Round(tg.tracker.VY*100) / 100,
-			SpeedMPS:   math.Round(math.Hypot(tg.tracker.VX, tg.tracker.VY)*100) / 100,
+			SpeedMPS:   speedMPS,
 			Confidence: math.Round(tg.confidence*100) / 100,
 			RoomID:     roomID,
 			RoomName:   roomName,
 			Method:     tg.method,
 			Trail:      trail,
+			DensePose:  tg.densepose.toProfile(tg.id, true, speedMPS),
 		})
 	}
 	for _, ft := range m.fadedTrails {
@@ -1688,16 +2033,18 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 		if len(valid) < 2 {
 			continue
 		}
+		ftDP := ft.densepose
 		targets = append(targets, model.TrackedTarget{
-			ID:     ft.id,
-			Label:  ft.label,
-			Active: false,
-			X:      ft.x,
-			Y:      ft.y,
-			Z:      ft.z,
-			Layer:  ft.layer,
-			Method: ft.method,
-			Trail:  valid,
+			ID:        ft.id,
+			Label:     ft.label,
+			Active:    false,
+			X:         ft.x,
+			Y:         ft.y,
+			Z:         ft.z,
+			Layer:     ft.layer,
+			Method:    ft.method,
+			Trail:     valid,
+			DensePose: ftDP.toProfile(ft.id, false, 0),
 		})
 	}
 
@@ -2762,6 +3109,160 @@ type peakCandidate struct {
 	x, y       float64
 	confidence float64
 	method     string
+	obs        densePoseObs
+}
+
+func (m *Mapper) estimatedSampleRateHzLocked() float64 {
+	if len(m.frameTimestamps) >= 2 {
+		span := m.frameTimestamps[len(m.frameTimestamps)-1].Sub(m.frameTimestamps[0]).Seconds()
+		if span > 0.1 {
+			return rfmath.Clamp(float64(len(m.frameTimestamps)-1)/span, 1.0, 30.0)
+		}
+	}
+	return 7.5
+}
+
+func (m *Mapper) extractDensePoseObservationLocked(px, py float64, links []model.LinkState) densePoseObs {
+	type wSig struct {
+		w  float64
+		st *signalTracker
+	}
+	var weighted []wSig
+	var closestFallback *signalTracker
+	closestEx := math.Inf(1)
+
+	for _, lk := range links {
+		if lk.Kind == "backhaul" {
+			continue
+		}
+		st := m.findSignalForLinkLocked(lk.Key)
+		if st == nil {
+			continue
+		}
+		ex := rfmath.FresnelExcessPath(lk.X1, lk.Y1, lk.X2, lk.Y2, px, py)
+		w := math.Exp(-ex/0.55) * (0.12 + lk.MotionScore)
+		if w > 0.025 {
+			weighted = append(weighted, wSig{w: w, st: st})
+		}
+		if ex < closestEx {
+			closestEx = ex
+			closestFallback = st
+		}
+	}
+	if len(weighted) == 0 {
+		if closestFallback != nil {
+			weighted = append(weighted, wSig{w: 0.25, st: closestFallback})
+		} else {
+			return emptyDensePoseObs()
+		}
+	}
+
+	fps := m.estimatedSampleRateHzLocked()
+
+	var wSum, shadowSum, dispSum, csiESum, cadSum, csiWSum float64
+	var csiBands [densePoseParts]float64
+
+	for _, ws := range weighted {
+		w := ws.w
+		st := ws.st
+		wSum += w
+		shadowSum += w * st.deltaDB
+		dispSum += w * st.stdDev
+		csiESum += w * st.csiEnergy
+		cadSum += w * estimateRSSICadenceHz(st.window, fps)
+
+		if len(st.lastCSI) >= densePoseParts && len(st.baselineCSI) == len(st.lastCSI) {
+			n := len(st.lastCSI)
+			var bandAcc [densePoseParts]float64
+			var bandCnt [densePoseParts]int
+			for k := 0; k < n; k++ {
+				b := (k * densePoseParts) / n
+				rel := math.Abs(st.lastCSI[k]-st.baselineCSI[k]) / (math.Abs(st.baselineCSI[k]) + 4.0)
+				if isFinite(rel) {
+					bandAcc[b] += rel
+					bandCnt[b]++
+				}
+			}
+			for b := 0; b < densePoseParts; b++ {
+				if bandCnt[b] > 0 {
+					csiBands[b] += w * (bandAcc[b] / float64(bandCnt[b]))
+				}
+			}
+			csiWSum += w
+		}
+	}
+	if wSum <= 1e-9 {
+		return emptyDensePoseObs()
+	}
+
+	shadowDB := shadowSum / wSum
+	dispDB := dispSum / wSum
+	csiE := csiESum / wSum
+	gaitHz := rfmath.Clamp(cadSum/wSum, 0, 3.5)
+
+	hasCSI := csiWSum > 1e-6
+	bodyParts := [densePoseParts]float64{1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0}
+	var heightEstM float64
+
+	if hasCSI {
+		bTot := 0.0
+		for b := 0; b < densePoseParts; b++ {
+			csiBands[b] /= csiWSum
+			bTot += csiBands[b]
+		}
+		if bTot > 1e-6 {
+			for b := 0; b < densePoseParts; b++ {
+				bodyParts[b] = csiBands[b] / bTot
+			}
+		}
+		heightEstM = rfmath.Clamp(
+			1.52+0.34*rfmath.Clamp(shadowDB/9.0, 0, 1)+0.30*(bodyParts[0]+bodyParts[1]-0.32),
+			1.48,
+			2.02,
+		)
+	} else {
+		shadowNorm := rfmath.Clamp(shadowDB/7.5, 0, 1)
+		dispNorm := rfmath.Clamp(dispDB/3.0, 0, 1)
+		cadNorm := rfmath.Clamp(gaitHz/2.2, 0, 1)
+		raw := [densePoseParts]float64{
+			0.14 + 0.10*shadowNorm,
+			0.30 + 0.16*shadowNorm,
+			0.11 + 0.08*dispNorm,
+			0.11 + 0.08*dispNorm,
+			0.17 + 0.10*cadNorm,
+			0.17 + 0.10*cadNorm,
+		}
+		sum := 0.0
+		for b := 0; b < densePoseParts; b++ {
+			sum += raw[b]
+		}
+		for b := 0; b < densePoseParts; b++ {
+			bodyParts[b] = raw[b] / sum
+		}
+		heightEstM = rfmath.Clamp(1.58+0.32*rfmath.Clamp(shadowDB/8.0, 0, 1), 1.52, 1.96)
+	}
+
+	var emb [densePoseDim]float64
+	for b := 0; b < densePoseParts; b++ {
+		emb[b] = bodyParts[b] * 2.4
+	}
+	emb[6] = rfmath.Clamp(shadowDB/10.0, 0, 1.2) * 0.75
+	emb[7] = rfmath.Clamp(dispDB/4.0, 0, 1.2) * 0.55
+	emb[8] = rfmath.Clamp(gaitHz/2.5, 0, 1.2) * 0.65
+	emb[9] = rfmath.Clamp(((bodyParts[0]+bodyParts[1])/(bodyParts[4]+bodyParts[5]+0.05))*0.35, 0, 1.2)
+	emb[10] = rfmath.Clamp(((bodyParts[2]+bodyParts[3])/(bodyParts[0]+bodyParts[1]+0.05))*0.45, 0, 1.2)
+	emb[11] = rfmath.Clamp(csiE*0.65, 0, 0.8)
+	normalizeVec12(&emb)
+
+	return densePoseObs{
+		valid:      true,
+		hasCSI:     hasCSI,
+		embedding:  emb,
+		bodyParts:  bodyParts,
+		shadowDB:   shadowDB,
+		gaitHz:     gaitHz,
+		heightEstM: heightEstM,
+	}
 }
 
 func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.LinkState) {
@@ -2839,6 +3340,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 				y:          cy,
 				confidence: rfmath.Clamp(cell.val, 0.25, 0.98),
 				method:     "rti",
+				obs:        m.extractDensePoseObservationLocked(cx, cy, links),
 			})
 		}
 	}
@@ -2846,7 +3348,10 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	// Method B: Active Device Localization (k-NN Fingerprinting or Trilateration)
 	if len(peaks) == 0 {
 		if x, y, conf, ok := m.localizeByKNNLocked(now); ok {
-			peaks = append(peaks, peakCandidate{x: x, y: y, confidence: conf, method: "knn"})
+			peaks = append(peaks, peakCandidate{
+				x: x, y: y, confidence: conf, method: "knn",
+				obs: m.extractDensePoseObservationLocked(x, y, links),
+			})
 		} else {
 			sensingCnt := 0
 			for _, lk := range links {
@@ -2856,7 +3361,10 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			}
 			if sensingCnt < 2 {
 				if x, y, conf, ok := m.localizeByTrilaterationLocked(now); ok {
-					peaks = append(peaks, peakCandidate{x: x, y: y, confidence: conf, method: "trilateration"})
+					peaks = append(peaks, peakCandidate{
+						x: x, y: y, confidence: conf, method: "trilateration",
+						obs: m.extractDensePoseObservationLocked(x, y, links),
+					})
 				}
 			}
 		}
@@ -2880,11 +3388,50 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	}
 	m.fadedTrails = keptFaded
 
-	// Associate peaks to existing trackers using greedy nearest-neighbor gating.
+	// Joint spatial (velocity-predicted) + DensePose cosine optimal assignment.
+	oldTargets := append([]*targetState(nil), m.targets...)
 	usedPeak := make([]bool, len(peaks))
-	alive := m.targets[:0]
+	costMatrix := make([][]float64, len(oldTargets))
+	simMatrix := make([][]float64, len(oldTargets))
+	predDT := rfmath.Clamp(dt, 0.05, 0.65)
+
+	for ti, tg := range oldTargets {
+		costMatrix[ti] = make([]float64, len(peaks))
+		simMatrix[ti] = make([]float64, len(peaks))
+		predX := tg.tracker.X + rfmath.Clamp(tg.tracker.VX*predDT, -1.2, 1.2)
+		predY := tg.tracker.Y + rfmath.Clamp(tg.tracker.VY*predDT, -1.2, 1.2)
+		for pi, pk := range peaks {
+			costMatrix[ti][pi] = -1
+			dCurr := rfmath.Dist(tg.tracker.X, tg.tracker.Y, pk.x, pk.y)
+			dPred := rfmath.Dist(predX, predY, pk.x, pk.y)
+			if dCurr >= 3.8 && dPred >= 3.8 {
+				continue
+			}
+			dEff := 0.65*dPred + 0.35*dCurr
+			cost := dEff / 3.8
+			sim := 0.0
+			if tg.densepose.obsCount >= 2 && pk.obs.valid {
+				sim = cosineSim12(&tg.densepose.emaEmbedding, &pk.obs.embedding)
+				bioW := 1.1
+				if tg.densepose.hasCSI && pk.obs.hasCSI {
+					bioW = 2.4
+				}
+				cost += bioW * (1.0 - sim)
+			}
+			simMatrix[ti][pi] = sim
+			costMatrix[ti][pi] = cost
+		}
+	}
+	assignments := solveOptimalAssignment(costMatrix)
+
+	peerPos := make([][2]float64, len(oldTargets))
+	for i, tg := range oldTargets {
+		peerPos[i] = [2]float64{tg.tracker.X, tg.tracker.Y}
+	}
+
+	alive := make([]*targetState, 0, len(oldTargets))
 	var newlyFaded []fadedTrail
-	for _, tg := range m.targets {
+	for ti, tg := range oldTargets {
 		valid := tg.trail[:0]
 		for _, p := range tg.trail {
 			if p.TS == 0 || p.TS >= cutoffMS {
@@ -2893,21 +3440,21 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 		}
 		tg.trail = valid
 
-		bestIdx := -1
-		bestDist := 3.8 // association gate in meters
-		for pi, pk := range peaks {
-			if usedPeak[pi] {
-				continue
-			}
-			d := rfmath.Dist(tg.tracker.X, tg.tracker.Y, pk.x, pk.y)
-			if d < bestDist {
-				bestDist = d
-				bestIdx = pi
-			}
+		pi := -1
+		if ti < len(assignments) {
+			pi = assignments[ti]
 		}
-		if bestIdx >= 0 {
-			pk := peaks[bestIdx]
-			usedPeak[bestIdx] = true
+		if pi >= 0 {
+			pk := peaks[pi]
+			usedPeak[pi] = true
+			sim := simMatrix[ti][pi]
+			nearPeer := false
+			for oi, pos := range peerPos {
+				if oi != ti && rfmath.Dist(pk.x, pk.y, pos[0], pos[1]) < densePoseCrossingFreeze {
+					nearPeer = true
+					break
+				}
+			}
 			tg.prevVX = tg.tracker.VX
 			tg.prevVY = tg.tracker.VY
 			tg.tracker.Update(pk.x, pk.y, dt)
@@ -2915,6 +3462,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			tg.method = pk.method
 			tg.lastUpdate = now
 			tg.missed = 0
+			tg.densepose.update(tg.id, pk.obs, sim, nearPeer)
 			pt := model.Point2D{
 				X:  math.Round(tg.tracker.X*100) / 100,
 				Y:  math.Round(tg.tracker.Y*100) / 100,
@@ -2939,15 +3487,16 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 					seenAt = now
 				}
 				newlyFaded = append(newlyFaded, fadedTrail{
-					id:       tg.id,
-					label:    tg.label,
-					x:        math.Round(tg.tracker.X*100) / 100,
-					y:        math.Round(tg.tracker.Y*100) / 100,
-					z:        tz,
-					layer:    tlayer,
-					method:   tg.method,
-					lastSeen: seenAt,
-					trail:    append([]model.Point2D(nil), tg.trail...),
+					id:        tg.id,
+					label:     tg.label,
+					x:         math.Round(tg.tracker.X*100) / 100,
+					y:         math.Round(tg.tracker.Y*100) / 100,
+					z:         tz,
+					layer:     tlayer,
+					method:    tg.method,
+					lastSeen:  seenAt,
+					trail:     append([]model.Point2D(nil), tg.trail...),
+					densepose: tg.densepose,
 				})
 			}
 		}
@@ -2966,88 +3515,57 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 		}
 	}
 
-	// Re-acquire stationary/archived targets before minting any new target ID so a target
-	// that stops moving for a long period and starts again keeps its original identity.
+	// Re-acquire stationary/archived people via joint spatial + DensePose biometric matching
+	// before minting any new person ID.
 	wasRoomCalm := len(m.targets) == 0
-	// Pass 1: spatial re-acquisition within targetReacquireGateM across all unmatched peaks.
-	for pi, pk := range peaks {
-		if usedPeak[pi] || len(m.targets) >= 3 {
-			continue
-		}
-		if fi := m.findReacquirableRestingTargetLocked(pk.x, pk.y, false); fi >= 0 {
-			usedPeak[pi] = true
-			m.reactivateRestingTargetLocked(fi, pk, now, nowMS, cutoffMS)
-		}
+	m.reacquireRestingTargetsLocked(peaks, usedPeak, false, now, nowMS, cutoffMS)
+	if wasRoomCalm {
+		m.reacquireRestingTargetsLocked(peaks, usedPeak, true, now, nowMS, cutoffMS)
 	}
-	// Pass 2: if the room was completely calm (0 active targets), resume the closest resting
-	// target even if the first detected wakeup peak shifted across the room after a long pause;
-	// otherwise spawn a new target for genuinely concurrent entrants.
+
+	// Spawn genuinely new people for any remaining unmatched peaks.
 	for pi, pk := range peaks {
 		if usedPeak[pi] || len(m.targets) >= 3 {
 			continue
-		}
-		if wasRoomCalm {
-			if fi := m.findReacquirableRestingTargetLocked(pk.x, pk.y, true); fi >= 0 {
-				usedPeak[pi] = true
-				m.reactivateRestingTargetLocked(fi, pk, now, nowMS, cutoffMS)
-				continue
-			}
 		}
 		usedPeak[pi] = true
 		m.nextTargetSeq++
+		id := fmt.Sprintf("target-%d", m.nextTargetSeq)
 		m.targets = append(m.targets, &targetState{
-			id:         fmt.Sprintf("target-%d", m.nextTargetSeq),
+			id:         id,
 			label:      fmt.Sprintf("Person %d", m.nextTargetSeq),
 			tracker:    NewTracker2D(pk.x, pk.y),
 			confidence: pk.confidence,
 			method:     pk.method,
 			trail:      []model.Point2D{{X: math.Round(pk.x*100) / 100, Y: math.Round(pk.y*100) / 100, TS: nowMS}},
 			lastUpdate: now,
+			densepose:  newDensePoseStateFromObs(id, pk.obs),
 		})
 	}
 }
 
-func (m *Mapper) reactivateRestingTargetLocked(fi int, pk peakCandidate, now time.Time, nowMS, cutoffMS int64) {
-	ft := m.fadedTrails[fi]
-	m.fadedTrails = append(m.fadedTrails[:fi], m.fadedTrails[fi+1:]...)
-	valid := make([]model.Point2D, 0, len(ft.trail)+1)
-	for _, p := range ft.trail {
-		if p.TS == 0 || p.TS >= cutoffMS {
-			valid = append(valid, p)
+func (m *Mapper) reacquireRestingTargetsLocked(
+	peaks []peakCandidate,
+	usedPeak []bool,
+	allowAnyDistance bool,
+	now time.Time,
+	nowMS, cutoffMS int64,
+) {
+	capacity := 3 - len(m.targets)
+	if capacity <= 0 || len(m.fadedTrails) == 0 {
+		return
+	}
+	var unmatchedPeaks []int
+	for pi := range peaks {
+		if !usedPeak[pi] {
+			unmatchedPeaks = append(unmatchedPeaks, pi)
 		}
 	}
-	pt := model.Point2D{
-		X:  math.Round(pk.x*100) / 100,
-		Y:  math.Round(pk.y*100) / 100,
-		TS: nowMS,
+	if len(unmatchedPeaks) == 0 {
+		return
 	}
-	if len(valid) == 0 ||
-		rfmath.Dist(valid[len(valid)-1].X, valid[len(valid)-1].Y, pt.X, pt.Y) >= 0.05 ||
-		nowMS-valid[len(valid)-1].TS >= 500 {
-		valid = append(valid, pt)
-		valid = thinTrail(valid, maxTrailPoints)
-	}
-	m.targets = append(m.targets, &targetState{
-		id:         ft.id,
-		label:      ft.label,
-		tracker:    NewTracker2D(pk.x, pk.y),
-		confidence: pk.confidence,
-		method:     pk.method,
-		trail:      valid,
-		lastUpdate: now,
-	})
-}
-
-func (m *Mapper) findReacquirableRestingTargetLocked(px, py float64, allowAnyDistance bool) int {
-	bestSpatialIdx := -1
-	bestSpatialDist := math.MaxFloat64
-	var bestSpatialSeen time.Time
-
-	bestAnyIdx := -1
-	bestAnyDist := math.MaxFloat64
-	var bestAnySeen time.Time
-
-	for i, ft := range m.fadedTrails {
+	var eligibleFaded []int
+	for fi, ft := range m.fadedTrails {
 		active := false
 		for _, tg := range m.targets {
 			if tg.id == ft.id {
@@ -3055,32 +3573,149 @@ func (m *Mapper) findReacquirableRestingTargetLocked(px, py float64, allowAnyDis
 				break
 			}
 		}
-		if active {
-			continue
+		if !active {
+			eligibleFaded = append(eligibleFaded, fi)
 		}
-		d := rfmath.Dist(ft.x, ft.y, px, py)
-		if d <= targetReacquireGateM {
-			if bestSpatialIdx < 0 || d+0.15 < bestSpatialDist || (math.Abs(d-bestSpatialDist) <= 0.15 && ft.lastSeen.After(bestSpatialSeen)) {
-				bestSpatialIdx = i
-				bestSpatialDist = d
-				bestSpatialSeen = ft.lastSeen
+	}
+	if len(eligibleFaded) == 0 {
+		return
+	}
+
+	maxRoomD := math.Hypot(m.floorplan.WidthM, m.floorplan.HeightM)
+	if maxRoomD < 6.0 {
+		maxRoomD = 6.0
+	}
+	costs := make([][]float64, len(eligibleFaded))
+	sims := make([][]float64, len(eligibleFaded))
+	for ri, fi := range eligibleFaded {
+		ft := &m.fadedTrails[fi]
+		costs[ri] = make([]float64, len(unmatchedPeaks))
+		sims[ri] = make([]float64, len(unmatchedPeaks))
+		for ci, pi := range unmatchedPeaks {
+			costs[ri][ci] = -1
+			pk := peaks[pi]
+			d := rfmath.Dist(ft.x, ft.y, pk.x, pk.y)
+			bioReady := ft.densepose.obsCount >= 2 && pk.obs.valid
+			sim := 0.0
+			if bioReady {
+				sim = cosineSim12(&ft.densepose.emaEmbedding, &pk.obs.embedding)
+			}
+			sims[ri][ci] = sim
+
+			bothCSI := bioReady && ft.densepose.hasCSI && pk.obs.hasCSI
+			strongCSIMatch := bothCSI && sim >= densePoseCSIStrongSim
+			spatialOK := d <= targetReacquireGateM && (!bioReady || sim >= densePoseSpatialMinSim)
+
+			if !allowAnyDistance && !strongCSIMatch && !spatialOK {
+				continue
+			}
+			normD := rfmath.Clamp(d/maxRoomD, 0, 1.5)
+			cost := normD
+			if bothCSI {
+				cost = 2.8*(1.0-sim) + 0.55*normD
+			} else if bioReady {
+				cost = 1.35*(1.0-sim) + 0.85*normD
+			}
+			costs[ri][ci] = cost
+		}
+	}
+
+	assignment := solveOptimalAssignment(costs)
+	type matchedPair struct {
+		fi   int
+		pi   int
+		sim  float64
+		cost float64
+	}
+	var pairs []matchedPair
+	for ri, ci := range assignment {
+		if ci >= 0 {
+			pairs = append(pairs, matchedPair{
+				fi:   eligibleFaded[ri],
+				pi:   unmatchedPeaks[ci],
+				sim:  sims[ri][ci],
+				cost: costs[ri][ci],
+			})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].cost < pairs[j].cost })
+	if len(pairs) > capacity {
+		pairs = pairs[:capacity]
+	}
+	// Remove from fadedTrails in descending index order.
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].fi > pairs[j].fi })
+
+	for _, mp := range pairs {
+		usedPeak[mp.pi] = true
+		pk := peaks[mp.pi]
+		ft := m.fadedTrails[mp.fi]
+		m.fadedTrails = append(m.fadedTrails[:mp.fi], m.fadedTrails[mp.fi+1:]...)
+
+		valid := make([]model.Point2D, 0, len(ft.trail)+1)
+		for _, p := range ft.trail {
+			if p.TS == 0 || p.TS >= cutoffMS {
+				valid = append(valid, p)
 			}
 		}
-		if allowAnyDistance {
-			if bestAnyIdx < 0 || d+0.5 < bestAnyDist || (math.Abs(d-bestAnyDist) <= 0.5 && ft.lastSeen.After(bestAnySeen)) {
-				bestAnyIdx = i
-				bestAnyDist = d
-				bestAnySeen = ft.lastSeen
-			}
+		pt := model.Point2D{
+			X:  math.Round(pk.x*100) / 100,
+			Y:  math.Round(pk.y*100) / 100,
+			TS: nowMS,
+		}
+		if len(valid) == 0 ||
+			rfmath.Dist(valid[len(valid)-1].X, valid[len(valid)-1].Y, pt.X, pt.Y) >= 0.05 ||
+			nowMS-valid[len(valid)-1].TS >= 500 {
+			valid = append(valid, pt)
+			valid = thinTrail(valid, maxTrailPoints)
+		}
+		if ft.densepose.reidMatches < math.MaxUint32 {
+			ft.densepose.reidMatches++
+		}
+		matchScore := mp.sim
+		if matchScore <= 0 {
+			matchScore = rfmath.Clamp(pk.confidence, 0.55, 0.90)
+		}
+		ft.densepose.update(ft.id, pk.obs, matchScore, false)
+		ft.densepose.reidConfidence = rfmath.Clamp(matchScore, 0, 1)
+
+		pauseDur := now.Sub(ft.lastSeen)
+		jumpM := rfmath.Dist(ft.x, ft.y, pk.x, pk.y)
+		shouldLog := (pauseDur >= 2*time.Second || jumpM >= 2.5) &&
+			(ft.densepose.lastReIDEventAt.IsZero() || now.Sub(ft.densepose.lastReIDEventAt) >= 12*time.Second)
+		if shouldLog {
+			ft.densepose.lastReIDEventAt = now
+		}
+
+		modeTag := "RSSI Gait"
+		if ft.densepose.hasCSI {
+			modeTag = "CSI DensePose"
+		}
+		sigID := ft.densepose.signatureID
+		if sigID == "" {
+			sigID = computeDensePoseSignatureID(ft.id, &ft.densepose.emaEmbedding, ft.densepose.hasCSI)
+			ft.densepose.signatureID = sigID
+		}
+		pct := int(math.Round(ft.densepose.reidConfidence * 100))
+
+		m.targets = append(m.targets, &targetState{
+			id:         ft.id,
+			label:      ft.label,
+			tracker:    NewTracker2D(pk.x, pk.y),
+			confidence: pk.confidence,
+			method:     pk.method,
+			trail:      valid,
+			lastUpdate: now,
+			densepose:  ft.densepose,
+		})
+		if shouldLog {
+			m.pushEventLocked(
+				"info",
+				"DensePose Re-ID",
+				fmt.Sprintf("Re-identified %s (%s, %d%% %s)", ft.label, sigID, pct, modeTag),
+				matchScore,
+			)
 		}
 	}
-	if bestSpatialIdx >= 0 {
-		return bestSpatialIdx
-	}
-	if allowAnyDistance {
-		return bestAnyIdx
-	}
-	return -1
 }
 
 // localizeByKNNLocked uses Weighted k-Nearest Neighbors (k=3) in RSSI signal space.

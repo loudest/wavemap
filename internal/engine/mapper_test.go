@@ -1160,3 +1160,306 @@ func TestEngineSecurityMacOUICSIOverflowAndLocalEvictionProtection(t *testing.T)
 		t.Fatalf("trusted local Wi-Fi AP must be protected from external UDP/HTTP flood eviction")
 	}
 }
+
+type testBiometricWalker struct {
+	x, y     float64
+	speed    float64
+	bodyGain float64
+	gaitRate float64
+	parts    [6]float64
+}
+
+func synthDensePoseFrame(ts time.Time, fp model.Floorplan, walkers []testBiometricWalker, phase float64) model.SignalFrame {
+	var aps, sensors []model.Anchor
+	for _, a := range fp.Anchors {
+		if a.Role == "sensor" {
+			sensors = append(sensors, a)
+		} else {
+			aps = append(aps, a)
+		}
+	}
+	var samples []model.SignalSample
+	for ai, ap := range aps {
+		for si, rx := range sensors {
+			d := rfmath.Dist(ap.X, ap.Y, rx.X, rx.Y)
+			wloss := rfmath.WallAttenuationAlongRay(ap.X, ap.Y, rx.X, rx.Y, fp.Walls)
+			baseRSSI := rfmath.PredictRSSI(ap.TxPower1m, fp.Calibration.PathLossExponent, d, wloss)
+			totalLoss := 0.0
+			var bandMod [6]float64
+			gaitNum := 0.0
+			gaitDen := 0.0
+			for _, w := range walkers {
+				ex := rfmath.FresnelExcessPath(ap.X, ap.Y, rx.X, rx.Y, w.x, w.y)
+				inf := math.Exp(-ex / 0.28)
+				if inf > 0.05 && w.speed > 0.05 {
+					osc := 0.55 + 0.45*math.Sin(phase*w.gaitRate+float64(ai*3+si))
+					totalLoss += inf * w.bodyGain * (4.2 + 3.0*osc)
+					wd := inf * (0.25 + w.speed*0.65) * (0.82 + 0.18*w.bodyGain)
+					gaitNum += wd * w.gaitRate
+					gaitDen += wd
+					for b := 0; b < 6; b++ {
+						bandMod[b] += wd * (1.2 + 24.0*w.parts[b])
+					}
+				}
+			}
+			effGait := 1.2
+			if gaitDen > 1e-6 {
+				effGait = gaitNum / gaitDen
+			}
+			rssi := rfmath.Clamp(baseRSSI-totalLoss, -98, -20)
+			baseAmp := 22.0 + (baseRSSI+95.0)*0.35
+			csi := make([]float64, 52)
+			for k := 0; k < 52; k++ {
+				kf := float64(k) / 52.0
+				band := (k * 6) / 52
+				staticEnv := baseAmp * (0.88 + 0.2*math.Sin(kf*math.Pi*3.0+float64(ai+si)))
+				pol := -1.0
+				if (k+ai)%2 == 0 {
+					pol = 1.0
+				}
+				envMod := 0.62 + 0.38*math.Sin(kf*math.Pi*7.0+phase*effGait+float64(ai*2+si))
+				csi[k] = math.Max(1.0, math.Round((staticEnv+pol*bandMod[band]*envMod)*100)/100)
+			}
+			samples = append(samples, model.SignalSample{
+				SourceNode:  rx.NodeID,
+				BSSID:       ap.BSSID,
+				SSID:        ap.Label,
+				Channel:     36 + ai*8,
+				FreqMHz:     5180 + ai*40,
+				WiFiGen:     "Wi-Fi 6",
+				RSSI:        math.Round(rssi*10) / 10,
+				Noise:       -95,
+				LinkQuality: 0.8,
+				CSI:         csi,
+			})
+		}
+	}
+	return model.SignalFrame{
+		Timestamp:  ts,
+		SourceMode: model.SourceSimulator,
+		Interface:  "sim0",
+		Samples:    samples,
+	}
+}
+
+func densePoseTestFloorplan() model.Floorplan {
+	fp := sampleFloorplan()
+	fp.Walls = nil
+	fp.Anchors = []model.Anchor{
+		{ID: "ap-nw", Label: "AP-NW", Role: "ap", BSSID: "aa:bb:cc:00:00:01", X: 1.0, Y: 1.0, TxPower1m: -38},
+		{ID: "ap-ne", Label: "AP-NE", Role: "ap", BSSID: "aa:bb:cc:00:00:02", X: 9.0, Y: 1.0, TxPower1m: -38},
+		{ID: "ap-sw", Label: "AP-SW", Role: "ap", BSSID: "aa:bb:cc:00:00:03", X: 1.0, Y: 7.0, TxPower1m: -38},
+		{ID: "ap-se", Label: "AP-SE", Role: "ap", BSSID: "aa:bb:cc:00:00:04", X: 9.0, Y: 7.0, TxPower1m: -38},
+		{ID: "rx-w", Label: "RX-W", Role: "sensor", NodeID: "node-w", X: 2.2, Y: 4.0},
+		{ID: "rx-c", Label: "RX-C", Role: "sensor", NodeID: "node-c", X: 5.0, Y: 4.0},
+		{ID: "rx-e", Label: "RX-E", Role: "sensor", NodeID: "node-e", X: 7.8, Y: 4.0},
+	}
+	return fp
+}
+
+func TestDensePoseCSIBiometricReIDAcrossOppositeSides(t *testing.T) {
+	fp := densePoseTestFloorplan()
+	m := NewMapper(fp)
+	t0 := time.Now()
+
+	for i := 0; i < 8; i++ {
+		m.ProcessFrame(synthDensePoseFrame(t0.Add(time.Duration(i*150)*time.Millisecond), fp, nil, 0))
+	}
+
+	personA := testBiometricWalker{
+		x: 1.6, y: 2.5, speed: 1.2, bodyGain: 1.38, gaitRate: 0.92,
+		parts: [6]float64{0.26, 0.40, 0.10, 0.10, 0.07, 0.07},
+	}
+	personB := testBiometricWalker{
+		x: 8.4, y: 2.5, speed: 1.35, bodyGain: 0.92, gaitRate: 1.62,
+		parts: [6]float64{0.08, 0.14, 0.12, 0.12, 0.27, 0.27},
+	}
+
+	for i := 0; i < 12; i++ {
+		sway := (float64(i%3) - 1.0) * 0.22
+		wa := personA
+		wa.x = 1.6 + sway*0.5
+		wa.y = 2.5 + sway
+		wb := personB
+		wb.x = 8.4 - sway*0.5
+		wb.y = 2.5 - sway
+		m.ProcessFrame(synthDensePoseFrame(
+			t0.Add(time.Duration((8+i)*150)*time.Millisecond),
+			fp,
+			[]testBiometricWalker{wa, wb},
+			float64(i)*0.7,
+		))
+	}
+
+	snapBoth := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var activeBoth []model.TrackedTarget
+	for _, tg := range snapBoth.Targets {
+		if tg.Active {
+			activeBoth = append(activeBoth, tg)
+		}
+	}
+	if len(activeBoth) != 2 {
+		t.Fatalf("expected 2 active people, got %+v", activeBoth)
+	}
+	var westT, eastT *model.TrackedTarget
+	for i := range activeBoth {
+		if activeBoth[i].X < 5.0 {
+			westT = &activeBoth[i]
+		} else {
+			eastT = &activeBoth[i]
+		}
+	}
+	if westT == nil || eastT == nil || westT.DensePose == nil || eastT.DensePose == nil {
+		t.Fatalf("expected both west and east people with DensePose profiles, got %+v", activeBoth)
+	}
+	if westT.DensePose.Mode != "csi_densepose" || eastT.DensePose.Mode != "csi_densepose" {
+		t.Fatalf("expected csi_densepose mode, got %q / %q", westT.DensePose.Mode, eastT.DensePose.Mode)
+	}
+	if westT.DensePose.SignatureID == eastT.DensePose.SignatureID {
+		t.Fatalf("expected distinct biometric signatures, both got %q", westT.DensePose.SignatureID)
+	}
+	if westT.DensePose.HeightEstM <= eastT.DensePose.HeightEstM {
+		t.Fatalf("expected taller torso-dominant estimate for Person A: %.2f vs %.2f", westT.DensePose.HeightEstM, eastT.DensePose.HeightEstM)
+	}
+	idA := westT.ID
+	sigA := westT.DensePose.SignatureID
+
+	tCalm := t0.Add(24 * 150 * time.Millisecond)
+	for i := 0; i < 24; i++ {
+		m.ProcessFrame(synthDensePoseFrame(tCalm.Add(time.Duration(i*200)*time.Millisecond), fp, nil, 0))
+	}
+	snapRest := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	for _, tg := range snapRest.Targets {
+		if tg.Active {
+			t.Fatalf("expected all people resting after calm period, got %+v", tg)
+		}
+	}
+
+	// Person A wakes up on East side (where Person B rested); DensePose must re-identify idA.
+	tWake := tCalm.Add(26 * 200 * time.Millisecond)
+	for i := 0; i < 8; i++ {
+		sway := (float64(i%3) - 1.0) * 0.20
+		waEast := personA
+		waEast.x = 8.4 + sway*0.5
+		waEast.y = 2.5 + sway
+		m.ProcessFrame(synthDensePoseFrame(
+			tWake.Add(time.Duration(i*150)*time.Millisecond),
+			fp,
+			[]testBiometricWalker{waEast},
+			float64(i)*0.65,
+		))
+	}
+	snapReID := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var activeReID []model.TrackedTarget
+	for _, tg := range snapReID.Targets {
+		if tg.Active {
+			activeReID = append(activeReID, tg)
+		}
+	}
+	if len(activeReID) != 1 {
+		t.Fatalf("expected 1 active re-identified person, got %+v", activeReID)
+	}
+	if activeReID[0].ID != idA {
+		t.Fatalf("expected RF DensePose to re-identify Person A (%s) on opposite side, got %+v", idA, activeReID[0])
+	}
+	if activeReID[0].DensePose == nil || activeReID[0].DensePose.SignatureID != sigA || activeReID[0].DensePose.ReIDMatches < 1 {
+		t.Fatalf("expected preserved signature %q and reid_matches >= 1, got %+v", sigA, activeReID[0].DensePose)
+	}
+}
+
+func TestDensePoseOptimalAssignmentPreventsCrossingSwap(t *testing.T) {
+	var embA, embB [densePoseDim]float64
+	embA[0] = 0.55
+	embA[1] = 0.72
+	embA[6] = 0.42
+	normalizeVec12(&embA)
+
+	embB[4] = 0.64
+	embB[5] = 0.64
+	embB[8] = 0.42
+	normalizeVec12(&embB)
+
+	simAA := cosineSim12(&embA, &embA)
+	simAB := cosineSim12(&embA, &embB)
+	if simAA <= 0.99 || simAB >= 0.25 {
+		t.Fatalf("unexpected cosine sims: self=%.3f cross=%.3f", simAA, simAB)
+	}
+	costs := [][]float64{
+		{0.45/3.8 + 2.4*(1.0-simAA), 0.30/3.8 + 2.4*(1.0-simAB)},
+		{0.30/3.8 + 2.4*(1.0-simAB), 0.45/3.8 + 2.4*(1.0-simAA)},
+	}
+	assigned := solveOptimalAssignment(costs)
+	if len(assigned) != 2 || assigned[0] != 0 || assigned[1] != 1 {
+		t.Fatalf("expected [0 1] crossing assignment without swap, got %v", assigned)
+	}
+}
+
+func TestDensePoseRSSIOnlyFallbackModeAndBounds(t *testing.T) {
+	m := NewMapper(sampleFloorplan())
+	t0 := time.Now()
+	for i := 0; i < 8; i++ {
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{{
+				SourceNode:  "local",
+				BSSID:       "mac:en0:connected:ch161",
+				SSID:        "OfficeWiFi (connected)",
+				Channel:     161,
+				FreqMHz:     5805,
+				WiFiGen:     "Wi-Fi 6",
+				RSSI:        -46,
+				Noise:       -95,
+				LinkQuality: 0.85,
+			}},
+		})
+	}
+	for i := 8; i < 16; i++ {
+		dip := -2.5
+		if i%2 == 1 {
+			dip = -4.5
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{{
+				SourceNode:  "local",
+				BSSID:       "mac:en0:connected:ch161",
+				SSID:        "OfficeWiFi (connected)",
+				Channel:     161,
+				FreqMHz:     5805,
+				WiFiGen:     "Wi-Fi 6",
+				RSSI:        -46 + dip,
+				Noise:       -95,
+				LinkQuality: 0.78,
+			}},
+		})
+	}
+	snap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var active *model.TrackedTarget
+	for i := range snap.Targets {
+		if snap.Targets[i].Active {
+			active = &snap.Targets[i]
+			break
+		}
+	}
+	if active == nil || active.DensePose == nil {
+		t.Fatalf("expected active RSSI-only target with DensePose fallback, got %+v", snap.Targets)
+	}
+	dp := active.DensePose
+	if dp.Mode != "rssi_gait_profile" || !strings.HasPrefix(dp.SignatureID, "dp-") {
+		t.Fatalf("unexpected RSSI fallback profile: %+v", dp)
+	}
+	if len(dp.BodyParts) != 6 || len(dp.Embedding) != 12 {
+		t.Fatalf("unexpected DensePose dimensions: parts=%d emb=%d", len(dp.BodyParts), len(dp.Embedding))
+	}
+	sum := 0.0
+	for _, v := range dp.BodyParts {
+		sum += v
+	}
+	if math.Abs(sum-1.0) > 0.03 {
+		t.Fatalf("expected body_parts sum ~1.0, got %.3f", sum)
+	}
+}
