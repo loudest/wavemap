@@ -45,6 +45,7 @@ make verify   # Run full lint, test, build, and live smoke harness
 | [Setup, Building & Deployment](docs/setup-and-deployment.md) | Rust-first backend auto-detection, running on MacOS, Ubuntu Linux `systemd` installation, and SSH tunneling. |
 | [Security & Hardening](docs/security.md) | Loopback defaults, DNS rebinding/CSRF guards, scoped Worker CSP, Local LLM SSRF controls, HTTP/JSON limits, and storage/capability hygiene. |
 | [UDP CSI & Multi-Node Protocol](docs/udp-csi-protocol.md) | Disabled-in-UI / implemented-in-backend UDP CSI & `POST /api/ingest` JSON schema and built-in `emit-udp` test emitter. |
+| [CLI & HTTP/SSE API Reference](docs/api-reference.md) | Complete CLI flags (`wavemap`, `emit-udp`), all 23 `/api/*` endpoints, and SSE stream overview. |
 | [Architecture & Agentic Harness](docs/architecture-and-agents.md) | Project layout, Rust/Go parity invariants, `harness/run.sh`, evaluation rubric, and `.agents/skills/`. |
 
 ## License

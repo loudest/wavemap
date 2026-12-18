@@ -97,13 +97,13 @@ run_lint() {
   # 4 & 5. Validate zero em dashes (U+2014), .agents/hooks.json, and SKILL.md frontmatter
   if command -v python3 >/dev/null 2>&1; then
     if ! python3 - "$ROOT_DIR" <<'PY'
-import json, os, sys
+import json, os, re, sys
 
 root = sys.argv[1]
 em_dash = "\u2014"
 check_paths = [
     "AGENTS.md", "README.md", "Makefile", "cmd", "internal",
-    "rust/src", "rust/Cargo.toml", "deploy", "scripts", "harness", ".agents",
+    "rust/src", "rust/Cargo.toml", "docs", "deploy", "scripts", "harness", ".agents",
 ]
 em_hits = []
 for rel in check_paths:
@@ -144,9 +144,35 @@ for entry in sorted(os.listdir(skills_dir)):
         fm = text.split("---\n", 2)[1]
         assert "name:" in fm and "description:" in fm, f"{p} missing name/description"
 assert len(skill_files) >= 1, "at least one skill required"
+
+# Validate relative markdown links in README.md and docs/*.md
+link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+md_files = [os.path.join(root, "README.md")]
+docs_dir = os.path.join(root, "docs")
+if os.path.isdir(docs_dir):
+    for fn in sorted(os.listdir(docs_dir)):
+        if fn.endswith(".md"):
+            md_files.append(os.path.join(docs_dir, fn))
+broken_links = []
+for fp in md_files:
+    if not os.path.isfile(fp):
+        continue
+    txt = open(fp, "r", encoding="utf-8").read()
+    for target in link_re.findall(txt):
+        if target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        clean = target.split("#", 1)[0]
+        if not clean:
+            continue
+        resolved = os.path.normpath(os.path.join(os.path.dirname(fp), clean))
+        if not os.path.exists(resolved):
+            broken_links.append(f"{os.path.relpath(fp, root)} -> {target}")
+if broken_links:
+    sys.stderr.write("broken markdown links: " + ", ".join(broken_links) + "\n")
+    sys.exit(1)
 PY
     then
-      issues+=("em dash check or .agents/hooks.json / SKILL.md validation failed")
+      issues+=("em dash check, markdown links, or .agents/hooks.json / SKILL.md validation failed")
     fi
   else
     EM_BYTES="$(printf '\342\200\224')"
@@ -158,6 +184,7 @@ PY
       "$ROOT_DIR/internal" \
       "$ROOT_DIR/rust/src" \
       "$ROOT_DIR/rust/Cargo.toml" \
+      "$ROOT_DIR/docs" \
       "$ROOT_DIR/deploy" \
       "$ROOT_DIR/scripts" \
       "$ROOT_DIR/harness" \
@@ -190,7 +217,7 @@ PY
     return 1
   fi
 
-  record_stage "lint" "PASS" "zero-deps, zero-swift, zero-em-dash, valid skills & hooks"
+  record_stage "lint" "PASS" "zero-deps, zero-swift, zero-em-dash, valid docs links, skills & hooks"
 }
 
 run_tests() {

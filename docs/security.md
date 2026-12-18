@@ -2,12 +2,12 @@
 
 [Back to README](../README.md)
 
-WaveMap is designed for local loopback operation by default and enforces defense-in-depth identically across both the Rust and Go backends:
+WaveMap is designed for local loopback operation by default and enforces defense-in-depth across both the Rust and Go backends:
 
 ## Network & Origin Isolation
 
 - **Loopback-Only Defaults**: HTTP listens on `127.0.0.1:8080` and UDP CSI on `127.0.0.1:5500` by default (including `deploy/wavemap.service`). Binding either HTTP or UDP CSI to any non-loopback address (including explicit LAN IPs, `0.0.0.0`, or `:port`) logs a startup security warning; `--hz` is clamped to `1..=60` and `--udp-addr` is validated at startup.
-- **DNS Rebinding & Cross-Site Protection**: Loopback listeners reject non-loopback `Host` headers (`403`) on all routes including `/api/stream`. Mutating endpoints and sensitive read routes (`/api/state`, `/api/stream`, `/api/recordings`, `/api/walls/*`) enforce Same-Origin `Origin` and `Sec-Fetch-Site` validation and reject duplicate security headers.
+- **DNS Rebinding & Cross-Site Protection**: Loopback listeners reject non-loopback `Host` headers (`403`) on all routes including `/api/stream`. All mutating endpoints (`POST`, `PUT`, `DELETE`, `PATCH`) and sensitive read routes (`GET /api/state`, `/api/stream`, `/api/recordings`, `/api/walls/config`, `/api/walls/context`) enforce Same-Origin `Origin` and `Sec-Fetch-Site` validation and reject duplicate security headers.
 
 ## Browser Headers, Scoped Worker CSP & Local LLM Guards
 
@@ -17,8 +17,9 @@ WaveMap is designed for local loopback operation by default and enforces defense
 
 ## HTTP Wire, JSON & Input Limits
 
-- **HTTP Wire Parsing**: Bounded request lines, headers, query params (`64`), `1 MiB` request bodies (`413`), chunk counts (`4096`), and total `15s` request read deadlines (`408`); strict origin-form targets, UTF-8 request validation, ASCII-digit-only `Content-Length`, exact single `Transfer-Encoding: chunked` with ASCII-hex sizes, `Content-Length` + `Transfer-Encoding` request-smuggling rejection, trailing JSON token rejection (`400`), and strict optional JSON (`400`/`413`) on calibration, recording, and LLM endpoints.
-- **JSON & Telemetry Bounds**: RFC 8259 control-byte (`< 0x20`) and hex-only `\uXXXX` enforcement, JSON nesting depth (`64`) and value count (`32_768`) caps, finite-number validation, scan beacon-flood (`512`) / MLO link (`16`) / `/proc/net/wireless` (`64`) / calibration map (`512`) / frame timestamp (`2048`) caps, canonical `Wi-Fi 1..8` allowlist normalization, and full `Floorplan` / interface / `udp_addr` / RSSI sanitization.
+- **Shared Across Both Backends**: `1 MiB` request body cap (`413`), `Content-Length` + `Transfer-Encoding` and duplicate `Transfer-Encoding` smuggling rejection (`400` in Rust, `400`/`501` in Go `net/http`), trailing JSON token rejection (`400`), strict optional JSON (`400`/`413`) on calibration, recording, and LLM endpoints, RFC 8259 control-byte and hex `\uXXXX` rejection, finite-number validation, scan beacon-flood (`512`) / MLO link (`16`) / `/proc/net/wireless` (`64`) / calibration map (`512`) / frame timestamp (`2048`) caps, canonical `Wi-Fi 1..8` allowlist normalization, and full `Floorplan` / interface / `udp_addr` / RSSI sanitization.
+- **Rust Custom HTTP & JSON Parser Bounds**: Bounded request lines (`4 KiB`), header lines (`8 KiB`), header count (`64`), query params (`64`), chunk counts (`4096`), total `15s` request read deadlines (`408`), strict origin-form targets, UTF-8 request body validation, ASCII-digit-only `Content-Length`, exact single `Transfer-Encoding: chunked` with ASCII-hex sizes, JSON nesting depth cap (`64`), and JSON value count cap (`32_768`).
+- **Go Stdlib `net/http` & `encoding/json` Bounds**: `MaxHeaderBytes: 16 KiB`, `ReadHeaderTimeout: 10s`, `IdleTimeout: 60s`, `http.MaxBytesReader` (`1 MiB`), and Go stdlib `encoding/json` max nesting depth (`10_000`).
 
 ## Privileged Binary, Subprocess & Storage Safety
 

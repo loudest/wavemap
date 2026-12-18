@@ -5,8 +5,8 @@
 ## Project Structure
 
 - `rust/`: Preferred zero-dependency Rust backend (`Cargo.toml` + `src/{main,json,model,rfmath,capture,macos_wifi,engine,llm,store,server}.rs`), embedding `internal/server/web/*`.
-- `cmd/wavemap/` & `internal/`: Fallback zero-dependency Go backend (`model`, `rfmath`, `capture`, `engine`, `store`, `server`) and shared embedded web UI (`internal/server/web/`).
-- `docs/`: Modular documentation guides and anonymized 1080p demo previews (`wavemap-demo-2d.png`, `wavemap-demo-side.png`).
+- `cmd/wavemap/` & `internal/`: Fallback zero-dependency Go backend (`model`, `rfmath`, `capture`, `engine`, `store` including `open_{unix,other}.go`, `server` including `llm.go`) and shared embedded web UI (`internal/server/web/`).
+- `docs/`: Modular documentation guides (including [API & CLI Reference](api-reference.md)) and anonymized 1080p demo previews (`wavemap-demo-2d.png`, `wavemap-demo-side.png`).
 - `harness/` & `.agents/`: Executable agent verification harness, evaluation rubric, 5 workspace skills, and lifecycle hooks.
 - `scripts/build.sh` & `Makefile`: Rust-first toolchain detection and build automation.
 - `deploy/wavemap.service` & `scripts/install-ubuntu.sh`: Hardened Ubuntu systemd deployment assets with Rust-first detection.

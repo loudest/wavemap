@@ -33,8 +33,8 @@ Batch format is also supported using a `"samples": [...]` array (up to `256` sam
 
 ## Built-In Local Test Emitter
 
-To test UDP CSI ingestion locally, start WaveMap with `--mode udp_csi --udp-addr 127.0.0.1:5500` and run the built-in test emitter:
+To test UDP CSI ingestion locally, start WaveMap with `--mode udp_csi --udp-addr 127.0.0.1:5500` and run the built-in test emitter (always include the `s` unit suffix on `--duration` so it works identically on both Rust and Go backends):
 
 ```bash
-./dist/wavemap emit-udp --target 127.0.0.1:5500 --node node-west --bssid aa:bb:cc:11:22:01 --duration 30
+./dist/wavemap emit-udp --target 127.0.0.1:5500 --node node-west --bssid aa:bb:cc:11:22:01 --duration 30s
 ```

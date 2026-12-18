@@ -4,7 +4,7 @@ Every agent change should satisfy all applicable gates below before committing.
 
 ## 1. Architecture, Parity & Security Gates
 - [ ] Rust (`rust/`) is auto-detected and preferred over Go (`cmd/wavemap/`, `internal/`) when installed.
-- [ ] Zero external Rust crates (`rust/Cargo.toml` `[dependencies]` empty) and zero external Go modules (`go.mod` has no `require`).
+- [ ] Zero external Rust crates (`rust/Cargo.toml` has no external entries in `[dependencies]`) and zero external Go modules (`go.mod` has no `require`).
 - [ ] Zero Swift source files exist in the repository.
 - [ ] Any API, SSE, RF math, wall inference, Mesh locking, target persistence, trail retention, or security change is implemented identically in both Rust and Go.
 - [ ] Both MacOS and Linux capture drivers verify Wi-Fi-only interfaces (rejecting Ethernet/bridge/loopback) and support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 1 through Wi-Fi 8 (802.11b/a/g/n/ac/ax/be/bn, including Linux Wi-Fi 7/8 MLO).
@@ -26,5 +26,5 @@ Every agent change should satisfy all applicable gates below before committing.
 - [ ] Enabling `Above (+Z)` or `Below (-Z)` (or clicking `Side` / `3D Orbit`) switches to 3D mode (`YOU` = dark red Pyramid, Wi-Fi/Mesh = shaded Cubes, People = multi-color Orbs, 3D legend visible) with a working `Auto Orbit` toggle (`O`); disabling both vertical layers switches back to 2D.
 - [ ] Movement-inferred walls (`inferred_walls`) default to **Edge (No LLM)** in Settings (with optional **Browser 3B** WebGPU and **Local Server** loopback modes), render when `Walls` is enabled, and increment the `WALLS` header chip as movement explores the room.
 - [ ] Mesh and Wi-Fi node coordinates remain static (0.00m drift) across live RSSI fluctuations; `AUTO: OFF` hides satellites and highlights the connected Router (`ROUTER LOCATION (FROM YOU)`, `ROUTER:`, `[ROUTER]`).
-- [ ] Target dotted trails use distinct per-target colors, honor Settings -> Trail Duration (default `10m`, max `60m`), and retain original target identity when movement resumes after a pause.
+- [ ] Person dotted trails use distinct per-person colors, honor `Settings -> Visible Dotted Trails` (default `10m`, max `60m`), and retain original person identity when movement resumes after a pause.
 - [ ] Zero browser console errors, page errors, or failed HTTP requests.

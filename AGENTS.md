@@ -20,7 +20,7 @@ This repository is structured as an agentic codebase with an executable verifica
    - Keep full Go fallback parity (used when Rust is unavailable or for static Linux cross-compilation from MacOS).
    - Never add Swift code or Swift compilation steps.
 2. **Zero External Dependencies**:
-   - `rust/Cargo.toml` must have an empty `[dependencies]` section (Rust stdlib + MacOS CoreWLAN FFI only).
+   - `rust/Cargo.toml` must have zero external entries in `[dependencies]` (or omit `[dependencies]` entirely; Rust stdlib + MacOS CoreWLAN FFI only).
    - `go.mod` must have zero external `require` entries (Go stdlib only).
    - `internal/server/web/` must require no Node/npm build pipeline.
 3. **Dual-Backend Parity**:

@@ -32,6 +32,6 @@ Follow this procedure to detect toolchains, verify repository invariants, run Ru
 
 ## Validation
 
-- Confirm `dist/wavemap` exists and is executable (Rust release build is ~1.2 MB; Go fallback is ~7 MB).
+- Confirm `dist/wavemap` exists and is executable (Rust release build is ~1.3 MB; Go fallback is ~7.4-8.1 MB).
 - Confirm zero compiler warnings in `cargo test` and `cargo build --release`, and zero issues from `go vet ./...` and `go test -race ./...`.
 - Confirm zero external dependencies in `rust/Cargo.toml` and `go.mod`, zero `.swift` files, valid `.agents/hooks.json` and `SKILL.md` frontmatter, and zero em dashes (U+2014).

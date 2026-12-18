@@ -79,8 +79,11 @@ Then open `http://127.0.0.1:8080` locally.
 
 ### Running Manually on Ubuntu
 
+For single-user testing (on multi-user machines, prefer `sudo ./scripts/install-ubuntu.sh` so the capability-bearing binary is restricted to `root:wavemap` mode `0750`):
+
 ```bash
 sudo apt install iw
+chmod 0750 ./dist/wavemap
 sudo setcap cap_net_admin,cap_net_raw+eip ./dist/wavemap
 ./dist/wavemap --listen 127.0.0.1:8080 --mode linux_iw --iface wlan0
 ```

@@ -173,7 +173,7 @@ fn print_usage() {
         "WaveMap (Rust Backend) - Wi-Fi Room Mapper & Movement Tracker (Linux / macOS)\n\n\
          Usage:\n\
          \twavemap [--listen 127.0.0.1:8080] [--data-dir ./data] [--mode auto|macos_wifi|linux_iw|linux_proc|udp_csi|simulator] [--iface en0|wlan0] [--udp-addr 127.0.0.1:5500] [--hz 8]\n\
-         \twavemap emit-udp [--target 127.0.0.1:5500] [--node node-west] [--bssid aa:bb:cc:11:22:01] [--duration 20]"
+         \twavemap emit-udp [--target 127.0.0.1:5500] [--node node-west] [--bssid aa:bb:cc:11:22:01] [--duration 20s]"
     );
 }
 
