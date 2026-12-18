@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -430,10 +431,16 @@ func (s *Store) LoadRecording(name string) ([]model.SignalFrame, error) {
 
 // PresetFloorplan returns a ready-to-use floorplan template.
 func PresetFloorplan(name string) model.Floorplan {
+	defaultThresh := 0.26
+	if runtime.GOOS == "darwin" {
+		// Apple Silicon (M1/M2/M3/M4) and Intel Mac CoreWLAN report firmware-smoothed 1 dBm
+		// integer RSSI; 0.18 balances idle quantization rejection with reliable walk detection.
+		defaultThresh = 0.18
+	}
 	cal := model.CalibrationConfig{
 		PathLossExponent:  2.65,
 		DefaultTxPower1m:  -38.0,
-		MotionThreshold:   0.26,
+		MotionThreshold:   defaultThresh,
 		BaselineAlpha:     0.008,
 		GridResolutionM:   0.4,
 		TrailRetentionMin: 10,
@@ -457,7 +464,7 @@ func PresetFloorplan(name string) model.Floorplan {
 				{ID: "w-e", X1: 9.6, Y1: 0.4, X2: 9.6, Y2: 7.6, Material: "drywall", AttenuationDB: 3.5},
 			},
 			Anchors: []model.Anchor{
-				{ID: "rx-local", Label: "YOU", Role: "sensor", NodeID: "local", X: 5.0, Y: 4.0},
+				{ID: "rx-local", Label: "Center", Role: "sensor", NodeID: "local", X: 5.0, Y: 4.0},
 			},
 			UpdatedAt: time.Now(),
 		}

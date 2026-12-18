@@ -31,15 +31,15 @@ Run deterministic backend, API/SSE/security, and live browser UI verification be
 4. When UI files (`internal/server/web/*`) or capture drivers changed, perform live browser verification:
    - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on MacOS, live CoreWLAN scanning requires running outside restrictive Mach IPC sandboxes; on Linux, `iw` uses `CAP_NET_ADMIN`).
    - Open `http://127.0.0.1:8090` at `1440x900` and verify zero console, page, or HTTP errors.
-   - Verify camera buttons are ordered **`2D` -> `Side` -> `3D Orbit`**, with **`2D`** active by default and `Above (+Z)` / `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, People = multi-color Circles, `PEOPLE` header chip, 2D legend visible).
-   - In `2D` mode, click and drag to verify click-to-center and pan, then click **`Center`** (or press `C` / double-click) to re-center on `YOU`.
-   - Click **`Side`** or **`3D Orbit`** (or enable `Above (+Z)`) to confirm 3D Pyramid/Cubes/Orbs, 3D legend, and working **`Auto Orbit`** toggle (`O`).
+   - Verify camera buttons are ordered **`2D` -> `Side` -> `3D Orbit`**, with **`2D`** active by default and `Above (+Z)` / `Below (-Z)` disabled (`Center` = red dot, Wi-Fi/Mesh = flat Squares, People = multi-color Circles, `PEOPLE` header chip, 2D legend visible).
+   - In `2D` mode, click and drag to verify click-to-center and pan, then click **`Center`** (or press `C` / double-click) to re-center on `Center`.
+   - Click **`Side`** or **`3D Orbit`** (or enable `Above (+Z)`) to confirm 3D Center red dot / Cubes / Orbs, 3D legend, and working **`Auto Orbit`** toggle (`O`).
    - Open the **Settings** drawer and verify:
      - Clean movement-first UI (no removed room preset selector, import/export JSON, Survey Pt, Pin AP, or Erase buttons).
      - Server-OS-first source filtering (with browser-OS fallback): Apple servers show only `macOS CoreWLAN / AirPort Scanner` and `Live RF Simulator (Movement Demo)`; Linux servers show only `Linux iw / nmcli Scanner`, `Linux /proc/net/wireless`, and `Live RF Simulator (Movement Demo)` (even when tunneled from a Mac/iOS browser).
      - **Wall Inference** 3-mode toggle defaults to `Edge (No LLM)` with AI sub-controls hidden; selecting `Browser 3B` shows WebGPU status, 3-model selector, auto-refine interval, and `Load & Refine` / `Unload`; selecting `Local Server` shows LM Studio (`:1234`) and Ollama (`:11434`) loopback presets, `Test Server`, and `Refine Walls`; switching back to `Edge (No LLM)` hides both AI sub-panels.
      - **Visible Dotted Trails** slider (under *Mesh & RF Calibration*) defaults to `10m` and adjusts cleanly from `1m` to `60m` (persisted via `POST /api/source` `trail_retention_min`).
-     - Turning Mesh `AUTO: OFF` hides satellites and highlights the single connected Router (`ROUTER LOCATION (FROM YOU)`, `ROUTER:` badge, `[ROUTER]` card).
+     - Turning Mesh `AUTO: OFF` hides satellites and highlights the single connected Router (`ROUTER LOCATION (FROM CENTER)`, `ROUTER:` badge, `[ROUTER]` card).
      - Detected **Wi-Fi Signals** tab renders clean generation badges across legacy Wi-Fi 1-3 through Wi-Fi 8.
    - Switch to `simulator`, walk 2 targets to verify movement-inferred walls (`Walls` overlay + `WALLS` header counter) and colored dotted trails; drop walkers to `0` and confirm trails persist; resume walkers to `1` and confirm the original target ID is retained instead of minting a new target.
    - Switch back to native Wi-Fi mode and confirm zero stale simulator signals remain.

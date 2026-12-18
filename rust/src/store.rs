@@ -722,7 +722,12 @@ impl Store {
 }
 
 pub fn preset_floorplan(name: &str) -> Floorplan {
-    let cal = CalibrationConfig::default();
+    let mut cal = CalibrationConfig::default();
+    if cfg!(target_os = "macos") {
+        // Apple Silicon (M1/M2/M3/M4) and Intel Mac CoreWLAN report firmware-smoothed 1 dBm
+        // integer RSSI; 0.18 balances idle quantization rejection with reliable walk detection.
+        cal.motion_threshold = 0.18;
+    }
     let updated = now_ms();
     match name {
         "room" | "" => Floorplan {
@@ -747,7 +752,7 @@ pub fn preset_floorplan(name: &str) -> Floorplan {
             ],
             anchors: vec![Anchor {
                 id: "rx-local".into(),
-                label: "YOU".into(),
+                label: "Center".into(),
                 role: "sensor".into(),
                 bssid: String::new(),
                 node_id: "local".into(),

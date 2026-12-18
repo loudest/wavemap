@@ -27,6 +27,7 @@
       walls: true,
       wireframe: true,
       heatmap: true,
+      nodes: true,
       links: true,
       sweep: true,
     },
@@ -161,6 +162,7 @@
     proxRssi: document.getElementById("prox-rssi"),
     wallsHud: document.getElementById("walls-hud"),
     wallsHudText: document.getElementById("walls-hud-text"),
+    meshHud: document.getElementById("mesh-locations-hud"),
     meshHudTitle: document.getElementById("mesh-hud-title"),
     meshHudRows: document.getElementById("mesh-hud-rows"),
     wallModeBadge: document.getElementById("wall-mode-badge"),
@@ -840,13 +842,13 @@
     return best;
   }
 
-  // ---------- Relative Location Helper (from YOU to any Mesh Node) ----------
+  // ---------- Relative Location Helper (from Center to any Mesh Node) ----------
   function getYouAnchor() {
     const fp = state.floorplan;
-    if (!fp) return { id: "rx-local", label: "YOU", role: "sensor", node_id: "local", x: 5.0, y: 4.0 };
+    if (!fp) return { id: "rx-local", label: "Center", role: "sensor", node_id: "local", x: 5.0, y: 4.0 };
     return (fp.anchors || []).find((a) => a.role === "sensor" && (a.node_id === "local" || a.id === "rx-local"))
       || (fp.anchors || []).find((a) => a.role === "sensor")
-      || { id: "rx-local", label: "YOU", role: "sensor", node_id: "local", x: fp.width_m * 0.5, y: fp.height_m * 0.5 };
+      || { id: "rx-local", label: "Center", role: "sensor", node_id: "local", x: fp.width_m * 0.5, y: fp.height_m * 0.5 };
   }
 
   function compassDirection(dx, dy) {
@@ -947,57 +949,59 @@
     below:   { top: "rgba(251, 191, 36, 0.94)", front: "rgba(245, 158, 11, 0.92)", side: "rgba(217, 119, 6, 0.92)", back: "rgba(146, 64, 14, 0.9)", stroke: "#fef3c7", glow: "rgba(245, 158, 11, 0.55)" },
   };
 
-  function drawDarkRedPyramid3D(ctx, cam, wx, wy, wz, halfBaseM, heightM) {
-    const zBase = wz - heightM * 0.32;
-    const zApex = wz + heightM * 0.78;
-    const apex = cam.project(wx, wy, zApex);
-    const b0 = cam.project(wx - halfBaseM, wy - halfBaseM, zBase);
-    const b1 = cam.project(wx + halfBaseM, wy - halfBaseM, zBase);
-    const b2 = cam.project(wx + halfBaseM, wy + halfBaseM, zBase);
-    const b3 = cam.project(wx - halfBaseM, wy + halfBaseM, zBase);
-
-    const faces = [
-      { pts: [b0, b1, b2, b3], fill: "rgba(69, 10, 10, 0.92)", depth: (b0.depth + b1.depth + b2.depth + b3.depth) * 0.25 },
-      { pts: [apex, b0, b1], fill: "rgba(127, 29, 29, 0.94)", depth: (apex.depth + b0.depth + b1.depth) / 3 },
-      { pts: [apex, b1, b2], fill: "rgba(185, 28, 28, 0.94)", depth: (apex.depth + b1.depth + b2.depth) / 3 },
-      { pts: [apex, b2, b3], fill: "rgba(153, 27, 27, 0.95)", depth: (apex.depth + b2.depth + b3.depth) / 3 },
-      { pts: [apex, b3, b0], fill: "rgba(105, 20, 20, 0.94)", depth: (apex.depth + b3.depth + b0.depth) / 3 },
-    ];
-    faces.sort((a, b) => b.depth - a.depth);
-
+  function drawCenterRedDot3D(ctx, sx, sy, radius) {
     ctx.save();
-    ctx.shadowColor = "rgba(220, 38, 38, 0.7)";
-    ctx.shadowBlur = 10;
-    for (const f of faces) {
-      ctx.beginPath();
-      ctx.moveTo(f.pts[0].x, f.pts[0].y);
-      for (let i = 1; i < f.pts.length; i++) {
-        ctx.lineTo(f.pts[i].x, f.pts[i].y);
-      }
-      ctx.closePath();
-      ctx.fillStyle = f.fill;
-      ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = "#fca5a5";
-      ctx.lineWidth = 1.35;
-      ctx.stroke();
-    }
+    const aura = ctx.createRadialGradient(sx, sy, radius * 0.3, sx, sy, radius * 2.2);
+    aura.addColorStop(0, "rgba(239, 68, 68, 0.45)");
+    aura.addColorStop(1, "rgba(239, 68, 68, 0)");
+    ctx.beginPath();
+    ctx.arc(sx, sy, radius * 2.2, 0, Math.PI * 2);
+    ctx.fillStyle = aura;
+    ctx.fill();
+
+    const grad = ctx.createRadialGradient(
+      sx - radius * 0.3,
+      sy - radius * 0.3,
+      radius * 0.1,
+      sx,
+      sy,
+      radius
+    );
+    grad.addColorStop(0, "#fecaca");
+    grad.addColorStop(0.32, "#ef4444");
+    grad.addColorStop(0.78, "#dc2626");
+    grad.addColorStop(1, "#7f1d1d");
+    ctx.beginPath();
+    ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+    ctx.fillStyle = grad;
+    ctx.shadowColor = "rgba(239, 68, 68, 0.72)";
+    ctx.shadowBlur = 9;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "#fecaca";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
     ctx.restore();
   }
 
-  function draw2DDarkRedTriangle(ctx, sx, sy, size) {
+  function drawCenterRedDot2D(ctx, sx, sy, radius) {
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(sx, sy - size * 1.15);
-    ctx.lineTo(sx + size * 0.98, sy + size * 0.8);
-    ctx.lineTo(sx - size * 0.98, sy + size * 0.8);
-    ctx.closePath();
-    ctx.fillStyle = "#991b1b";
-    ctx.shadowColor = "rgba(220, 38, 38, 0.7)";
+    ctx.arc(sx, sy, radius * 1.85, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(239, 68, 68, 0.2)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(248, 113, 113, 0.65)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+    ctx.fillStyle = "#dc2626";
+    ctx.shadowColor = "rgba(239, 68, 68, 0.7)";
     ctx.shadowBlur = 8;
     ctx.fill();
     ctx.shadowBlur = 0;
-    ctx.strokeStyle = "#fca5a5";
+    ctx.strokeStyle = "#fecaca";
     ctx.lineWidth = 1.8;
     ctx.stroke();
     ctx.restore();
@@ -1045,7 +1049,7 @@
       ctx.fill();
       ctx.shadowBlur = 0;
       ctx.strokeStyle = pal.stroke;
-      ctx.lineWidth = isPrimary ? 1.25 : 0.95;
+      ctx.lineWidth = isPrimary ? 0.95 : 0.75;
       ctx.stroke();
     }
     ctx.restore();
@@ -1055,12 +1059,12 @@
     const half = size * 0.5;
     ctx.save();
     if (isPrimary) {
-      ctx.shadowColor = "rgba(56, 189, 248, 0.75)";
-      ctx.shadowBlur = 9;
+      ctx.shadowColor = "rgba(56, 189, 248, 0.65)";
+      ctx.shadowBlur = 6;
     }
     ctx.fillStyle = fillColor;
     ctx.strokeStyle = strokeColor;
-    ctx.lineWidth = isPrimary ? 2.0 : 1.4;
+    ctx.lineWidth = isPrimary ? 1.4 : 1.1;
     ctx.fillRect(sx - half, sy - half, size, size);
     ctx.strokeRect(sx - half, sy - half, size, size);
     ctx.restore();
@@ -1278,7 +1282,7 @@
   }
 
   function drawMeshNodesForLayer(ctx, cam, rect, youAnchor, mode2d, nodes, targetLayer) {
-    if (!nodes || nodes.length === 0) return;
+    if (!state.layers.nodes || !nodes || nodes.length === 0) return;
     const filtered = nodes.filter((mn) => {
       const ly = mn.layer === "above" || mn.layer === "below" ? mn.layer : "room";
       if (targetLayer && ly !== targetLayer) return false;
@@ -1313,26 +1317,26 @@
         ctx.setLineDash([]);
 
         ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
-        ctx.fillRect(foot.x - 2.5, foot.y - 2.5, 5, 5);
+        ctx.fillRect(foot.x - 1.5, foot.y - 1.5, 3, 3);
       }
 
       if (mn.is_primary && !state.autoMesh) {
-        const rPulse = (mode2d ? 11 : 7) + 4 * (0.5 + 0.5 * Math.sin(state.sweepPhase * 2.0));
+        const rPulse = (mode2d ? 9 : 6) + 3 * (0.5 + 0.5 * Math.sin(state.sweepPhase * 2.0));
         ctx.beginPath();
         ctx.arc(foot.x, foot.y, rPulse, 0, Math.PI * 2);
         ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.4;
         ctx.stroke();
       }
 
       if (mode2d) {
         const fillCol = mn.is_primary
-          ? "rgba(14, 165, 233, 0.9)"
+          ? "rgba(14, 165, 233, 0.92)"
           : mn.layer === "above"
-          ? "rgba(168, 85, 247, 0.86)"
+          ? "rgba(168, 85, 247, 0.88)"
           : mn.layer === "below"
-          ? "rgba(245, 158, 11, 0.86)"
-          : "rgba(6, 182, 212, 0.86)";
+          ? "rgba(245, 158, 11, 0.88)"
+          : "rgba(6, 182, 212, 0.88)";
         const strokeCol = mn.is_primary
           ? "#e0f2fe"
           : mn.layer === "above"
@@ -1340,7 +1344,7 @@
           : mn.layer === "below"
           ? "#fef3c7"
           : "#cffafe";
-        draw2DWifiSquare(ctx, pos.x, pos.y, mn.is_primary ? 14 : 11, fillCol, strokeCol, mn.is_primary);
+        draw2DWifiSquare(ctx, pos.x, pos.y, mn.is_primary ? 10 : 8, fillCol, strokeCol, mn.is_primary);
       } else {
         const pal = mn.is_primary
           ? CUBE_PALETTES.primary
@@ -1349,7 +1353,7 @@
           : mn.layer === "below"
           ? CUBE_PALETTES.below
           : CUBE_PALETTES.room;
-        draw3DCube(ctx, cam, mn.x, mn.y, mn.z, mn.is_primary ? 0.25 : 0.20, pal, mn.is_primary);
+        draw3DCube(ctx, cam, mn.x, mn.y, mn.z, mn.is_primary ? 0.085 : 0.07, pal, mn.is_primary);
       }
 
       const shortName = (mn.ssid || "").length > 14 ? mn.ssid.slice(0, 13) + ".." : (mn.ssid || mn.id);
@@ -1365,7 +1369,7 @@
         : mn.layer === "below"
         ? "#fcd34d"
         : "#67e8f9";
-      drawBadge(ctx, pos.x + 11, pos.y - 2, tag, textCol, rect.width);
+      drawBadge(ctx, pos.x + 8, pos.y - 2, tag, textCol, rect.width);
       ctx.restore();
     }
   }
@@ -1381,8 +1385,13 @@
 
       const pal = getTargetPalette(tg, tgIdx);
       const isActive = tg.active !== false;
-      const tz = mode2d ? 0 : (Number.isFinite(Number(tg.z)) ? Number(tg.z) : 1.2);
-      const trailZ = mode2d ? 0 : tz * 0.65;
+      const floorZ = ly === "above" ? 3.4 : ly === "below" ? -3.0 : 0.0;
+      const defaultTz = ly === "room" ? 1.2 : floorZ + 1.15;
+      const rawTz = Number.isFinite(Number(tg.z)) ? Number(tg.z) : defaultTz;
+      const tz = mode2d
+        ? 0
+        : Math.max(floorZ + 0.85, Math.min(floorZ + 1.65, rawTz));
+      const trailZ = mode2d ? 0 : floorZ + 0.08;
 
       let latestPt = null;
       if (tg.trail && tg.trail.length > 1) {
@@ -1433,7 +1442,8 @@
             ctx.stroke();
             ctx.globalAlpha = Math.max(0.45, fade);
             const restSig = tg.densepose?.signature_id ? ` | ${tg.densepose.signature_id.slice(0, 7)}` : "";
-            drawBadge(ctx, ep.x + 8, ep.y + 3, `${formatPersonLabel(tg.label)} (${remTag})${restSig}`, pal.badge, rect.width);
+            const floorTag = !mode2d && ly !== "room" ? ` [${ly.toUpperCase()}]` : "";
+            drawBadge(ctx, ep.x + 8, ep.y + 3, `${formatPersonLabel(tg.label)}${floorTag} (${remTag})${restSig}`, pal.badge, rect.width);
             ctx.restore();
           }
         }
@@ -1441,7 +1451,7 @@
       }
 
       const p = cam.project(tg.x, tg.y, tz);
-      const foot = cam.project(tg.x, tg.y, 0);
+      const foot = cam.project(tg.x, tg.y, floorZ);
 
       if ((tg.speed_mps || 0) > 0.12) {
         const lead = cam.project(tg.x + (tg.vx || 0) * 0.75, tg.y + (tg.vy || 0) * 0.75, tz);
@@ -1659,8 +1669,8 @@
       }
     }
 
-    // 7. YOU Marker (Dark Red Triangle in 2D, Pyramid in 3D) + Router Vector
-    if (primaryVisible && state.layers.room) {
+    // 7. Center Marker (Red Dot in 2D and 3D) + Router Vector
+    if (state.layers.nodes && primaryVisible && state.layers.room) {
       const estDist = Number.isFinite(Number(primaryMesh.est_distance_m)) ? Number(primaryMesh.est_distance_m) : 2.0;
       const ringR = Math.max(0.8, Math.min(Math.min(fp.width_m, fp.height_m) * 0.46, estDist));
       ctx.save();
@@ -1696,6 +1706,7 @@
 
     for (const a of fp.anchors || []) {
       const isYou = a.role === "sensor" && a.id === youAnchor.id;
+      if (!isYou && !state.layers.nodes) continue;
       const az = mode2d ? 0 : (a.role === "sensor" ? 1.1 : 1.7);
       const foot = cam.project(a.x, a.y, 0);
       const pos = cam.project(a.x, a.y, az);
@@ -1726,17 +1737,17 @@
         ctx.fill();
 
         if (mode2d) {
-          draw2DDarkRedTriangle(ctx, pos.x, pos.y, 11);
+          drawCenterRedDot2D(ctx, pos.x, pos.y, 7.0);
         } else {
-          drawDarkRedPyramid3D(ctx, cam, a.x, a.y, az, 0.34, 0.72);
+          drawCenterRedDot3D(ctx, pos.x, pos.y, 7.0);
         }
       } else {
         if (mode2d) {
-          draw2DWifiSquare(ctx, pos.x, pos.y, 11, "rgba(14, 165, 233, 0.88)", "#e0f2fe", false);
+          draw2DWifiSquare(ctx, pos.x, pos.y, 8, "rgba(14, 165, 233, 0.9)", "#e0f2fe", false);
         } else {
-          draw3DCube(ctx, cam, a.x, a.y, az, 0.21, CUBE_PALETTES.primary, false);
+          draw3DCube(ctx, cam, a.x, a.y, az, 0.07, CUBE_PALETTES.primary, false);
         }
-        drawBadge(ctx, pos.x + 12, pos.y - 4, a.label || "AP", "#7dd3fc", rect.width);
+        drawBadge(ctx, pos.x + 8, pos.y - 3, a.label || "AP", "#7dd3fc", rect.width);
       }
       ctx.restore();
     }
@@ -1765,11 +1776,11 @@
       drawTargetsForLayer(ctx, cam, rect, snap, false, "above");
     }
 
-    // 10. Foreground Callouts for YOU & Connected Router Distance Pill
+    // 10. Foreground Callouts for Center & Connected Router Distance Pill
     {
       const youPos = cam.project(youAnchor.x, youAnchor.y, mode2d ? 0 : 1.1);
-      drawFramedBadge(ctx, youPos.x, youPos.y - 22, "YOU", "#fee2e2", "rgba(127, 29, 29, 0.96)", "#f87171", true);
-      if (primaryVisible) {
+      drawFramedBadge(ctx, youPos.x, youPos.y - 22, "CENTER", "#fee2e2", "rgba(127, 29, 29, 0.96)", "#f87171", true);
+      if (state.layers.nodes && primaryVisible) {
         const apPos = cam.project(primaryMesh.x, primaryMesh.y, mode2d ? 0 : primaryMesh.z);
         const loc = describeMeshLocation(primaryMesh, youAnchor);
         const mx = (youPos.x + apPos.x) * 0.5 + 4;
@@ -2238,7 +2249,7 @@
       }
     }
 
-    // Live YOU <-> Connected Router Proximity HUD + Mesh / Router Location HUD
+    // Live Center <-> Connected Router Proximity HUD + Mesh / Router Location HUD
     const youAnchor = getYouAnchor();
     const nodes = snap.mesh_nodes || [];
     if (el.drawerMeshCount) {
@@ -2270,7 +2281,7 @@
     let nextMeshHudHtml = "";
     if (!state.autoMesh) {
       if (el.meshHudTitle) {
-        el.meshHudTitle.textContent = "ROUTER LOCATION (FROM YOU)";
+        el.meshHudTitle.textContent = "ROUTER LOCATION (FROM CENTER)";
       }
       if (primary) {
         const pLoc = describeMeshLocation(primary, youAnchor);
@@ -2304,7 +2315,7 @@
       }
     } else {
       if (el.meshHudTitle) {
-        el.meshHudTitle.textContent = "APPROX MESH LOCATIONS (FROM YOU)";
+        el.meshHudTitle.textContent = "APPROX MESH LOCATIONS (FROM CENTER)";
       }
       if (satellites.length === 0 && primary) {
         const pLoc = describeMeshLocation(primary, youAnchor);
@@ -2330,6 +2341,9 @@
           `;
         }).join("");
       }
+    }
+    if (el.meshHud) {
+      el.meshHud.classList.toggle("hidden", !state.layers.nodes);
     }
     if (nextMeshHudHtml !== state.domCache.meshHudHtml) {
       state.domCache.meshHudHtml = nextMeshHudHtml;
@@ -2493,6 +2507,9 @@
             const confVal = Number(dp.reid_confidence);
             const confPct = Number.isFinite(confVal) && confVal > 0 ? `${Math.round(confVal * 100)}%` : "--";
             const matches = Math.max(0, Math.round(Number(dp.reid_matches) || 0));
+            const ly = tg.layer === "above" || tg.layer === "below" ? tg.layer : "room";
+            const floorText = ly === "above" ? "Above +Z" : ly === "below" ? "Below -Z" : "Same Floor";
+            const floorBadge = `<span class="person-floor-pill floor-${ly} mono" title="Locked floor stratum for this person">${floorText}</span>`;
             const reidBadge = matches > 0
               ? `<span class="person-reid-pill mono" title="Biometric re-identifications across pauses or crossings">Re-ID x${matches}</span>`
               : "";
@@ -2514,6 +2531,7 @@
                   <span class="person-ident">
                     <i class="person-dot" style="background:${pal.core};"></i>
                     <span class="person-name">${escapeHTML(formatPersonLabel(tg.label))}</span>
+                    ${floorBadge}
                     ${reidBadge}
                   </span>
                   <span class="person-posture posture-${safePosture}">${escapeHTML(postureLabel)}</span>
@@ -2591,7 +2609,7 @@
     }
     syncCameraControlsUI();
     if (announce) {
-      showToast("2D map centered on YOU");
+      showToast("2D map centered");
     }
   }
 
@@ -2603,7 +2621,7 @@
       state.auto2DFromLayers = false;
       if (!state.layers.above && !state.layers.below) {
         state.layers.above = true;
-        state.layers.below = true;
+        state.layers.below = false;
         syncLayerButtons();
       }
       target = { yaw: -0.18, pitch: 0.19, zoom: 0.84 };
@@ -2612,7 +2630,7 @@
       state.auto2DFromLayers = false;
       if (!state.layers.above && !state.layers.below) {
         state.layers.above = true;
-        state.layers.below = true;
+        state.layers.below = false;
         syncLayerButtons();
       }
       target = { yaw: -0.58, pitch: 0.46, zoom: 0.80 };
@@ -2876,6 +2894,10 @@
     if (key === "walls") {
       updateDashboardDOM();
       showToast(state.layers.walls ? "Inferred walls overlay shown" : "Inferred walls overlay hidden");
+    }
+    if (key === "nodes") {
+      updateDashboardDOM();
+      showToast(state.layers.nodes ? "Wi-Fi & Mesh markers shown" : "Wi-Fi & Mesh markers hidden");
     }
     render3DScene();
   });

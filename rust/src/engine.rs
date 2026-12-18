@@ -739,10 +739,38 @@ fn thin_trail(trail: &mut Vec<Point2D>, max_len: usize) {
     }
 }
 
+fn normalize_target_layer(layer: &str) -> &'static str {
+    match layer {
+        "above" => "above",
+        "below" => "below",
+        _ => "room",
+    }
+}
+
+fn target_z_for_layer(layer: &str) -> f64 {
+    match layer {
+        "above" => 4.55,
+        "below" => -1.85,
+        _ => 1.2,
+    }
+}
+
+struct PeakCandidate {
+    x: f64,
+    y: f64,
+    confidence: f64,
+    method: &'static str,
+    obs: DensePoseObs,
+    z: f64,
+    layer: &'static str,
+}
+
 struct TargetState {
     id: String,
     label: String,
     tracker: Tracker2D,
+    z: f64,
+    layer: String,
     prev_vx: f64,
     prev_vy: f64,
     confidence: f64,
@@ -1032,7 +1060,7 @@ impl Mapper {
 
         let mut anchors_json = Vec::new();
         let mut you_obj = Json::obj();
-        you_obj.insert("label".into(), Json::Str("YOU (sensor)".into()));
+        you_obj.insert("label".into(), Json::Str("Center (sensor)".into()));
         you_obj.insert("x".into(), Json::Num(round2(width * 0.5)));
         you_obj.insert("y".into(), Json::Num(round2(height * 0.5)));
         anchors_json.push(Json::Obj(you_obj));
@@ -1510,7 +1538,13 @@ impl Mapper {
             for (key, sum) in cal_sums {
                 if let (Some(st), Some(&cnt)) = (inner.signals.get_mut(&key), cal_counts.get(&key)) {
                     if cnt > 0 {
-                        st.baseline_rssi = sum / cnt as f64;
+                        let mean = sum / cnt as f64;
+                        st.baseline_rssi = mean;
+                        st.filtered_rssi = mean;
+                        st.kf.x = mean;
+                        st.kf.initialized = true;
+                        st.delta_db = 0.0;
+                        st.motion_score = 0.0;
                     }
                 }
             }
@@ -1531,8 +1565,12 @@ impl Mapper {
 
         let alpha = inner.floorplan.calibration.baseline_alpha.max(0.001);
         let motion_thresh = inner.floorplan.calibration.motion_threshold.max(0.03);
-        let baseline_freeze = (motion_thresh * 0.60).min(0.16);
         let is_macos_wifi = frame.source_mode == crate::model::SourceMode::MacOSWifi;
+        let baseline_freeze = if is_macos_wifi {
+            clamp(motion_thresh * 0.50, 0.04, 0.12)
+        } else {
+            (motion_thresh * 0.60).min(0.16)
+        };
         let calibrating = inner.calibrating;
         let mut best_csi_energy = 0.0;
         let mut best_csi_spectrum: Vec<f64> = Vec::new();
@@ -1592,10 +1630,10 @@ impl Mapper {
                 channel: 0,
                 freq_mhz: 0,
                 wifi_gen: String::new(),
-                // CoreWLAN rssiValue on Apple Silicon (e.g. M1) is already firmware-averaged
-                // and 1 dB integer-quantized; use lower R so 1-2 dB human shifts are preserved.
+                // CoreWLAN rssiValue on Apple Silicon (M1/M2/M3/M4) is already firmware-averaged
+                // and 1 dB integer-quantized; use responsive Q/R so 1-2 dB human shifts are preserved.
                 kf: if is_macos_wifi {
-                    Kalman1D::new(0.35, 0.55)
+                    Kalman1D::new(0.45, 0.35)
                 } else {
                     Kalman1D::new(0.22, 1.1)
                 },
@@ -1626,6 +1664,11 @@ impl Mapper {
             if !clean_gen.is_empty() {
                 st.wifi_gen = clean_gen;
             }
+            let prev_raw_rssi = if st.window.is_empty() {
+                sm.rssi
+            } else {
+                st.raw_rssi
+            };
             st.raw_rssi = sm.rssi;
             st.filtered_rssi = st.kf.update(sm.rssi);
             st.last_seen_ms = now;
@@ -1689,10 +1732,10 @@ impl Mapper {
             st.delta_db = (st.filtered_rssi - st.baseline_rssi).abs();
             let raw_motion = if clean_csi.is_empty() && st.csi_energy < 0.01 {
                 if is_macos_wifi {
-                    // MacOS CoreWLAN (Apple Silicon M1+ / Intel) reports firmware-smoothed
+                    // MacOS CoreWLAN (Apple Silicon M1/M2/M3/M4 & Intel) reports firmware-smoothed
                     // 1 dBm integer RSSI where walking often produces 1-3 dB shifts instead of
-                    // 4-6 dB raw packet swings. Combine delta, std_dev, and short-window span
-                    // while rejecting +/-1 dB idle quantization flicker.
+                    // 4-6 dB raw packet swings. Reject +/-1 dB idle quantization toggle
+                    // (delta <= 0.48, std_dev <= 0.50, span <= 1.0) while amplifying real 1-3 dB motion.
                     let recent_start = st.window.len().saturating_sub(8);
                     let mut r_min = f64::INFINITY;
                     let mut r_max = f64::NEG_INFINITY;
@@ -1705,20 +1748,32 @@ impl Mapper {
                         }
                     }
                     let recent_span = if r_max >= r_min { r_max - r_min } else { 0.0 };
-                    let (delta_term, var_term, span_term) = if is_24ghz_band(st.freq_mhz, st.channel) {
-                        (
-                            clamp((st.delta_db - 0.42) / 1.9, 0.0, 1.0),
-                            clamp((st.std_dev - 0.36) / 0.85, 0.0, 1.0),
-                            clamp((recent_span - 1.0) / 2.2, 0.0, 1.0),
-                        )
+                    let last_step = if st.window.len() >= 2 {
+                        (sm.rssi - prev_raw_rssi).abs()
                     } else {
-                        (
-                            clamp((st.delta_db - 0.48) / 2.3, 0.0, 1.0),
-                            clamp((st.std_dev - 0.40) / 1.0, 0.0, 1.0),
-                            clamp((recent_span - 1.0) / 2.5, 0.0, 1.0),
-                        )
+                        0.0
                     };
-                    clamp(delta_term * 0.50 + var_term * 0.30 + span_term * 0.25, 0.0, 1.0)
+                    let (delta_term, var_term, span_term, step_term) =
+                        if is_24ghz_band(st.freq_mhz, st.channel) {
+                            (
+                                clamp((st.delta_db - 0.45) / 1.25, 0.0, 1.0),
+                                clamp((st.std_dev - 0.48) / 0.72, 0.0, 1.0),
+                                clamp((recent_span - 1.0) / 1.6, 0.0, 1.0),
+                                clamp((last_step - 1.0) / 1.5, 0.0, 1.0),
+                            )
+                        } else {
+                            (
+                                clamp((st.delta_db - 0.48) / 1.45, 0.0, 1.0),
+                                clamp((st.std_dev - 0.50) / 0.80, 0.0, 1.0),
+                                clamp((recent_span - 1.0) / 1.8, 0.0, 1.0),
+                                clamp((last_step - 1.0) / 1.8, 0.0, 1.0),
+                            )
+                        };
+                    clamp(
+                        delta_term * 0.58 + var_term * 0.24 + span_term * 0.28 + step_term * 0.20,
+                        0.0,
+                        1.0,
+                    )
                 } else {
                     // RSSI-only capture (Linux iw/proc): band-aware scaling.
                     // 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
@@ -1748,13 +1803,22 @@ impl Mapper {
             st.motion_score = 0.45 * st.motion_score + 0.55 * raw_motion;
 
             // Update calm baselines AFTER computing current frame's motion_score.
-            // Also recover slowly on prolonged stationary RSSI shifts (std_dev < 0.15 across full window)
-            // so permanent environmental changes (e.g. closing a door) do not freeze the room active forever.
-            let upward_std_max = if is_macos_wifi { 0.55 } else { 1.3 };
+            // On macOS CoreWLAN, prevent baseline adaptation from erasing 1-2 dB human shifts
+            // or constructive multipath walking spikes; only adapt when calm or long-term stationary.
+            let upward_ok = if is_macos_wifi {
+                st.filtered_rssi > st.baseline_rssi + 0.6 && st.window.len() >= 12 && st.std_dev < 0.28
+            } else {
+                st.filtered_rssi > st.baseline_rssi + 0.6 && st.std_dev < 1.3
+            };
+            let calm_adapt_ok = if is_macos_wifi {
+                st.motion_score < baseline_freeze && st.delta_db < 0.75 && st.std_dev < 0.60
+            } else {
+                st.motion_score < baseline_freeze && st.std_dev < 0.9
+            };
             if !calibrating {
-                if st.filtered_rssi > st.baseline_rssi + 0.6 && st.std_dev < upward_std_max {
+                if upward_ok {
                     st.baseline_rssi = 0.94 * st.baseline_rssi + 0.06 * st.filtered_rssi;
-                } else if st.motion_score < baseline_freeze && st.std_dev < 0.9 {
+                } else if calm_adapt_ok {
                     st.baseline_rssi = (1.0 - alpha) * st.baseline_rssi + alpha * st.filtered_rssi;
                 } else if st.window.len() >= 16 && st.std_dev < 0.15 {
                     let slow = alpha * 0.5;
@@ -1945,7 +2009,12 @@ impl Mapper {
                 let (room_id, room_name) = find_room(tg.tracker.x, tg.tracker.y, &inner.floorplan.rooms)
                     .map(|r| (r.id.clone(), r.name.clone()))
                     .unwrap_or_default();
-                let (tz, tlayer) = inner.estimate_target_elevation(tg.tracker.x, tg.tracker.y);
+                let tlayer = normalize_target_layer(&tg.layer).to_string();
+                let tz = if tg.z.is_finite() {
+                    tg.z
+                } else {
+                    target_z_for_layer(&tlayer)
+                };
                 let visible_trail: Vec<Point2D> = tg
                     .trail
                     .iter()
@@ -1987,24 +2056,30 @@ impl Mapper {
                 continue;
             }
             let dp_profile = Some(ft.densepose.to_profile(false, 0.0));
-            targets.push(TrackedTarget {
-                id: ft.id.clone(),
-                label: ft.label.clone(),
-                active: false,
-                x: ft.x,
-                y: ft.y,
-                z: ft.z,
-                layer: ft.layer.clone(),
-                vx: 0.0,
-                vy: 0.0,
-                speed_mps: 0.0,
-                confidence: 0.0,
-                room_id: String::new(),
-                room_name: String::new(),
-                method: ft.method.clone(),
-                trail: valid_pts,
-                densepose: dp_profile,
-            });
+                let ft_layer = normalize_target_layer(&ft.layer).to_string();
+                let ft_z = if ft.z.is_finite() {
+                    ft.z
+                } else {
+                    target_z_for_layer(&ft_layer)
+                };
+                targets.push(TrackedTarget {
+                    id: ft.id.clone(),
+                    label: ft.label.clone(),
+                    active: false,
+                    x: ft.x,
+                    y: ft.y,
+                    z: ft_z,
+                    layer: ft_layer,
+                    vx: 0.0,
+                    vy: 0.0,
+                    speed_mps: 0.0,
+                    confidence: 0.0,
+                    room_id: String::new(),
+                    room_name: String::new(),
+                    method: ft.method.clone(),
+                    trail: valid_pts,
+                    densepose: dp_profile,
+                });
         }
 
         let rooms = inner
@@ -2751,29 +2826,6 @@ impl MapperInner {
             .collect()
     }
 
-    fn estimate_target_elevation(&self, x: f64, y: f64) -> (f64, String) {
-        // Check nearest high-motion mesh node to determine whether target motion is above/room/below.
-        let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
-        let elev_gate = clamp(thresh * 0.85, 0.04, 0.22);
-        let mut best_layer = "room";
-        let mut best_z = 1.2;
-        let mut best_score = 0.0;
-        for mn in &self.mesh_nodes {
-            let d = dist(mn.x, mn.y, x, y);
-            let sc = mn.motion_score / (d + 1.0);
-            if sc > best_score && mn.motion_score >= elev_gate {
-                best_score = sc;
-                best_layer = mn.layer.as_str();
-                best_z = match best_layer {
-                    "above" => 3.5,
-                    "below" => -2.8,
-                    _ => 1.2,
-                };
-            }
-        }
-        (best_z, best_layer.to_string())
-    }
-
     fn build_links(&self, now_ms: i64) -> Vec<LinkState> {
         let aps = self.index_ap_anchors();
         let sensors = self.index_sensor_anchors();
@@ -2873,6 +2925,26 @@ impl MapperInner {
         links
     }
 
+    fn is_same_floor_sensing_link(&self, lk: &LinkState) -> bool {
+        if lk.kind == "backhaul" {
+            return false;
+        }
+        let Some(bssid) = lk.key.strip_prefix("mesh-sense|") else {
+            return true;
+        };
+        if lk.z1 >= -0.5 && lk.z1 <= 3.2 {
+            return true;
+        }
+        if !self.mesh_layer_overrides.contains_key(bssid) {
+            if let Some(st) = self.find_signal_for_link(&lk.key) {
+                if !st.last_csi.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn update_motion_grid(&mut self, links: &[LinkState], global_motion: f64) {
         let cols = self.motion_grid.cols;
         let rows = self.motion_grid.rows;
@@ -2921,13 +2993,122 @@ impl MapperInner {
             return;
         }
 
-        // Count active sensing links to distinguish multi-link RTI intersections from
-        // single-link motion (e.g. Single-Router mode or fast connected-link perturbation).
+        // Restrict the 2D room motion_grid to same-floor ("room") sensing links so upper/lower floor
+        // mesh AP perturbations stay on their own strata and never pull same-floor people across floors.
+        let room_links: Vec<&LinkState> = links
+            .iter()
+            .filter(|lk| self.is_same_floor_sensing_link(lk))
+            .collect();
+        if room_links.is_empty() {
+            for idx in 0..self.motion_grid.values.len() {
+                let mut blended = 0.48 * self.motion_grid.values[idx];
+                if blended < grid_floor {
+                    blended = 0.0;
+                }
+                self.motion_grid.values[idx] = round3(blended);
+            }
+            return;
+        }
+
+        // Distinguish single-receiver star topologies (1 laptop/Mac with 1..7 radial Mesh/Router
+        // links meeting at Center) from multi-receiver RTI meshes (2+ spatially separated sensors).
+        let mut rx_coords: Vec<(f64, f64)> = Vec::new();
+        for &lk in &room_links {
+            if !rx_coords.iter().any(|&(rx, ry)| dist(rx, ry, lk.x2, lk.y2) <= 0.35) {
+                rx_coords.push((lk.x2, lk.y2));
+            }
+        }
+        let is_single_rx_star = rx_coords.len() <= 1;
+
         let mut disturbed_sensing: Vec<&LinkState> = Vec::new();
-        for lk in links {
-            if lk.kind != "backhaul" && lk.motion_score >= single_link_gate {
+        for &lk in &room_links {
+            if lk.motion_score >= single_link_gate {
                 disturbed_sensing.push(lk);
             }
+        }
+
+        if is_single_rx_star {
+            // On a single-receiver star topology, all radial beams meet at Center; dividing by all
+            // calm beams would crush 1-2 active links by 3x-5x. Project each active beam along its
+            // Fresnel corridor and take the peak without hub dilution.
+            let active_beams: Vec<(&LinkState, f64, f64, f64, f64)> = room_links
+                .iter()
+                .copied()
+                .filter(|lk| lk.motion_score >= multi_link_gate)
+                .map(|lk| {
+                    let dx = lk.x2 - lk.x1;
+                    let dy = lk.y2 - lk.y1;
+                    let len_sq = dx * dx + dy * dy;
+                    let signed_delta = self
+                        .find_signal_for_link(&lk.key)
+                        .map(|st| st.filtered_rssi - st.baseline_rssi)
+                        .unwrap_or(0.0);
+                    let t_focus = clamp(0.5 + signed_delta * 0.04, 0.24, 0.76);
+                    (lk, dx, dy, len_sq, t_focus)
+                })
+                .collect();
+            let (rx_x, rx_y) = rx_coords
+                .first()
+                .copied()
+                .unwrap_or((self.floorplan.width_m * 0.5, self.floorplan.height_m * 0.5));
+
+            for r in 0..rows {
+                let cy = (r as f64 + 0.5) * cell_h;
+                for c in 0..cols {
+                    let cx = (c as f64 + 0.5) * cell_w;
+                    let idx = r * cols + c;
+
+                    let mut best_val = 0.0_f64;
+                    let mut hit_count = 0usize;
+                    for &(lk, dx, dy, len_sq, t_focus) in &active_beams {
+                        let excess = fresnel_excess_path(lk.x1, lk.y1, lk.x2, lk.y2, cx, cy);
+                        if excess > 1.35 {
+                            continue;
+                        }
+                        let w = (-excess / 0.28).exp();
+                        let proj_t = if len_sq > 1e-6 {
+                            clamp(((cx - lk.x1) * dx + (cy - lk.y1) * dy) / len_sq, 0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let dt_focus = proj_t - t_focus;
+                        let along_focus = 0.80 + 0.20 * (-(dt_focus * dt_focus) / 0.16).exp();
+                        let beam_val = lk.motion_score * w * along_focus;
+                        if beam_val > best_val {
+                            best_val = beam_val;
+                        }
+                        if w > 0.25 && lk.motion_score >= strong_hit_gate {
+                            hit_count += 1;
+                        }
+                    }
+
+                    let mut val = 0.0;
+                    if best_val > 0.0 {
+                        let mut boosted = if hit_count >= 2 { best_val * 1.12 } else { best_val };
+                        if dist(cx, cy, rx_x, rx_y) > 0.95 {
+                            let mut calm_den = 0.0;
+                            for &lk in &room_links {
+                                if lk.motion_score >= multi_link_gate {
+                                    continue;
+                                }
+                                let c_ex = fresnel_excess_path(lk.x1, lk.y1, lk.x2, lk.y2, cx, cy);
+                                if c_ex <= 1.35 {
+                                    calm_den += (-c_ex / 0.28).exp();
+                                }
+                            }
+                            boosted *= 1.0 / (1.0 + 0.06 * calm_den);
+                        }
+                        val = clamp(boosted, 0.0, 1.0);
+                    }
+
+                    let mut blended = 0.48 * self.motion_grid.values[idx] + 0.52 * val;
+                    if blended < grid_floor {
+                        blended = 0.0;
+                    }
+                    self.motion_grid.values[idx] = round3(blended);
+                }
+            }
+            return;
         }
 
         if disturbed_sensing.len() == 1 {
@@ -2962,8 +3143,8 @@ impl MapperInner {
                         let along_focus = 0.78 + 0.22 * (-(dt_focus * dt_focus) / 0.16).exp();
 
                         let mut calm_den = 0.0;
-                        for lk in links {
-                            if lk.kind == "backhaul" || lk.key == active_lk.key {
+                        for &lk in &room_links {
+                            if lk.key == active_lk.key {
                                 continue;
                             }
                             let c_ex = fresnel_excess_path(lk.x1, lk.y1, lk.x2, lk.y2, cx, cy);
@@ -2994,10 +3175,7 @@ impl MapperInner {
                 let mut num = 0.0;
                 let mut den = 0.0;
                 let mut active_hits = 0;
-                for lk in links {
-                    if lk.kind == "backhaul" {
-                        continue;
-                    }
+                for &lk in &room_links {
                     let excess = fresnel_excess_path(lk.x1, lk.y1, lk.x2, lk.y2, cx, cy);
                     if excess > 1.35 {
                         continue;
@@ -3214,9 +3392,33 @@ impl MapperInner {
 
     fn update_targets(&mut self, now_ms: i64, dt: f64, links: &[LinkState]) {
         let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
-        let mut peaks: Vec<(f64, f64, f64, &'static str, DensePoseObs)> = Vec::new();
+        let mut peaks: Vec<PeakCandidate> = Vec::new();
+        let room_links: Vec<LinkState> = links
+            .iter()
+            .filter(|lk| self.is_same_floor_sensing_link(lk))
+            .cloned()
+            .collect();
 
-        if !links.is_empty() {
+        // Method A1: Same-floor ("room") RTI peak detection from the 2D room motion grid.
+        if !room_links.is_empty() {
+            let mut rx_coords: Vec<(f64, f64)> = Vec::new();
+            let mut any_link_csi = false;
+            for lk in &room_links {
+                if !rx_coords.iter().any(|&(rx, ry)| dist(rx, ry, lk.x2, lk.y2) <= 0.35) {
+                    rx_coords.push((lk.x2, lk.y2));
+                }
+                if !any_link_csi {
+                    if let Some(st) = self.find_signal_for_link(&lk.key) {
+                        if !st.last_csi.is_empty() {
+                            any_link_csi = true;
+                        }
+                    }
+                }
+            }
+            // A single omnidirectional RSSI-only laptop cannot spatially resolve multiple simultaneous
+            // people on synthetic radial mesh beams; cap same-floor peaks to 1 unless CSI or 2+ receivers exist.
+            let max_room_peaks = if rx_coords.len() <= 1 && !any_link_csi { 1 } else { 3 };
+
             let cols = self.motion_grid.cols;
             let rows = self.motion_grid.rows;
             let cell_w = self.floorplan.width_m / cols as f64;
@@ -3234,12 +3436,12 @@ impl MapperInner {
             hot.sort_by(|a, b| b.2.total_cmp(&a.2));
 
             for (c, r, val) in hot {
-                if peaks.len() >= 3 {
+                if peaks.len() >= max_room_peaks {
                     break;
                 }
                 let mut cx = (c as f64 + 0.5) * cell_w;
                 let mut cy = (r as f64 + 0.5) * cell_h;
-                if peaks.iter().any(|p| dist(cx, cy, p.0, p.1) < 3.0) {
+                if peaks.iter().any(|p| dist(cx, cy, p.x, p.y) < 3.0) {
                     continue;
                 }
                 let mut wx = 0.0;
@@ -3263,20 +3465,187 @@ impl MapperInner {
                     cx = wx / w_sum;
                     cy = wy / w_sum;
                 }
-                let obs = self.extract_densepose_observation(cx, cy, links);
-                peaks.push((cx, cy, clamp(val, 0.25, 0.98), "rti", obs));
+                let obs = self.extract_densepose_observation(cx, cy, &room_links);
+                peaks.push(PeakCandidate {
+                    x: cx,
+                    y: cy,
+                    confidence: clamp(val, 0.25, 0.98),
+                    method: "rti",
+                    obs,
+                    z: target_z_for_layer("room"),
+                    layer: "room",
+                });
             }
         }
 
+        // Method B: Same-floor active device fallback (k-NN Fingerprinting or Trilateration).
         if peaks.is_empty() {
+            let obs_links = if !room_links.is_empty() {
+                room_links.as_slice()
+            } else {
+                links
+            };
             if let Some((x, y, conf)) = self.localize_by_knn(now_ms) {
-                let obs = self.extract_densepose_observation(x, y, links);
-                peaks.push((x, y, conf, "knn", obs));
+                let obs = self.extract_densepose_observation(x, y, obs_links);
+                peaks.push(PeakCandidate {
+                    x,
+                    y,
+                    confidence: conf,
+                    method: "knn",
+                    obs,
+                    z: target_z_for_layer("room"),
+                    layer: "room",
+                });
             } else if links.iter().filter(|l| l.kind != "backhaul").count() < 2 {
                 if let Some((x, y, conf)) = self.localize_by_trilateration(now_ms) {
-                    let obs = self.extract_densepose_observation(x, y, links);
-                    peaks.push((x, y, conf, "trilateration", obs));
+                    let obs = self.extract_densepose_observation(x, y, obs_links);
+                    peaks.push(PeakCandidate {
+                        x,
+                        y,
+                        confidence: conf,
+                        method: "trilateration",
+                        obs,
+                        z: target_z_for_layer("room"),
+                        layer: "room",
+                    });
                 }
+            }
+        }
+
+        // Method A2: Independent different-floor ("above" / "below") peak detection.
+        // Only triggers when motion is genuinely isolated or strongly dominant on another floor,
+        // and always tags that peak with its own floor so it tracks as a separate person.
+        if !self.mesh_nodes.is_empty() {
+            let ap_anchors = self.index_ap_anchors();
+            let (hx, hy, _) = self.host_sensor_pos();
+            let mut max_room_motion = self
+                .motion_grid
+                .values
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            for lk in &room_links {
+                max_room_motion = max_room_motion.max(lk.motion_score);
+            }
+            for mn in &self.mesh_nodes {
+                if mn.layer == "room" {
+                    max_room_motion = max_room_motion.max(mn.motion_score);
+                }
+            }
+
+            let room_is_calm = max_room_motion < thresh * 0.65;
+            let dominant_spawn_gate = (thresh * 1.35).max(0.32);
+
+            for other_layer in ["above", "below"] {
+                let layer_nodes: Vec<&MeshNode> = self
+                    .mesh_nodes
+                    .iter()
+                    .filter(|mn| {
+                        if mn.layer != other_layer {
+                            return false;
+                        }
+                        let explicit_override = self
+                            .mesh_layer_overrides
+                            .get(&mn.bssid)
+                            .map(|s| s.as_str())
+                            == Some(other_layer);
+                        if ap_anchors.contains_key(&mn.bssid) && !explicit_override {
+                            return false;
+                        }
+                        if !explicit_override {
+                            if let Some(st) = self.find_signal_for_link(&format!("mesh-sense|{}", mn.bssid)) {
+                                if !st.last_csi.is_empty() {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .collect();
+                if layer_nodes.is_empty() {
+                    continue;
+                }
+                let mut top_mn = layer_nodes[0];
+                for &mn in &layer_nodes[1..] {
+                    if mn.motion_score > top_mn.motion_score
+                        || (mn.motion_score == top_mn.motion_score && mn.id < top_mn.id)
+                    {
+                        top_mn = mn;
+                    }
+                }
+                let floor_max_motion = top_mn.motion_score;
+                let has_active_on_layer = self.targets.iter().any(|t| t.layer == other_layer);
+                let triggered = if has_active_on_layer {
+                    floor_max_motion >= thresh * 0.85
+                } else if room_is_calm {
+                    floor_max_motion >= thresh
+                } else {
+                    floor_max_motion >= dominant_spawn_gate
+                        && floor_max_motion >= max_room_motion * 1.45
+                };
+                if !triggered {
+                    continue;
+                }
+
+                let mut wx = 0.0;
+                let mut wy = 0.0;
+                let mut w_sum = 0.0;
+                for &mn in &layer_nodes {
+                    if mn.motion_score >= floor_max_motion * 0.55 {
+                        wx += mn.x * mn.motion_score;
+                        wy += mn.y * mn.motion_score;
+                        w_sum += mn.motion_score;
+                    }
+                }
+                let (cx, cy) = if w_sum > 0.0 {
+                    (wx / w_sum, wy / w_sum)
+                } else {
+                    (top_mn.x, top_mn.y)
+                };
+                let signed_delta = self
+                    .find_signal_for_link(&format!("mesh-sense|{}", top_mn.bssid))
+                    .map(|st| st.filtered_rssi - st.baseline_rssi)
+                    .unwrap_or(0.0);
+                let t_shift = clamp(0.16 + signed_delta * 0.025, 0.04, 0.34);
+                let px = clamp(
+                    cx + (hx - cx) * t_shift,
+                    0.5,
+                    (self.floorplan.width_m - 0.5).max(0.5),
+                );
+                let py = clamp(
+                    cy + (hy - cy) * t_shift,
+                    0.5,
+                    (self.floorplan.height_m - 0.5).max(0.5),
+                );
+
+                let layer_bssids: HashSet<&str> =
+                    layer_nodes.iter().map(|mn| mn.bssid.as_str()).collect();
+                let floor_links: Vec<LinkState> = links
+                    .iter()
+                    .filter(|lk| {
+                        lk.kind != "backhaul"
+                            && lk
+                                .key
+                                .strip_prefix("mesh-sense|")
+                                .map(|b| layer_bssids.contains(b))
+                                .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect();
+                let obs = if !floor_links.is_empty() {
+                    self.extract_densepose_observation(px, py, &floor_links)
+                } else {
+                    self.extract_densepose_observation(px, py, links)
+                };
+                peaks.push(PeakCandidate {
+                    x: px,
+                    y: py,
+                    confidence: clamp(floor_max_motion, 0.25, 0.98),
+                    method: "rti",
+                    obs,
+                    z: target_z_for_layer(other_layer),
+                    layer: other_layer,
+                });
             }
         }
 
@@ -3295,26 +3664,31 @@ impl MapperInner {
         let mut old_targets = std::mem::take(&mut self.targets);
         let mut used_peak = vec![false; peaks.len()];
 
-        // Joint spatial (velocity-predicted) + DensePose cosine optimal assignment.
+        // Joint same-floor spatial (velocity-predicted) + DensePose cosine optimal assignment.
+        // People are strictly locked to their floor and never hop across +Z or -Z strata.
         let mut cost_matrix: Vec<Vec<Option<f64>>> = vec![vec![None; peaks.len()]; old_targets.len()];
         let mut sim_matrix: Vec<Vec<f64>> = vec![vec![0.0; peaks.len()]; old_targets.len()];
         let pred_dt = clamp(dt, 0.05, 0.65);
 
         for (ti, tg) in old_targets.iter().enumerate() {
+            let tg_layer = normalize_target_layer(&tg.layer);
             let pred_x = tg.tracker.x + clamp(tg.tracker.vx * pred_dt, -1.2, 1.2);
             let pred_y = tg.tracker.y + clamp(tg.tracker.vy * pred_dt, -1.2, 1.2);
             for (pi, pk) in peaks.iter().enumerate() {
-                let d_curr = dist(tg.tracker.x, tg.tracker.y, pk.0, pk.1);
-                let d_pred = dist(pred_x, pred_y, pk.0, pk.1);
+                if tg_layer != pk.layer {
+                    continue;
+                }
+                let d_curr = dist(tg.tracker.x, tg.tracker.y, pk.x, pk.y);
+                let d_pred = dist(pred_x, pred_y, pk.x, pk.y);
                 if d_curr >= 3.8 && d_pred >= 3.8 {
                     continue;
                 }
                 let d_eff = 0.65 * d_pred + 0.35 * d_curr;
                 let mut cost = d_eff / 3.8;
                 let mut sim = 0.0;
-                if tg.densepose.obs_count >= 2 && pk.4.valid {
-                    sim = cosine_sim12(&tg.densepose.ema_embedding, &pk.4.embedding);
-                    let bio_w = if tg.densepose.has_csi && pk.4.has_csi {
+                if tg.densepose.obs_count >= 2 && pk.obs.valid {
+                    sim = cosine_sim12(&tg.densepose.ema_embedding, &pk.obs.embedding);
+                    let bio_w = if tg.densepose.has_csi && pk.obs.has_csi {
                         2.4
                     } else {
                         1.1
@@ -3327,32 +3701,33 @@ impl MapperInner {
         }
         let assignments = solve_optimal_assignment(&cost_matrix);
 
-        // Precompute proximity to peer active targets so crossing Fresnel zones do not blend signatures.
-        let peer_positions: Vec<(f64, f64)> = old_targets
+        // Precompute proximity to same-floor peer targets so crossing Fresnel zones do not blend signatures.
+        let peer_positions: Vec<(f64, f64, &'static str)> = old_targets
             .iter()
-            .map(|t| (t.tracker.x, t.tracker.y))
+            .map(|t| (t.tracker.x, t.tracker.y, normalize_target_layer(&t.layer)))
             .collect();
 
         let mut alive = Vec::new();
         let mut newly_faded: Vec<FadedTrail> = Vec::new();
         for (ti, mut tg) in old_targets.drain(..).enumerate() {
             tg.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
+            let tg_layer = normalize_target_layer(&tg.layer);
 
             if let Some(pi) = assignments.get(ti).copied().flatten() {
                 used_peak[pi] = true;
                 let pk = &peaks[pi];
                 let sim = sim_matrix[ti][pi];
-                let near_peer = peer_positions.iter().enumerate().any(|(oi, &(ox, oy))| {
-                    oi != ti && dist(pk.0, pk.1, ox, oy) < DENSEPOSE_CROSSING_FREEZE_M
+                let near_peer = peer_positions.iter().enumerate().any(|(oi, &(ox, oy, ol))| {
+                    oi != ti && ol == tg_layer && dist(pk.x, pk.y, ox, oy) < DENSEPOSE_CROSSING_FREEZE_M
                 });
                 tg.prev_vx = tg.tracker.vx;
                 tg.prev_vy = tg.tracker.vy;
-                tg.tracker.update(pk.0, pk.1, dt);
-                tg.confidence = 0.6 * tg.confidence + 0.4 * pk.2;
-                tg.method = pk.3.to_string();
+                tg.tracker.update(pk.x, pk.y, dt);
+                tg.confidence = 0.6 * tg.confidence + 0.4 * pk.confidence;
+                tg.method = pk.method.to_string();
                 tg.last_update_ms = now_ms;
                 tg.missed = 0;
-                tg.densepose.update(&tg.id, &pk.4, sim, near_peer);
+                tg.densepose.update(&tg.id, &pk.obs, sim, near_peer);
                 let pt = Point2D {
                     x: round2(tg.tracker.x),
                     y: round2(tg.tracker.y),
@@ -3374,15 +3749,16 @@ impl MapperInner {
                 if tg.missed < 7 && now_ms - tg.last_update_ms < 1400 {
                     alive.push(tg);
                 } else if !tg.trail.is_empty() {
-                    // Archive stationary target: visible trail persists per setting, DensePose identity persists 24h.
-                    let (tz, tlayer) = self.estimate_target_elevation(tg.tracker.x, tg.tracker.y);
+                    // Archive stationary target: preserve its locked floor and elevation permanently.
+                    let locked_layer = tg_layer.to_string();
+                    let locked_z = target_z_for_layer(&locked_layer);
                     newly_faded.push(FadedTrail {
                         id: tg.id,
                         label: tg.label,
                         x: round2(tg.tracker.x),
                         y: round2(tg.tracker.y),
-                        z: tz,
-                        layer: tlayer,
+                        z: locked_z,
+                        layer: locked_layer,
                         method: tg.method,
                         last_seen_ms: tg.last_update_ms.max(now_ms),
                         trail: tg.trail,
@@ -3400,15 +3776,29 @@ impl MapperInner {
             }
         }
 
-        // Re-acquire stationary/archived people via joint spatial + DensePose biometric matching
-        // before minting any new person ID.
-        let was_room_calm = self.targets.is_empty();
-        self.reacquire_resting_targets(&peaks, &mut used_peak, false, now_ms, trail_cutoff);
-        if was_room_calm {
-            self.reacquire_resting_targets(&peaks, &mut used_peak, true, now_ms, trail_cutoff);
+        // Re-acquire stationary/archived people on the SAME floor via joint spatial + DensePose
+        // biometric matching before minting any new person ID.
+        let room_was_calm = !self.targets.iter().any(|t| t.layer == "room");
+        let above_was_calm = !self.targets.iter().any(|t| t.layer == "above");
+        let below_was_calm = !self.targets.iter().any(|t| t.layer == "below");
+        self.reacquire_resting_targets(
+            &peaks,
+            &mut used_peak,
+            (false, false, false),
+            now_ms,
+            trail_cutoff,
+        );
+        if room_was_calm || above_was_calm || below_was_calm {
+            self.reacquire_resting_targets(
+                &peaks,
+                &mut used_peak,
+                (room_was_calm, above_was_calm, below_was_calm),
+                now_ms,
+                trail_cutoff,
+            );
         }
 
-        // Spawn genuinely new people for any remaining unmatched peaks.
+        // Spawn genuinely new people for any remaining unmatched peaks, locked permanently to pk.layer.
         for (pi, pk) in peaks.iter().enumerate() {
             if used_peak[pi] || self.targets.len() >= 3 {
                 continue;
@@ -3417,16 +3807,18 @@ impl MapperInner {
             self.next_target_seq += 1;
             let seq = self.next_target_seq;
             let id = format!("target-{seq}");
-            let dp = DensePoseState::from_obs(&id, &pk.4);
+            let dp = DensePoseState::from_obs(&id, &pk.obs);
             self.targets.push(TargetState {
                 id,
                 label: format!("Person {seq}"),
-                tracker: Tracker2D::new(pk.0, pk.1),
+                tracker: Tracker2D::new(pk.x, pk.y),
+                z: pk.z,
+                layer: pk.layer.to_string(),
                 prev_vx: 0.0,
                 prev_vy: 0.0,
-                confidence: pk.2,
-                method: pk.3.to_string(),
-                trail: vec![Point2D { x: round2(pk.0), y: round2(pk.1), ts_ms: now_ms }],
+                confidence: pk.confidence,
+                method: pk.method.to_string(),
+                trail: vec![Point2D { x: round2(pk.x), y: round2(pk.y), ts_ms: now_ms }],
                 last_update_ms: now_ms,
                 missed: 0,
                 densepose: dp,
@@ -3436,9 +3828,9 @@ impl MapperInner {
 
     fn reacquire_resting_targets(
         &mut self,
-        peaks: &[(f64, f64, f64, &'static str, DensePoseObs)],
+        peaks: &[PeakCandidate],
         used_peak: &mut [bool],
-        allow_any_distance: bool,
+        allow_any_dist_layers: (bool, bool, bool),
         now_ms: i64,
         trail_cutoff: i64,
     ) {
@@ -3464,21 +3856,31 @@ impl MapperInner {
 
         for (ri, &fi) in eligible_faded.iter().enumerate() {
             let ft = &self.faded_trails[fi];
+            let ft_layer = normalize_target_layer(&ft.layer);
             for (ci, &pi) in unmatched_peaks.iter().enumerate() {
                 let pk = &peaks[pi];
-                let d = dist(ft.x, ft.y, pk.0, pk.1);
-                let bio_ready = ft.densepose.obs_count >= 2 && pk.4.valid;
+                // Never cross floors during re-acquisition: a person on another floor is a different person.
+                if ft_layer != pk.layer {
+                    continue;
+                }
+                let d = dist(ft.x, ft.y, pk.x, pk.y);
+                let bio_ready = ft.densepose.obs_count >= 2 && pk.obs.valid;
                 let sim = if bio_ready {
-                    cosine_sim12(&ft.densepose.ema_embedding, &pk.4.embedding)
+                    cosine_sim12(&ft.densepose.ema_embedding, &pk.obs.embedding)
                 } else {
                     0.0
                 };
                 sims[ri][ci] = sim;
 
-                let both_csi = bio_ready && ft.densepose.has_csi && pk.4.has_csi;
+                let both_csi = bio_ready && ft.densepose.has_csi && pk.obs.has_csi;
                 let strong_csi_match = both_csi && sim >= DENSEPOSE_CSI_STRONG_SIM;
                 let spatial_ok =
                     d <= TARGET_REACQUIRE_GATE_M && (!bio_ready || sim >= DENSEPOSE_SPATIAL_MIN_SIM);
+                let allow_any_distance = match pk.layer {
+                    "above" => allow_any_dist_layers.1,
+                    "below" => allow_any_dist_layers.2,
+                    _ => allow_any_dist_layers.0,
+                };
 
                 let eligible = if allow_any_distance {
                     true
@@ -3522,10 +3924,12 @@ impl MapperInner {
             used_peak[pi] = true;
             let pk = &peaks[pi];
             let mut ft = self.faded_trails.remove(fi);
+            let locked_layer = normalize_target_layer(&ft.layer).to_string();
+            let locked_z = target_z_for_layer(&locked_layer);
             ft.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
             let pt = Point2D {
-                x: round2(pk.0),
-                y: round2(pk.1),
+                x: round2(pk.x),
+                y: round2(pk.y),
                 ts_ms: now_ms,
             };
             if ft
@@ -3541,13 +3945,13 @@ impl MapperInner {
             let match_score = if sim > 0.0 {
                 sim
             } else {
-                clamp(pk.2, 0.55, 0.90)
+                clamp(pk.confidence, 0.55, 0.90)
             };
-            ft.densepose.update(&ft.id, &pk.4, match_score, false);
+            ft.densepose.update(&ft.id, &pk.obs, match_score, false);
             ft.densepose.reid_confidence = clamp(match_score, 0.0, 1.0);
 
             let pause_ms = now_ms.saturating_sub(ft.last_seen_ms);
-            let jump_m = dist(ft.x, ft.y, pk.0, pk.1);
+            let jump_m = dist(ft.x, ft.y, pk.x, pk.y);
             let should_log = (pause_ms >= 2000 || jump_m >= 2.5)
                 && (ft.densepose.last_reid_event_ms == 0
                     || now_ms.saturating_sub(ft.densepose.last_reid_event_ms) >= 12_000);
@@ -3566,11 +3970,13 @@ impl MapperInner {
             self.targets.push(TargetState {
                 id: ft.id,
                 label: ft.label,
-                tracker: Tracker2D::new(pk.0, pk.1),
+                tracker: Tracker2D::new(pk.x, pk.y),
+                z: locked_z,
+                layer: locked_layer,
                 prev_vx: 0.0,
                 prev_vy: 0.0,
-                confidence: pk.2,
-                method: pk.3.to_string(),
+                confidence: pk.confidence,
+                method: pk.method.to_string(),
                 trail: ft.trail,
                 last_update_ms: now_ms,
                 missed: 0,
@@ -3701,7 +4107,9 @@ impl MapperInner {
 
             let mut t_count = 0usize;
             for tg in &self.targets {
-                if point_in_room(tg.tracker.x, tg.tracker.y, r) {
+                if normalize_target_layer(&tg.layer) == "room"
+                    && point_in_room(tg.tracker.x, tg.tracker.y, r)
+                {
                     t_count += 1;
                     if tg.method == "rti" && tg.missed == 0 {
                         max_motion = max_motion.max(tg.confidence);
@@ -3807,10 +4215,11 @@ impl MapperInner {
 
         let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
         let active_gate = clamp(thresh * 0.35, 0.015, 0.08);
+        let top_gate = active_gate.max(top_scores[0] * 0.45);
         let active_scores: Vec<f64> = top_scores
             .iter()
             .copied()
-            .filter(|&s| s >= active_gate)
+            .filter(|&s| s >= top_gate)
             .take(3)
             .collect();
         let motion_index = if active_scores.is_empty() {
@@ -4002,6 +4411,7 @@ impl MapperInner {
         let target_snaps: Vec<(f64, f64, f64, f64, f64, f64, f64, i32, bool, Option<(Point2D, Point2D)>)> =
             self.targets
                 .iter()
+                .filter(|tg| normalize_target_layer(&tg.layer) == "room")
                 .map(|tg| {
                     let seg = if tg.trail.len() >= 2 {
                         Some((tg.trail[tg.trail.len() - 2], tg.trail[tg.trail.len() - 1]))
@@ -6611,5 +7021,191 @@ mod tests {
         let part_sum: f64 = dp.body_parts.iter().sum();
         assert!((part_sum - 1.0).abs() < 0.03, "body_parts must sum to ~1.0, got {part_sum}");
         assert!(dp.embedding.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_macos_m1_multi_mesh_star_topology_no_dilution_and_idle_rejection() {
+        let mut fp = crate::store::preset_floorplan("room");
+        fp.calibration.motion_threshold = 0.18;
+        let m = Mapper::new(fp);
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // 7 radial Mesh/Router sensing links sharing Center (5, 4) (typical MacBook Pro M1 setup).
+        let make_samples = |conn_rssi: f64, mesh3_rssi: f64| -> Vec<SignalSample> {
+            vec![
+                SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:5g:ch161".into(), ssid: "HomeWiFi (connected)".into(), channel: 161, freq_mhz: 5805, wifi_gen: "Wi-Fi 6".into(), rssi: conn_rssi, noise: -90.0, link_quality: 0.95, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch161:1".into(), ssid: "HomeWiFi".into(), channel: 161, freq_mhz: 5805, wifi_gen: "Wi-Fi 6".into(), rssi: -31.0, noise: -90.0, link_quality: 0.95, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "HomeWiFi".into(), channel: 10, freq_mhz: 2457, wifi_gen: "Wi-Fi 6".into(), rssi: -35.0, noise: -90.0, link_quality: 0.92, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "HomeWiFi".into(), channel: 100, freq_mhz: 5500, wifi_gen: "Wi-Fi 6".into(), rssi: mesh3_rssi, noise: -90.0, link_quality: 0.85, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch161:2".into(), ssid: "HomeWiFi".into(), channel: 161, freq_mhz: 5805, wifi_gen: "Wi-Fi 6".into(), rssi: -42.0, noise: -90.0, link_quality: 0.88, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch161:3".into(), ssid: "HomeWiFi".into(), channel: 161, freq_mhz: 5805, wifi_gen: "Wi-Fi 6".into(), rssi: -44.0, noise: -90.0, link_quality: 0.86, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch161:4".into(), ssid: "HomeWiFi".into(), channel: 161, freq_mhz: 5805, wifi_gen: "Wi-Fi 6".into(), rssi: -46.0, noise: -90.0, link_quality: 0.84, csi: Vec::new() },
+            ]
+        };
+
+        // 1. Idle M1 +/-1 dB quantization flicker (-34/-33) across 12 frames must stay strictly CALM (< 0.05) with 0 targets.
+        let idle_seq = [-34.0, -34.0, -33.0, -34.0, -34.0, -33.0, -34.0, -34.0, -33.0, -34.0, -34.0, -34.0];
+        for (i, &r) in idle_seq.iter().enumerate() {
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + (i as i64) * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: make_samples(r, -46.0),
+            });
+        }
+        let idle = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(idle.motion_state, "calm", "idle M1 +/-1 dB flicker must stay calm, got index={}", idle.motion_index);
+        assert!(idle.motion_index < 0.05, "expected idle M1 motion_index < 0.05, got {}", idle.motion_index);
+        assert!(idle.targets.is_empty(), "idle M1 must produce 0 targets");
+
+        // 2. Real M1 walking perturbing 2 of the 7 radial star links (mesh-0 by 1.5-2 dB AND mesh-3 by 2 dB):
+        // Previously, 2 active star links fell into multi-link RTI division and got crushed from 0.27 to 0.03!
+        for i in 0..8 {
+            let conn = if i % 2 == 0 { -35.0 } else { -36.0 };
+            let m3 = if i % 2 == 0 { -48.0 } else { -47.0 };
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + 3000 + (i as i64) * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: make_samples(conn, m3),
+            });
+        }
+        let walk = m.snapshot(cs, ss);
+        let grid_max = walk.motion_grid.values.iter().copied().fold(0.0_f64, f64::max);
+        assert_eq!(walk.motion_state, "active", "expected ACTIVE on M1 2-link star walking, got idx={}", walk.motion_index);
+        assert!(walk.motion_index >= 0.30, "expected non-diluted motion_index >= 0.30, got {}", walk.motion_index);
+        assert!(grid_max >= 0.26, "expected non-diluted star motion_grid peak >= 0.26, got {grid_max}");
+        assert!(walk.targets.iter().any(|t| t.active), "expected active person on M1 star walking, got {:?}", walk.targets);
+    }
+
+    #[test]
+    fn test_person_stays_locked_to_same_floor_and_different_floor_spawns_separate_person() {
+        let mut fp = crate::store::preset_floorplan("room");
+        fp.calibration.motion_threshold = 0.18;
+        let m = Mapper::new(fp);
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // Explicitly place 3 mesh APs on room, above, and below strata.
+        m.update_mesh_config(None, None, None, Some("mac:en0:connected:5g:ch161"), Some("room"));
+        m.update_mesh_config(None, None, None, Some("mac:above:5g:ch100"), Some("above"));
+        m.update_mesh_config(None, None, None, Some("mac:below:2g:ch6"), Some("below"));
+
+        let make_frame = |ts: i64, room_rssi: f64, above_rssi: f64, below_rssi: f64| SignalFrame {
+            timestamp_ms: ts,
+            source_mode: SourceMode::MacOSWifi,
+            interface: "en0".into(),
+            samples: vec![
+                SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:en0:connected:5g:ch161".into(),
+                    ssid: "HomeMesh (connected)".into(),
+                    channel: 161,
+                    freq_mhz: 5805,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: room_rssi,
+                    noise: -90.0,
+                    link_quality: 0.94,
+                    csi: Vec::new(),
+                },
+                SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:above:5g:ch100".into(),
+                    ssid: "HomeMesh".into(),
+                    channel: 100,
+                    freq_mhz: 5500,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: above_rssi,
+                    noise: -90.0,
+                    link_quality: 0.80,
+                    csi: Vec::new(),
+                },
+                SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:below:2g:ch6".into(),
+                    ssid: "HomeMesh".into(),
+                    channel: 6,
+                    freq_mhz: 2437,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: below_rssi,
+                    noise: -90.0,
+                    link_quality: 0.78,
+                    csi: Vec::new(),
+                },
+            ],
+        };
+
+        // 1. Calm baseline across all 3 floors.
+        for i in 0..10 {
+            m.process_frame(make_frame(t0 + i * 250, -36.0, -52.0, -54.0));
+        }
+
+        // 2. Walk on SAME FLOOR (room) with mild ceiling bleed onto the above AP.
+        // Person 1 must stay on "room" (z=1.2) without hopping or spawning a ghost above person.
+        for i in 0..8 {
+            let r = if i % 2 == 0 { -39.0 } else { -40.0 };
+            let a = if i % 2 == 0 { -54.0 } else { -55.0 };
+            m.process_frame(make_frame(t0 + 2500 + i * 250, r, a, -54.0));
+        }
+        let s1 = m.snapshot(cs.clone(), ss.clone());
+        let active1: Vec<_> = s1.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active1.len(), 1, "same-floor walk with mild bleed should track 1 person, got {:?}", active1);
+        assert_eq!(active1[0].layer, "room", "same-floor person must stay locked to room");
+        assert!((active1[0].z - 1.2).abs() < 1e-6, "expected room z=1.2, got {}", active1[0].z);
+        let id_room = active1[0].id.clone();
+
+        // 3. Strong independent motion upstairs while room is calm:
+        // First settle room into calm/resting, then trigger isolated upstairs motion.
+        // Resting id_room must stay on room and NOT hop upstairs; a SEPARATE Person 2 must spawn on above!
+        for i in 0..26 {
+            m.process_frame(make_frame(t0 + 4500 + i * 250, -36.0, -52.0, -54.0));
+        }
+        let s_calm = m.snapshot(cs.clone(), ss.clone());
+        assert!(s_calm.targets.iter().all(|t| !t.active), "expected room person resting, got {:?}", s_calm.targets);
+
+        for i in 0..8 {
+            let a = if i % 2 == 0 { -57.0 } else { -58.0 };
+            m.process_frame(make_frame(t0 + 11000 + i * 250, -36.0, a, -54.0));
+        }
+        let s2 = m.snapshot(cs.clone(), ss.clone());
+        let active2: Vec<_> = s2.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active2.len(), 1, "expected 1 active upstairs person, got {:?}", active2);
+        assert_eq!(active2[0].layer, "above", "upstairs person must be locked to above");
+        assert!((active2[0].z - 4.55).abs() < 1e-6, "expected above z=4.55, got {}", active2[0].z);
+        assert_ne!(active2[0].id, id_room, "different floor motion must spawn another person, not hijack room person");
+        let id_above = active2[0].id.clone();
+
+        // 4. Now walk on room WHILE above is still active -> both people coexist on their own floors!
+        for i in 0..8 {
+            let r = if i % 2 == 0 { -39.0 } else { -40.0 };
+            let a = if i % 2 == 0 { -57.0 } else { -58.0 };
+            m.process_frame(make_frame(t0 + 13000 + i * 250, r, a, -54.0));
+        }
+        let s3 = m.snapshot(cs.clone(), ss.clone());
+        let active3: Vec<_> = s3.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active3.len(), 2, "expected room + above people tracked simultaneously, got {:?}", active3);
+        let t_rm = active3.iter().find(|t| t.id == id_room).expect("original room person re-acquired");
+        let t_ab = active3.iter().find(|t| t.id == id_above).expect("upstairs person retained");
+        assert_eq!(t_rm.layer, "room");
+        assert!((t_rm.z - 1.2).abs() < 1e-6);
+        assert_eq!(t_ab.layer, "above");
+        assert!((t_ab.z - 4.55).abs() < 1e-6);
+
+        // 5. Settle both floors, then trigger isolated below-floor motion -> spawns a 3rd separate person on below!
+        for i in 0..26 {
+            m.process_frame(make_frame(t0 + 15000 + i * 250, -36.0, -52.0, -54.0));
+        }
+        for i in 0..8 {
+            let b = if i % 2 == 0 { -59.0 } else { -60.0 };
+            m.process_frame(make_frame(t0 + 21500 + i * 250, -36.0, -52.0, b));
+        }
+        let s4 = m.snapshot(cs, ss);
+        let active4: Vec<_> = s4.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active4.len(), 1, "expected 1 active below-floor person, got {:?}", active4);
+        assert_eq!(active4[0].layer, "below");
+        assert!((active4[0].z - (-1.85)).abs() < 1e-6, "expected below z=-1.85, got {}", active4[0].z);
+        assert_ne!(active4[0].id, id_room);
+        assert_ne!(active4[0].id, id_above);
     }
 }

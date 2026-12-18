@@ -1463,3 +1463,192 @@ func TestDensePoseRSSIOnlyFallbackModeAndBounds(t *testing.T) {
 		t.Fatalf("expected body_parts sum ~1.0, got %.3f", sum)
 	}
 }
+
+func TestMacOSM1MultiMeshStarTopologyNoDilutionAndIdleRejection(t *testing.T) {
+	fp := sampleFloorplan()
+	fp.Anchors = []model.Anchor{{ID: "rx-local", Label: "Center", Role: "sensor", NodeID: "local", X: 5.0, Y: 4.0}}
+	fp.Calibration.MotionThreshold = 0.18
+	m := NewMapper(fp)
+	t0 := time.Now()
+
+	makeSamples := func(connRSSI, mesh3RSSI float64) []model.SignalSample {
+		return []model.SignalSample{
+			{SourceNode: "local", BSSID: "mac:en0:connected:5g:ch161", SSID: "HomeWiFi (connected)", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: connRSSI, Noise: -90, LinkQuality: 0.95},
+			{SourceNode: "local", BSSID: "mac:ch161:1", SSID: "HomeWiFi", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: -31, Noise: -90, LinkQuality: 0.95},
+			{SourceNode: "local", BSSID: "mac:ch10:1", SSID: "HomeWiFi", Channel: 10, FreqMHz: 2457, WiFiGen: "Wi-Fi 6", RSSI: -35, Noise: -90, LinkQuality: 0.92},
+			{SourceNode: "local", BSSID: "mac:ch100:1", SSID: "HomeWiFi", Channel: 100, FreqMHz: 5500, WiFiGen: "Wi-Fi 6", RSSI: mesh3RSSI, Noise: -90, LinkQuality: 0.85},
+			{SourceNode: "local", BSSID: "mac:ch161:2", SSID: "HomeWiFi", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: -42, Noise: -90, LinkQuality: 0.88},
+			{SourceNode: "local", BSSID: "mac:ch161:3", SSID: "HomeWiFi", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: -44, Noise: -90, LinkQuality: 0.86},
+			{SourceNode: "local", BSSID: "mac:ch161:4", SSID: "HomeWiFi", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: -46, Noise: -90, LinkQuality: 0.84},
+		}
+	}
+
+	idleSeq := []float64{-34, -34, -33, -34, -34, -33, -34, -34, -33, -34, -34, -34}
+	for i, r := range idleSeq {
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples:    makeSamples(r, -46),
+		})
+	}
+	idle := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if idle.MotionState != "calm" || idle.MotionIndex >= 0.05 || len(idle.Targets) != 0 {
+		t.Fatalf("expected calm M1 idle (<0.05, 0 targets), got state=%q idx=%.3f targets=%d", idle.MotionState, idle.MotionIndex, len(idle.Targets))
+	}
+
+	for i := 0; i < 8; i++ {
+		conn := -35.0
+		m3 := -48.0
+		if i%2 == 1 {
+			conn = -36.0
+			m3 = -47.0
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(3000+i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples:    makeSamples(conn, m3),
+		})
+	}
+	walk := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	gridMax := 0.0
+	for _, v := range walk.MotionGrid.Values {
+		if v > gridMax {
+			gridMax = v
+		}
+	}
+	hasActive := false
+	for _, tg := range walk.Targets {
+		if tg.Active {
+			hasActive = true
+			break
+		}
+	}
+	if walk.MotionState != "active" || walk.MotionIndex < 0.30 || gridMax < 0.26 || !hasActive {
+		t.Fatalf("expected non-diluted active M1 star tracking (idx>=0.30, gridMax>=0.26), got state=%q idx=%.3f gridMax=%.3f active=%v", walk.MotionState, walk.MotionIndex, gridMax, hasActive)
+	}
+}
+
+func TestPersonStaysLockedToSameFloorAndDifferentFloorSpawnsSeparatePerson(t *testing.T) {
+	fp := sampleFloorplan()
+	fp.Anchors = []model.Anchor{{ID: "rx-local", Label: "Center", Role: "sensor", NodeID: "local", X: 5.0, Y: 4.0}}
+	fp.Calibration.MotionThreshold = 0.18
+	m := NewMapper(fp)
+	t0 := time.Now()
+
+	m.UpdateMeshConfig(nil, nil, nil, "mac:en0:connected:5g:ch161", "room")
+	m.UpdateMeshConfig(nil, nil, nil, "mac:above:5g:ch100", "above")
+	m.UpdateMeshConfig(nil, nil, nil, "mac:below:2g:ch6", "below")
+
+	makeFrame := func(offsetMS int, roomRSSI, aboveRSSI, belowRSSI float64) model.SignalFrame {
+		return model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(offsetMS) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "mac:en0:connected:5g:ch161", SSID: "HomeMesh (connected)", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: roomRSSI, Noise: -90, LinkQuality: 0.94},
+				{SourceNode: "local", BSSID: "mac:above:5g:ch100", SSID: "HomeMesh", Channel: 100, FreqMHz: 5500, WiFiGen: "Wi-Fi 6", RSSI: aboveRSSI, Noise: -90, LinkQuality: 0.80},
+				{SourceNode: "local", BSSID: "mac:below:2g:ch6", SSID: "HomeMesh", Channel: 6, FreqMHz: 2437, WiFiGen: "Wi-Fi 6", RSSI: belowRSSI, Noise: -90, LinkQuality: 0.78},
+			},
+		}
+	}
+
+	// 1. Calm baseline across all 3 floors.
+	for i := 0; i < 10; i++ {
+		m.ProcessFrame(makeFrame(i*250, -36, -52, -54))
+	}
+
+	// 2. Walk on SAME FLOOR (room) with mild ceiling bleed onto the above AP.
+	for i := 0; i < 8; i++ {
+		r, a := -39.0, -54.0
+		if i%2 == 1 {
+			r, a = -40.0, -55.0
+		}
+		m.ProcessFrame(makeFrame(2500+i*250, r, a, -54))
+	}
+	s1 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var active1 []model.TrackedTarget
+	for _, tg := range s1.Targets {
+		if tg.Active {
+			active1 = append(active1, tg)
+		}
+	}
+	if len(active1) != 1 || active1[0].Layer != "room" || math.Abs(active1[0].Z-1.2) > 1e-6 {
+		t.Fatalf("expected 1 active person locked to room (z=1.2), got %+v", active1)
+	}
+	idRoom := active1[0].ID
+
+	// 3. Settle room to resting, then trigger isolated upstairs motion -> must spawn a separate person on above.
+	for i := 0; i < 26; i++ {
+		m.ProcessFrame(makeFrame(4500+i*250, -36, -52, -54))
+	}
+	for i := 0; i < 8; i++ {
+		a := -57.0
+		if i%2 == 1 {
+			a = -58.0
+		}
+		m.ProcessFrame(makeFrame(11000+i*250, -36, a, -54))
+	}
+	s2 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var active2 []model.TrackedTarget
+	for _, tg := range s2.Targets {
+		if tg.Active {
+			active2 = append(active2, tg)
+		}
+	}
+	if len(active2) != 1 || active2[0].Layer != "above" || math.Abs(active2[0].Z-4.55) > 1e-6 || active2[0].ID == idRoom {
+		t.Fatalf("expected separate active person on above (z=4.55, id!=%s), got %+v", idRoom, active2)
+	}
+	idAbove := active2[0].ID
+
+	// 4. Resume room motion while upstairs stays active -> both coexist on their own floors.
+	for i := 0; i < 8; i++ {
+		r, a := -39.0, -57.0
+		if i%2 == 1 {
+			r, a = -40.0, -58.0
+		}
+		m.ProcessFrame(makeFrame(13000+i*250, r, a, -54))
+	}
+	s3 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var foundRoom, foundAbove *model.TrackedTarget
+	activeCnt3 := 0
+	for i := range s3.Targets {
+		tg := &s3.Targets[i]
+		if !tg.Active {
+			continue
+		}
+		activeCnt3++
+		if tg.ID == idRoom {
+			foundRoom = tg
+		}
+		if tg.ID == idAbove {
+			foundAbove = tg
+		}
+	}
+	if activeCnt3 != 2 || foundRoom == nil || foundAbove == nil || foundRoom.Layer != "room" || foundAbove.Layer != "above" {
+		t.Fatalf("expected original room (%s) and above (%s) people coexisting, got %+v", idRoom, idAbove, s3.Targets)
+	}
+
+	// 5. Settle both floors, then trigger isolated below-floor motion -> spawns a 3rd separate person on below.
+	for i := 0; i < 26; i++ {
+		m.ProcessFrame(makeFrame(15000+i*250, -36, -52, -54))
+	}
+	for i := 0; i < 8; i++ {
+		b := -59.0
+		if i%2 == 1 {
+			b = -60.0
+		}
+		m.ProcessFrame(makeFrame(21500+i*250, -36, -52, b))
+	}
+	s4 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var active4 []model.TrackedTarget
+	for _, tg := range s4.Targets {
+		if tg.Active {
+			active4 = append(active4, tg)
+		}
+	}
+	if len(active4) != 1 || active4[0].Layer != "below" || math.Abs(active4[0].Z-(-1.85)) > 1e-6 || active4[0].ID == idRoom || active4[0].ID == idAbove {
+		t.Fatalf("expected 3rd separate active person on below (z=-1.85), got %+v", active4)
+	}
+}

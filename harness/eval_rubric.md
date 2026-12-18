@@ -21,10 +21,10 @@ Every agent change should satisfy all applicable gates below before committing.
 ## 3. Live 2D / 3D UI Gates (When Touching Frontend or Capture)
 - [ ] Clean movement-first layout without removed controls (no room preset selector, export/import floorplan, Survey Pt, Pin AP, or Erase buttons), with server-OS-first (and browser-OS fallback) filtering on `#source-mode` (Apple: AirPort Scanner + Simulator; Linux: Linux options + Simulator) and Wi-Fi 1-8 signal badges.
 - [ ] View buttons are ordered **`2D` -> `Side` -> `3D Orbit`**.
-- [ ] Initial load defaults to **`2D`** with `Above (+Z)` and `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, People = multi-color Circles, 2D legend visible, header chip `PEOPLE`).
-- [ ] In `2D` mode, clicking moves/centers the clicked point, dragging pans smoothly, and `Center` (`C` / double-click) re-centers on `YOU`.
-- [ ] Enabling `Above (+Z)` or `Below (-Z)` (or clicking `Side` / `3D Orbit`) switches to 3D mode (`YOU` = dark red Pyramid, Wi-Fi/Mesh = shaded Cubes, People = multi-color Orbs, 3D legend visible) with a working `Auto Orbit` toggle (`O`); disabling both vertical layers switches back to 2D.
+- [ ] Initial load defaults to **`2D`** with `Above (+Z)` and `Below (-Z)` disabled (`Center` = red dot, Wi-Fi/Mesh = flat Squares, People = multi-color Circles, 2D legend visible, header chip `PEOPLE`).
+- [ ] In `2D` mode, clicking moves/centers the clicked point, dragging pans smoothly, and `Center` (`C` / double-click) re-centers on `Center`.
+- [ ] Enabling `Above (+Z)` or `Below (-Z)` (or clicking `Side` / `3D Orbit`) switches to 3D mode (`Center` = red dot, Wi-Fi/Mesh = shaded Cubes, People = multi-color Orbs, 3D legend visible) with a working `Auto Orbit` toggle (`O`); disabling both vertical layers switches back to 2D.
 - [ ] Movement-inferred walls (`inferred_walls`) default to **Edge (No LLM)** in Settings (with optional **Browser 3B** WebGPU and **Local Server** loopback modes), render when `Walls` is enabled, and increment the `WALLS` header chip as movement explores the room.
-- [ ] Mesh and Wi-Fi node coordinates remain static (0.00m drift) across live RSSI fluctuations; `AUTO: OFF` hides satellites and highlights the connected Router (`ROUTER LOCATION (FROM YOU)`, `ROUTER:`, `[ROUTER]`).
+- [ ] Mesh and Wi-Fi node coordinates remain static (0.00m drift) across live RSSI fluctuations; `AUTO: OFF` hides satellites and highlights the connected Router (`ROUTER LOCATION (FROM CENTER)`, `ROUTER:`, `[ROUTER]`).
 - [ ] Person dotted trails use distinct per-person colors, honor `Settings -> Visible Dotted Trails` (default `10m`, max `60m`), and retain original person identity when movement resumes after a pause.
 - [ ] Zero browser console errors, page errors, or failed HTTP requests.

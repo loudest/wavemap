@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap - Wi-Fi Movement Detector</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220' stroke='%2306b6d4' stroke-width='2'/%3E%3Cpath d='M7 16a12.5 12.5 0 0 1 18 0' fill='none' stroke='%2306b6d4' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M11 20a7 7 0 0 1 10 0' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='24.5' r='2.2' fill='%2306b6d4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=3d28" />
+  <link rel="stylesheet" href="/styles.css?v=3d32" />
 </head>
 <body>
   <div class="app-shell">
@@ -94,7 +94,7 @@
               <span>Auto Orbit</span>
             </button>
 
-            <button id="btn-center-2d" class="cam-btn center-btn" title="Re-center 2D map on YOU (C or double-click)">
+            <button id="btn-center-2d" class="cam-btn center-btn" title="Re-center 2D map on Center (C or double-click)">
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="3" />
                 <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
@@ -115,6 +115,7 @@
             <button class="layer-btn layer-pose active" data-layer="pose" title="Show RF DensePose body silhouette and biometric Re-ID ring">Pose</button>
             <button class="layer-btn layer-walls active" data-layer="walls" title="Show walls inferred from movement analysis">Walls</button>
             <button class="layer-btn active" data-layer="heatmap" title="Show RF signal &amp; motion heatmap">Heatmap</button>
+            <button class="layer-btn layer-nodes active" data-layer="nodes" title="Show or hide Wi-Fi and Mesh node cubes/squares">Wi-Fi / Mesh</button>
             <button class="layer-btn active" data-layer="links" title="Show RF sensing links">Mesh Links</button>
           </div>
         </div>
@@ -122,7 +123,7 @@
         <div class="canvas-wrap" id="canvas-wrap">
           <!-- Top-Left Router Proximity Pill -->
           <div id="you-proximity-hud" class="proximity-hud mono">
-            <span class="prox-you">&#9650; YOU</span>
+            <span class="prox-you">&#9679; CENTER</span>
             <span class="prox-arrow">&harr;</span>
             <span id="prox-wifi" class="prox-wifi">Scanning Wi-Fi...</span>
             <span id="prox-dist" class="prox-dist">-- m</span>
@@ -137,7 +138,7 @@
 
           <!-- Bottom-Right Mesh / Router Locations HUD -->
           <div id="mesh-locations-hud" class="mesh-hud mono">
-            <div id="mesh-hud-title" class="mesh-hud-title">APPROX MESH LOCATIONS (FROM YOU)</div>
+            <div id="mesh-hud-title" class="mesh-hud-title">APPROX MESH LOCATIONS (FROM CENTER)</div>
             <div id="mesh-hud-rows" class="mesh-hud-rows">Scanning mesh nodes...</div>
           </div>
 
@@ -150,11 +151,8 @@
 
           <div id="legend-3d" class="legend hidden">
             <span class="legend-item">
-              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                <polygon points="7,1 1,11 7,13" fill="#7f1d1d" stroke="#fca5a5" stroke-width="0.9" />
-                <polygon points="7,1 13,11 7,13" fill="#b91c1c" stroke="#fca5a5" stroke-width="0.9" />
-              </svg>
-              YOU
+              <i class="swatch-center-dot"></i>
+              Center
             </span>
             <span class="legend-item">
               <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
@@ -201,7 +199,7 @@
           </div>
 
           <div id="legend-2d" class="legend">
-            <span class="legend-item"><i class="swatch-tri"></i>YOU</span>
+            <span class="legend-item"><i class="swatch-center-dot"></i>Center</span>
             <span class="legend-item"><i class="swatch swatch-primary"></i>Wi-Fi</span>
             <span class="legend-item"><i class="swatch swatch-room"></i>Mesh</span>
             <span class="legend-item">
@@ -555,6 +553,6 @@
     </div>
   </aside>
 
-  <script src="/app.js?v=3d28"></script>
+  <script src="/app.js?v=3d32"></script>
 </body>
 </html>

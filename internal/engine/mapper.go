@@ -37,10 +37,34 @@ type signalTracker struct {
 	lastSeen     time.Time
 }
 
+func normalizeTargetLayer(layer string) string {
+	switch layer {
+	case "above":
+		return "above"
+	case "below":
+		return "below"
+	default:
+		return "room"
+	}
+}
+
+func targetZForLayer(layer string) float64 {
+	switch layer {
+	case "above":
+		return 4.55
+	case "below":
+		return -1.85
+	default:
+		return 1.2
+	}
+}
+
 type targetState struct {
 	id         string
 	label      string
 	tracker    *Tracker2D
+	z          float64
+	layer      string
 	prevVX     float64
 	prevVY     float64
 	confidence float64
@@ -1028,7 +1052,7 @@ func (m *Mapper) BuildWallLLMContext() (map[string]any, string, string) {
 
 	anchors := []map[string]any{
 		{
-			"label": "YOU (sensor)",
+			"label": "Center (sensor)",
 			"x":     math.Round(width*50) / 100,
 			"y":     math.Round(height*50) / 100,
 		},
@@ -1573,7 +1597,13 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	if m.calibrating && now.After(m.calibrateEnd) {
 		for key, sum := range m.calSums {
 			if st, ok := m.signals[key]; ok && m.calCounts[key] > 0 {
-				st.baselineRSSI = sum / float64(m.calCounts[key])
+				mean := sum / float64(m.calCounts[key])
+				st.baselineRSSI = mean
+				st.filteredRSSI = mean
+				st.kf.x = mean
+				st.kf.initialized = true
+				st.deltaDB = 0
+				st.motionScore = 0
 				st.baselineInit = true
 			}
 		}
@@ -1605,8 +1635,11 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	if motionThresh < 0.03 {
 		motionThresh = 0.03
 	}
-	baselineFreeze := math.Min(motionThresh*0.60, 0.16)
 	isMacOSWifi := frame.SourceMode == model.SourceMacOSWifi
+	baselineFreeze := math.Min(motionThresh*0.60, 0.16)
+	if isMacOSWifi {
+		baselineFreeze = rfmath.Clamp(motionThresh*0.50, 0.04, 0.12)
+	}
 
 	var (
 		bestCSIEnergy  float64
@@ -1669,9 +1702,9 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 			}
 			kf := NewKalman1D(0.22, 1.1)
 			if isMacOSWifi {
-				// CoreWLAN rssiValue on Apple Silicon (e.g. M1) is already firmware-averaged
-				// and 1 dB integer-quantized; use lower R so 1-2 dB human shifts are preserved.
-				kf = NewKalman1D(0.35, 0.55)
+				// CoreWLAN rssiValue on Apple Silicon (M1/M2/M3/M4) is already firmware-averaged
+				// and 1 dB integer-quantized; use responsive Q/R so 1-2 dB human shifts are preserved.
+				kf = NewKalman1D(0.45, 0.35)
 			}
 			st = &signalTracker{
 				key:          key,
@@ -1695,6 +1728,10 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 		if cleanGen := normalizeMapperWiFiGen(sm.WiFiGen); cleanGen != "" {
 			st.wifiGen = cleanGen
+		}
+		prevRawRSSI := sm.RSSI
+		if len(st.window) > 0 {
+			prevRawRSSI = st.rawRSSI
 		}
 		st.rawRSSI = sm.RSSI
 		st.filteredRSSI = st.kf.Update(sm.RSSI)
@@ -1781,10 +1818,10 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		var rawMotion float64
 		if len(cleanCSI) == 0 && st.csiEnergy < 0.01 {
 			if isMacOSWifi {
-				// MacOS CoreWLAN (Apple Silicon M1+ / Intel) reports firmware-smoothed
+				// MacOS CoreWLAN (Apple Silicon M1/M2/M3/M4 & Intel) reports firmware-smoothed
 				// 1 dBm integer RSSI where walking often produces 1-3 dB shifts instead of
-				// 4-6 dB raw packet swings. Combine delta, stdDev, and short-window span
-				// while rejecting +/-1 dB idle quantization flicker.
+				// 4-6 dB raw packet swings. Reject +/-1 dB idle quantization toggle
+				// (delta <= 0.48, stdDev <= 0.50, span <= 1.0) while amplifying real 1-3 dB motion.
 				recentStart := len(st.window) - 8
 				if recentStart < 0 {
 					recentStart = 0
@@ -1803,17 +1840,23 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 				if rMax >= rMin {
 					recentSpan = rMax - rMin
 				}
-				var deltaTerm, varTerm, spanTerm float64
-				if rfmath.Is24GHzBand(st.freqMHz, st.channel) {
-					deltaTerm = rfmath.Clamp((st.deltaDB-0.42)/1.9, 0, 1)
-					varTerm = rfmath.Clamp((st.stdDev-0.36)/0.85, 0, 1)
-					spanTerm = rfmath.Clamp((recentSpan-1.0)/2.2, 0, 1)
-				} else {
-					deltaTerm = rfmath.Clamp((st.deltaDB-0.48)/2.3, 0, 1)
-					varTerm = rfmath.Clamp((st.stdDev-0.40)/1.0, 0, 1)
-					spanTerm = rfmath.Clamp((recentSpan-1.0)/2.5, 0, 1)
+				lastStep := 0.0
+				if len(st.window) >= 2 {
+					lastStep = math.Abs(sm.RSSI - prevRawRSSI)
 				}
-				rawMotion = rfmath.Clamp(deltaTerm*0.50+varTerm*0.30+spanTerm*0.25, 0, 1)
+				var deltaTerm, varTerm, spanTerm, stepTerm float64
+				if rfmath.Is24GHzBand(st.freqMHz, st.channel) {
+					deltaTerm = rfmath.Clamp((st.deltaDB-0.45)/1.25, 0, 1)
+					varTerm = rfmath.Clamp((st.stdDev-0.48)/0.72, 0, 1)
+					spanTerm = rfmath.Clamp((recentSpan-1.0)/1.6, 0, 1)
+					stepTerm = rfmath.Clamp((lastStep-1.0)/1.5, 0, 1)
+				} else {
+					deltaTerm = rfmath.Clamp((st.deltaDB-0.48)/1.45, 0, 1)
+					varTerm = rfmath.Clamp((st.stdDev-0.50)/0.80, 0, 1)
+					spanTerm = rfmath.Clamp((recentSpan-1.0)/1.8, 0, 1)
+					stepTerm = rfmath.Clamp((lastStep-1.0)/1.8, 0, 1)
+				}
+				rawMotion = rfmath.Clamp(deltaTerm*0.58+varTerm*0.24+spanTerm*0.28+stepTerm*0.20, 0, 1)
 			} else {
 				// RSSI-only capture (Linux iw/proc): band-aware scaling.
 				// 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
@@ -1835,16 +1878,19 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 		st.motionScore = 0.45*st.motionScore + 0.55*rawMotion
 
-		// Update calm baselines AFTER computing current frame's motionScore; also slowly recover
-		// on prolonged stationary shifts (stdDev < 0.15 across full window).
-		upwardStdMax := 1.3
+		// Update calm baselines AFTER computing current frame's motionScore.
+		// On macOS CoreWLAN, prevent baseline adaptation from erasing 1-2 dB human shifts
+		// or constructive multipath walking spikes; only adapt when calm or long-term stationary.
+		upwardOK := st.filteredRSSI > st.baselineRSSI+0.6 && st.stdDev < 1.3
+		calmAdaptOK := st.motionScore < baselineFreeze && st.stdDev < 0.9
 		if isMacOSWifi {
-			upwardStdMax = 0.55
+			upwardOK = st.filteredRSSI > st.baselineRSSI+0.6 && len(st.window) >= 12 && st.stdDev < 0.28
+			calmAdaptOK = st.motionScore < baselineFreeze && st.deltaDB < 0.75 && st.stdDev < 0.60
 		}
 		if !m.calibrating {
-			if st.filteredRSSI > st.baselineRSSI+0.6 && st.stdDev < upwardStdMax {
+			if upwardOK {
 				st.baselineRSSI = 0.94*st.baselineRSSI + 0.06*st.filteredRSSI
-			} else if st.motionScore < baselineFreeze && st.stdDev < 0.9 {
+			} else if calmAdaptOK {
 				st.baselineRSSI = (1.0-alpha)*st.baselineRSSI + alpha*st.filteredRSSI
 			} else if len(st.window) >= 16 && st.stdDev < 0.15 {
 				slow := alpha * 0.5
@@ -1996,7 +2042,11 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 			roomID = r.ID
 			roomName = r.Name
 		}
-		tz, tlayer := m.estimateTargetElevationLocked(tg.tracker.X, tg.tracker.Y)
+		tlayer := normalizeTargetLayer(tg.layer)
+		tz := tg.z
+		if !isFinite(tz) {
+			tz = targetZForLayer(tlayer)
+		}
 		trail := make([]model.Point2D, 0, len(tg.trail))
 		for _, p := range tg.trail {
 			if p.TS == 0 || p.TS >= cutoffMS {
@@ -2034,14 +2084,19 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 			continue
 		}
 		ftDP := ft.densepose
+		ftLayer := normalizeTargetLayer(ft.layer)
+		ftZ := ft.z
+		if !isFinite(ftZ) {
+			ftZ = targetZForLayer(ftLayer)
+		}
 		targets = append(targets, model.TrackedTarget{
 			ID:        ft.id,
 			Label:     ft.label,
 			Active:    false,
 			X:         ft.x,
 			Y:         ft.y,
-			Z:         ft.z,
-			Layer:     ft.layer,
+			Z:         ftZ,
+			Layer:     ftLayer,
 			Method:    ft.method,
 			Trail:     valid,
 			DensePose: ftDP.toProfile(ft.id, false, 0),
@@ -2826,34 +2881,6 @@ func (m *Mapper) computeLayerSummariesLocked() []model.LayerSummary {
 	return out
 }
 
-func (m *Mapper) estimateTargetElevationLocked(x, y float64) (float64, string) {
-	thresh := m.floorplan.Calibration.MotionThreshold
-	if thresh < 0.03 {
-		thresh = 0.03
-	}
-	elevGate := rfmath.Clamp(thresh*0.85, 0.04, 0.22)
-	bestLayer := "room"
-	bestZ := 1.2
-	bestScore := 0.0
-	for _, mn := range m.meshNodes {
-		d := rfmath.Dist(mn.X, mn.Y, x, y)
-		sc := mn.MotionScore / (d + 1.0)
-		if sc > bestScore && mn.MotionScore >= elevGate {
-			bestScore = sc
-			bestLayer = mn.Layer
-			switch bestLayer {
-			case "above":
-				bestZ = 3.5
-			case "below":
-				bestZ = -2.8
-			default:
-				bestZ = 1.2
-			}
-		}
-	}
-	return bestZ, bestLayer
-}
-
 func (m *Mapper) buildLinksLocked(now time.Time) []model.LinkState {
 	aps := m.indexAPAnchorsLocked()
 	sensors := m.indexSensorAnchorsLocked()
@@ -2955,6 +2982,25 @@ func (m *Mapper) buildLinksLocked(now time.Time) []model.LinkState {
 	return links
 }
 
+func (m *Mapper) isSameFloorSensingLinkLocked(lk model.LinkState) bool {
+	if lk.Kind == "backhaul" {
+		return false
+	}
+	if !strings.HasPrefix(lk.Key, "mesh-sense|") {
+		return true
+	}
+	if lk.Z1 >= -0.5 && lk.Z1 <= 3.2 {
+		return true
+	}
+	bssid := strings.TrimPrefix(lk.Key, "mesh-sense|")
+	if _, overridden := m.meshLayerOverrides[bssid]; !overridden {
+		if st := m.findSignalForLinkLocked(lk.Key); st != nil && len(st.lastCSI) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion float64) {
 	cols := m.motionGrid.Cols
 	rows := m.motionGrid.Rows
@@ -2995,13 +3041,139 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 		return
 	}
 
-	// Count active sensing links to distinguish multi-link RTI intersections from
-	// single-link motion (e.g. Single-Router mode or fast connected-link perturbation).
-	var disturbedSensing []model.LinkState
+	// Restrict the 2D room motionGrid to same-floor ("room") sensing links so upper/lower floor
+	// mesh AP perturbations stay on their own strata and never pull same-floor people across floors.
+	var roomLinks []model.LinkState
 	for _, lk := range links {
-		if lk.Kind != "backhaul" && lk.MotionScore >= singleLinkGate {
+		if m.isSameFloorSensingLinkLocked(lk) {
+			roomLinks = append(roomLinks, lk)
+		}
+	}
+	if len(roomLinks) == 0 {
+		for idx := range m.motionGrid.Values {
+			blended := 0.48 * m.motionGrid.Values[idx]
+			if blended < gridFloor {
+				blended = 0
+			}
+			m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
+		}
+		return
+	}
+
+	// Distinguish single-receiver star topologies (1 laptop/Mac with 1..7 radial Mesh/Router
+	// links meeting at Center) from multi-receiver RTI meshes (2+ spatially separated sensors).
+	var rxCoords [][2]float64
+	for _, lk := range roomLinks {
+		exists := false
+		for _, rc := range rxCoords {
+			if rfmath.Dist(rc[0], rc[1], lk.X2, lk.Y2) <= 0.35 {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			rxCoords = append(rxCoords, [2]float64{lk.X2, lk.Y2})
+		}
+	}
+	isSingleRxStar := len(rxCoords) <= 1
+
+	var disturbedSensing []model.LinkState
+	for _, lk := range roomLinks {
+		if lk.MotionScore >= singleLinkGate {
 			disturbedSensing = append(disturbedSensing, lk)
 		}
+	}
+
+	if isSingleRxStar {
+		type starBeam struct {
+			lk     model.LinkState
+			dx, dy float64
+			lenSq  float64
+			tFocus float64
+		}
+		var activeBeams []starBeam
+		for _, lk := range roomLinks {
+			if lk.MotionScore < multiLinkGate {
+				continue
+			}
+			dx := lk.X2 - lk.X1
+			dy := lk.Y2 - lk.Y1
+			signedDelta := 0.0
+			if st := m.findSignalForLinkLocked(lk.Key); st != nil {
+				signedDelta = st.filteredRSSI - st.baselineRSSI
+			}
+			activeBeams = append(activeBeams, starBeam{
+				lk:     lk,
+				dx:     dx,
+				dy:     dy,
+				lenSq:  dx*dx + dy*dy,
+				tFocus: rfmath.Clamp(0.5+signedDelta*0.04, 0.24, 0.76),
+			})
+		}
+		rxX, rxY := m.floorplan.WidthM*0.5, m.floorplan.HeightM*0.5
+		if len(rxCoords) > 0 {
+			rxX, rxY = rxCoords[0][0], rxCoords[0][1]
+		}
+
+		for r := 0; r < rows; r++ {
+			cy := (float64(r) + 0.5) * cellH
+			for c := 0; c < cols; c++ {
+				cx := (float64(c) + 0.5) * cellW
+				idx := r*cols + c
+
+				bestVal := 0.0
+				hitCount := 0
+				for _, bm := range activeBeams {
+					excess := rfmath.FresnelExcessPath(bm.lk.X1, bm.lk.Y1, bm.lk.X2, bm.lk.Y2, cx, cy)
+					if excess > 1.35 {
+						continue
+					}
+					w := math.Exp(-excess / 0.28)
+					projT := 0.5
+					if bm.lenSq > 1e-6 {
+						projT = rfmath.Clamp(((cx-bm.lk.X1)*bm.dx+(cy-bm.lk.Y1)*bm.dy)/bm.lenSq, 0, 1)
+					}
+					dtFocus := projT - bm.tFocus
+					alongFocus := 0.80 + 0.20*math.Exp(-(dtFocus*dtFocus)/0.16)
+					beamVal := bm.lk.MotionScore * w * alongFocus
+					if beamVal > bestVal {
+						bestVal = beamVal
+					}
+					if w > 0.25 && bm.lk.MotionScore >= strongHitGate {
+						hitCount++
+					}
+				}
+
+				val := 0.0
+				if bestVal > 0 {
+					boosted := bestVal
+					if hitCount >= 2 {
+						boosted *= 1.12
+					}
+					if rfmath.Dist(cx, cy, rxX, rxY) > 0.95 {
+						calmDen := 0.0
+						for _, lk := range roomLinks {
+							if lk.MotionScore >= multiLinkGate {
+								continue
+							}
+							cEx := rfmath.FresnelExcessPath(lk.X1, lk.Y1, lk.X2, lk.Y2, cx, cy)
+							if cEx <= 1.35 {
+								calmDen += math.Exp(-cEx / 0.28)
+							}
+						}
+						boosted *= 1.0 / (1.0 + 0.06*calmDen)
+					}
+					val = rfmath.Clamp(boosted, 0, 1)
+				}
+
+				blended := 0.48*m.motionGrid.Values[idx] + 0.52*val
+				if blended < gridFloor {
+					blended = 0
+				}
+				m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
+			}
+		}
+		return
 	}
 
 	if len(disturbedSensing) == 1 {
@@ -3034,8 +3206,8 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 					alongFocus := 0.78 + 0.22*math.Exp(-(dtFocus*dtFocus)/0.16)
 
 					calmDen := 0.0
-					for _, lk := range links {
-						if lk.Kind == "backhaul" || lk.Key == activeLk.Key {
+					for _, lk := range roomLinks {
+						if lk.Key == activeLk.Key {
 							continue
 						}
 						cEx := rfmath.FresnelExcessPath(lk.X1, lk.Y1, lk.X2, lk.Y2, cx, cy)
@@ -3064,10 +3236,7 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 
 			var num, den float64
 			var activeHits int
-			for _, lk := range links {
-				if lk.Kind == "backhaul" {
-					continue
-				}
+			for _, lk := range roomLinks {
 				excess := rfmath.FresnelExcessPath(lk.X1, lk.Y1, lk.X2, lk.Y2, cx, cy)
 				if excess > 1.35 {
 					continue
@@ -3110,6 +3279,8 @@ type peakCandidate struct {
 	confidence float64
 	method     string
 	obs        densePoseObs
+	z          float64
+	layer      string
 }
 
 func (m *Mapper) estimatedSampleRateHzLocked() float64 {
@@ -3274,9 +3445,39 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	}
 
 	var peaks []peakCandidate
+	var roomLinks []model.LinkState
+	for _, lk := range links {
+		if m.isSameFloorSensingLinkLocked(lk) {
+			roomLinks = append(roomLinks, lk)
+		}
+	}
 
-	// Method A: Device-free RTI peak detection across the 2D motion grid.
-	if len(links) >= 1 {
+	// Method A1: Same-floor ("room") RTI peak detection across the 2D room motion grid.
+	if len(roomLinks) >= 1 {
+		var rxCoords [][2]float64
+		anyLinkCSI := false
+		for _, lk := range roomLinks {
+			exists := false
+			for _, rc := range rxCoords {
+				if rfmath.Dist(rc[0], rc[1], lk.X2, lk.Y2) <= 0.35 {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				rxCoords = append(rxCoords, [2]float64{lk.X2, lk.Y2})
+			}
+			if !anyLinkCSI {
+				if st := m.findSignalForLinkLocked(lk.Key); st != nil && len(st.lastCSI) > 0 {
+					anyLinkCSI = true
+				}
+			}
+		}
+		maxRoomPeaks := 3
+		if len(rxCoords) <= 1 && !anyLinkCSI {
+			maxRoomPeaks = 1
+		}
+
 		cols := m.motionGrid.Cols
 		rows := m.motionGrid.Rows
 		cellW := m.floorplan.WidthM / float64(cols)
@@ -3299,7 +3500,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 
 		// Non-maximum suppression with weighted local centroid refinement.
 		for _, cell := range hot {
-			if len(peaks) >= 3 {
+			if len(peaks) >= maxRoomPeaks {
 				break
 			}
 			cx := (float64(cell.c) + 0.5) * cellW
@@ -3340,17 +3541,25 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 				y:          cy,
 				confidence: rfmath.Clamp(cell.val, 0.25, 0.98),
 				method:     "rti",
-				obs:        m.extractDensePoseObservationLocked(cx, cy, links),
+				obs:        m.extractDensePoseObservationLocked(cx, cy, roomLinks),
+				z:          targetZForLayer("room"),
+				layer:      "room",
 			})
 		}
 	}
 
-	// Method B: Active Device Localization (k-NN Fingerprinting or Trilateration)
+	// Method B: Same-floor active device fallback (k-NN Fingerprinting or Trilateration).
 	if len(peaks) == 0 {
+		obsLinks := links
+		if len(roomLinks) > 0 {
+			obsLinks = roomLinks
+		}
 		if x, y, conf, ok := m.localizeByKNNLocked(now); ok {
 			peaks = append(peaks, peakCandidate{
 				x: x, y: y, confidence: conf, method: "knn",
-				obs: m.extractDensePoseObservationLocked(x, y, links),
+				obs:   m.extractDensePoseObservationLocked(x, y, obsLinks),
+				z:     targetZForLayer("room"),
+				layer: "room",
 			})
 		} else {
 			sensingCnt := 0
@@ -3363,10 +3572,136 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 				if x, y, conf, ok := m.localizeByTrilaterationLocked(now); ok {
 					peaks = append(peaks, peakCandidate{
 						x: x, y: y, confidence: conf, method: "trilateration",
-						obs: m.extractDensePoseObservationLocked(x, y, links),
+						obs:   m.extractDensePoseObservationLocked(x, y, obsLinks),
+						z:     targetZForLayer("room"),
+						layer: "room",
 					})
 				}
 			}
+		}
+	}
+
+	// Method A2: Independent different-floor ("above" / "below") peak detection.
+	// Only triggers when motion is genuinely isolated or strongly dominant on another floor,
+	// and always tags that peak with its own floor so it tracks as a separate person.
+	if len(m.meshNodes) > 0 {
+		apAnchors := m.indexAPAnchorsLocked()
+		hx, hy, _ := m.hostSensorPosLocked()
+		maxRoomMotion := 0.0
+		for _, v := range m.motionGrid.Values {
+			if v > maxRoomMotion {
+				maxRoomMotion = v
+			}
+		}
+		for _, lk := range roomLinks {
+			if lk.MotionScore > maxRoomMotion {
+				maxRoomMotion = lk.MotionScore
+			}
+		}
+		for _, mn := range m.meshNodes {
+			if mn.Layer == "room" && mn.MotionScore > maxRoomMotion {
+				maxRoomMotion = mn.MotionScore
+			}
+		}
+
+		roomIsCalm := maxRoomMotion < thresh*0.65
+		dominantSpawnGate := math.Max(thresh*1.35, 0.32)
+
+		for _, otherLayer := range []string{"above", "below"} {
+			var layerNodes []model.MeshNode
+			for _, mn := range m.meshNodes {
+				if mn.Layer != otherLayer {
+					continue
+				}
+				explicitOverride := m.meshLayerOverrides[mn.BSSID] == otherLayer
+				if _, isPinned := apAnchors[mn.BSSID]; isPinned && !explicitOverride {
+					continue
+				}
+				if !explicitOverride {
+					if st := m.findSignalForLinkLocked("mesh-sense|" + mn.BSSID); st != nil && len(st.lastCSI) > 0 {
+						continue
+					}
+				}
+				layerNodes = append(layerNodes, mn)
+			}
+			if len(layerNodes) == 0 {
+				continue
+			}
+			topMN := layerNodes[0]
+			for _, mn := range layerNodes[1:] {
+				if mn.MotionScore > topMN.MotionScore || (mn.MotionScore == topMN.MotionScore && mn.ID < topMN.ID) {
+					topMN = mn
+				}
+			}
+			floorMaxMotion := topMN.MotionScore
+			hasActiveOnLayer := false
+			for _, tg := range m.targets {
+				if normalizeTargetLayer(tg.layer) == otherLayer {
+					hasActiveOnLayer = true
+					break
+				}
+			}
+			triggered := false
+			if hasActiveOnLayer {
+				triggered = floorMaxMotion >= thresh*0.85
+			} else if roomIsCalm {
+				triggered = floorMaxMotion >= thresh
+			} else {
+				triggered = floorMaxMotion >= dominantSpawnGate && floorMaxMotion >= maxRoomMotion*1.45
+			}
+			if !triggered {
+				continue
+			}
+
+			var wx, wy, wSum float64
+			for _, mn := range layerNodes {
+				if mn.MotionScore >= floorMaxMotion*0.55 {
+					wx += mn.X * mn.MotionScore
+					wy += mn.Y * mn.MotionScore
+					wSum += mn.MotionScore
+				}
+			}
+			cx, cy := topMN.X, topMN.Y
+			if wSum > 0 {
+				cx = wx / wSum
+				cy = wy / wSum
+			}
+			signedDelta := 0.0
+			if st := m.findSignalForLinkLocked("mesh-sense|" + topMN.BSSID); st != nil {
+				signedDelta = st.filteredRSSI - st.baselineRSSI
+			}
+			tShift := rfmath.Clamp(0.16+signedDelta*0.025, 0.04, 0.34)
+			maxX := math.Max(0.5, m.floorplan.WidthM-0.5)
+			maxY := math.Max(0.5, m.floorplan.HeightM-0.5)
+			px := rfmath.Clamp(cx+(hx-cx)*tShift, 0.5, maxX)
+			py := rfmath.Clamp(cy+(hy-cy)*tShift, 0.5, maxY)
+
+			layerBSSIDs := make(map[string]bool, len(layerNodes))
+			for _, mn := range layerNodes {
+				layerBSSIDs[mn.BSSID] = true
+			}
+			var floorLinks []model.LinkState
+			for _, lk := range links {
+				if lk.Kind == "backhaul" {
+					continue
+				}
+				if strings.HasPrefix(lk.Key, "mesh-sense|") && layerBSSIDs[strings.TrimPrefix(lk.Key, "mesh-sense|")] {
+					floorLinks = append(floorLinks, lk)
+				}
+			}
+			obs := m.extractDensePoseObservationLocked(px, py, links)
+			if len(floorLinks) > 0 {
+				obs = m.extractDensePoseObservationLocked(px, py, floorLinks)
+			}
+			peaks = append(peaks, peakCandidate{
+				x:          px,
+				y:          py,
+				confidence: rfmath.Clamp(floorMaxMotion, 0.25, 0.98),
+				method:     "rti",
+				obs:        obs,
+				z:          targetZForLayer(otherLayer),
+				layer:      otherLayer,
+			})
 		}
 	}
 
@@ -3388,7 +3723,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	}
 	m.fadedTrails = keptFaded
 
-	// Joint spatial (velocity-predicted) + DensePose cosine optimal assignment.
+	// Joint same-floor spatial (velocity-predicted) + DensePose cosine optimal assignment.
+	// People are strictly locked to their floor and never hop across +Z or -Z strata.
 	oldTargets := append([]*targetState(nil), m.targets...)
 	usedPeak := make([]bool, len(peaks))
 	costMatrix := make([][]float64, len(oldTargets))
@@ -3398,10 +3734,14 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	for ti, tg := range oldTargets {
 		costMatrix[ti] = make([]float64, len(peaks))
 		simMatrix[ti] = make([]float64, len(peaks))
+		tgLayer := normalizeTargetLayer(tg.layer)
 		predX := tg.tracker.X + rfmath.Clamp(tg.tracker.VX*predDT, -1.2, 1.2)
 		predY := tg.tracker.Y + rfmath.Clamp(tg.tracker.VY*predDT, -1.2, 1.2)
 		for pi, pk := range peaks {
 			costMatrix[ti][pi] = -1
+			if tgLayer != pk.layer {
+				continue
+			}
 			dCurr := rfmath.Dist(tg.tracker.X, tg.tracker.Y, pk.x, pk.y)
 			dPred := rfmath.Dist(predX, predY, pk.x, pk.y)
 			if dCurr >= 3.8 && dPred >= 3.8 {
@@ -3424,9 +3764,13 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	}
 	assignments := solveOptimalAssignment(costMatrix)
 
-	peerPos := make([][2]float64, len(oldTargets))
+	type peerPosEntry struct {
+		x, y  float64
+		layer string
+	}
+	peerPos := make([]peerPosEntry, len(oldTargets))
 	for i, tg := range oldTargets {
-		peerPos[i] = [2]float64{tg.tracker.X, tg.tracker.Y}
+		peerPos[i] = peerPosEntry{x: tg.tracker.X, y: tg.tracker.Y, layer: normalizeTargetLayer(tg.layer)}
 	}
 
 	alive := make([]*targetState, 0, len(oldTargets))
@@ -3439,6 +3783,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			}
 		}
 		tg.trail = valid
+		tgLayer := normalizeTargetLayer(tg.layer)
 
 		pi := -1
 		if ti < len(assignments) {
@@ -3450,7 +3795,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			sim := simMatrix[ti][pi]
 			nearPeer := false
 			for oi, pos := range peerPos {
-				if oi != ti && rfmath.Dist(pk.x, pk.y, pos[0], pos[1]) < densePoseCrossingFreeze {
+				if oi != ti && pos.layer == tgLayer && rfmath.Dist(pk.x, pk.y, pos.x, pos.y) < densePoseCrossingFreeze {
 					nearPeer = true
 					break
 				}
@@ -3481,7 +3826,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			if tg.missed < 7 && now.Sub(tg.lastUpdate) < 1400*time.Millisecond {
 				alive = append(alive, tg)
 			} else if len(tg.trail) >= 1 {
-				tz, tlayer := m.estimateTargetElevationLocked(tg.tracker.X, tg.tracker.Y)
+				// Archive stationary target: preserve its locked floor and elevation permanently.
+				lockedZ := targetZForLayer(tgLayer)
 				seenAt := tg.lastUpdate
 				if seenAt.Before(now) {
 					seenAt = now
@@ -3491,8 +3837,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 					label:     tg.label,
 					x:         math.Round(tg.tracker.X*100) / 100,
 					y:         math.Round(tg.tracker.Y*100) / 100,
-					z:         tz,
-					layer:     tlayer,
+					z:         lockedZ,
+					layer:     tgLayer,
 					method:    tg.method,
 					lastSeen:  seenAt,
 					trail:     append([]model.Point2D(nil), tg.trail...),
@@ -3515,15 +3861,25 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 		}
 	}
 
-	// Re-acquire stationary/archived people via joint spatial + DensePose biometric matching
-	// before minting any new person ID.
-	wasRoomCalm := len(m.targets) == 0
-	m.reacquireRestingTargetsLocked(peaks, usedPeak, false, now, nowMS, cutoffMS)
-	if wasRoomCalm {
-		m.reacquireRestingTargetsLocked(peaks, usedPeak, true, now, nowMS, cutoffMS)
+	// Re-acquire stationary/archived people on the SAME floor via joint spatial + DensePose
+	// biometric matching before minting any new person ID.
+	roomWasCalm, aboveWasCalm, belowWasCalm := true, true, true
+	for _, tg := range m.targets {
+		switch normalizeTargetLayer(tg.layer) {
+		case "above":
+			aboveWasCalm = false
+		case "below":
+			belowWasCalm = false
+		default:
+			roomWasCalm = false
+		}
+	}
+	m.reacquireRestingTargetsLocked(peaks, usedPeak, [3]bool{false, false, false}, now, nowMS, cutoffMS)
+	if roomWasCalm || aboveWasCalm || belowWasCalm {
+		m.reacquireRestingTargetsLocked(peaks, usedPeak, [3]bool{roomWasCalm, aboveWasCalm, belowWasCalm}, now, nowMS, cutoffMS)
 	}
 
-	// Spawn genuinely new people for any remaining unmatched peaks.
+	// Spawn genuinely new people for any remaining unmatched peaks, locked permanently to pk.layer.
 	for pi, pk := range peaks {
 		if usedPeak[pi] || len(m.targets) >= 3 {
 			continue
@@ -3535,6 +3891,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			id:         id,
 			label:      fmt.Sprintf("Person %d", m.nextTargetSeq),
 			tracker:    NewTracker2D(pk.x, pk.y),
+			z:          pk.z,
+			layer:      pk.layer,
 			confidence: pk.confidence,
 			method:     pk.method,
 			trail:      []model.Point2D{{X: math.Round(pk.x*100) / 100, Y: math.Round(pk.y*100) / 100, TS: nowMS}},
@@ -3547,7 +3905,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 func (m *Mapper) reacquireRestingTargetsLocked(
 	peaks []peakCandidate,
 	usedPeak []bool,
-	allowAnyDistance bool,
+	allowAnyDistLayers [3]bool,
 	now time.Time,
 	nowMS, cutoffMS int64,
 ) {
@@ -3589,11 +3947,16 @@ func (m *Mapper) reacquireRestingTargetsLocked(
 	sims := make([][]float64, len(eligibleFaded))
 	for ri, fi := range eligibleFaded {
 		ft := &m.fadedTrails[fi]
+		ftLayer := normalizeTargetLayer(ft.layer)
 		costs[ri] = make([]float64, len(unmatchedPeaks))
 		sims[ri] = make([]float64, len(unmatchedPeaks))
 		for ci, pi := range unmatchedPeaks {
 			costs[ri][ci] = -1
 			pk := peaks[pi]
+			// Never cross floors during re-acquisition: a person on another floor is a different person.
+			if ftLayer != pk.layer {
+				continue
+			}
 			d := rfmath.Dist(ft.x, ft.y, pk.x, pk.y)
 			bioReady := ft.densepose.obsCount >= 2 && pk.obs.valid
 			sim := 0.0
@@ -3605,6 +3968,13 @@ func (m *Mapper) reacquireRestingTargetsLocked(
 			bothCSI := bioReady && ft.densepose.hasCSI && pk.obs.hasCSI
 			strongCSIMatch := bothCSI && sim >= densePoseCSIStrongSim
 			spatialOK := d <= targetReacquireGateM && (!bioReady || sim >= densePoseSpatialMinSim)
+			allowAnyDistance := allowAnyDistLayers[0]
+			switch pk.layer {
+			case "above":
+				allowAnyDistance = allowAnyDistLayers[1]
+			case "below":
+				allowAnyDistance = allowAnyDistLayers[2]
+			}
 
 			if !allowAnyDistance && !strongCSIMatch && !spatialOK {
 				continue
@@ -3650,6 +4020,8 @@ func (m *Mapper) reacquireRestingTargetsLocked(
 		pk := peaks[mp.pi]
 		ft := m.fadedTrails[mp.fi]
 		m.fadedTrails = append(m.fadedTrails[:mp.fi], m.fadedTrails[mp.fi+1:]...)
+		lockedLayer := normalizeTargetLayer(ft.layer)
+		lockedZ := targetZForLayer(lockedLayer)
 
 		valid := make([]model.Point2D, 0, len(ft.trail)+1)
 		for _, p := range ft.trail {
@@ -3701,6 +4073,8 @@ func (m *Mapper) reacquireRestingTargetsLocked(
 			id:         ft.id,
 			label:      ft.label,
 			tracker:    NewTracker2D(pk.x, pk.y),
+			z:          lockedZ,
+			layer:      lockedLayer,
 			confidence: pk.confidence,
 			method:     pk.method,
 			trail:      valid,
@@ -3846,10 +4220,10 @@ func (m *Mapper) updateRoomsAndEventsLocked(now time.Time) {
 			}
 		}
 
-		// Count tracked targets inside this room.
+		// Count same-floor tracked targets inside this room.
 		tCount := 0
 		for _, tg := range m.targets {
-			if rfmath.PointInRoom(tg.tracker.X, tg.tracker.Y, r) {
+			if normalizeTargetLayer(tg.layer) == "room" && rfmath.PointInRoom(tg.tracker.X, tg.tracker.Y, r) {
 				tCount++
 				if tg.method == "rti" && tg.missed == 0 && tg.confidence > maxMotion {
 					maxMotion = tg.confidence
@@ -3945,10 +4319,11 @@ func (m *Mapper) computeGlobalMetricsLocked(now time.Time, links []model.LinkSta
 		thresh = 0.03
 	}
 	activeGate := rfmath.Clamp(thresh*0.35, 0.015, 0.08)
+	topGate := math.Max(activeGate, topScores[0]*0.45)
 	var activeSum float64
 	activeN := 0
 	for _, s := range topScores {
-		if s >= activeGate && activeN < 3 {
+		if s >= topGate && activeN < 3 {
 			activeSum += s
 			activeN++
 		}
@@ -4248,6 +4623,9 @@ func (m *Mapper) updateWallInferenceLocked(dt float64, links []model.LinkState, 
 	// 3. Accumulate tracked target presence, trail traversal, and turn/boundary stops.
 	movingTargets := 0
 	for _, tg := range m.targets {
+		if normalizeTargetLayer(tg.layer) != "room" {
+			continue
+		}
 		tx, ty := tg.tracker.X, tg.tracker.Y
 		vx, vy := tg.tracker.VX, tg.tracker.VY
 		curSpd := math.Hypot(vx, vy)
