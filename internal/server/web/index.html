@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap - Wi-Fi Movement Detector</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220' stroke='%2306b6d4' stroke-width='2'/%3E%3Cpath d='M7 16a12.5 12.5 0 0 1 18 0' fill='none' stroke='%2306b6d4' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M11 20a7 7 0 0 1 10 0' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='24.5' r='2.2' fill='%2306b6d4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=3d16" />
+  <link rel="stylesheet" href="/styles.css?v=3d17" />
 </head>
 <body>
   <div class="app-shell">
@@ -81,10 +81,26 @@
         <div class="stage-toolbar">
           <div class="toolbar-cluster">
             <div class="segmented-bar" id="camera-group" role="toolbar" aria-label="View mode">
-              <button class="cam-btn active" data-cam="top" title="Flat 2D movement view (default)">2D</button>
-              <button class="cam-btn" data-cam="iso" title="3D orbit view (drag to rotate, scroll to zoom)">3D Orbit</button>
+              <button class="cam-btn active" data-cam="top" title="Flat 2D movement view (drag to pan, click to center)">2D</button>
               <button class="cam-btn" data-cam="side" title="3D side elevation profile">Side</button>
+              <button class="cam-btn" data-cam="iso" title="3D orbit view (drag to rotate, scroll to zoom)">3D Orbit</button>
             </div>
+
+            <button id="btn-auto-orbit" class="cam-btn orbit-toggle-btn hidden" aria-pressed="false" title="Toggle automatic 3D camera orbit (O)">
+              <svg class="orbit-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-3.2-6.9" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+              <span>Auto Orbit</span>
+            </button>
+
+            <button id="btn-center-2d" class="cam-btn center-btn" title="Re-center 2D map on YOU (C or double-click)">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+              </svg>
+              <span>Center</span>
+            </button>
 
             <div class="zoom-group" aria-label="Zoom controls">
               <button class="cam-btn zoom-btn" id="btn-zoom-out" title="Zoom out" aria-label="Zoom out">-</button>
@@ -426,6 +442,6 @@
     </div>
   </aside>
 
-  <script src="/app.js?v=3d16"></script>
+  <script src="/app.js?v=3d17"></script>
 </body>
 </html>

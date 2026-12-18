@@ -91,6 +91,11 @@ try:
     assert "TRAIL_TTL_MS" in js, "app.js missing 10m trail constant"
     assert "auto2DFromLayers" in js, "app.js missing auto 2D switch when Above/Below disabled"
     assert "inferred_walls" in js, "app.js missing inferred_walls renderer"
+    assert "autoOrbit" in js and "pan2d" in js, "app.js missing 3D auto-orbit or 2D pan/center state"
+    assert "btn-auto-orbit" in html and "btn-center-2d" in html, "index.html missing Auto Orbit or Center button"
+    assert html.index('data-cam="top"') < html.index('data-cam="side"') < html.index('data-cam="iso"'), (
+        "camera buttons must be ordered 2D -> Side -> 3D Orbit"
+    )
     assert ".mesh-hud" in css, "styles.css missing .mesh-hud styles"
 
     # 3. SSE stream check (read first valid data: JSON event)

@@ -31,6 +31,10 @@
       zoom: 1.0,
     },
     camTarget: null,
+    autoOrbit: false,
+    pan2d: { x: 0, y: 0 },
+    panTarget: null,
+    lastAnimMs: 0,
     orbitDrag: null,
     hoverWorld: null,
     hoveredWall: null,
@@ -57,6 +61,8 @@
     headerRate: document.getElementById("header-rate"),
     btnTopbarCalibrate: document.getElementById("btn-topbar-calibrate"),
     topbarCalLabel: document.getElementById("topbar-cal-label"),
+    btnAutoOrbit: document.getElementById("btn-auto-orbit"),
+    btnCenter2d: document.getElementById("btn-center-2d"),
     btnSettingsDrawer: document.getElementById("btn-settings-drawer"),
     settingsHealthDot: document.getElementById("settings-health-dot"),
     sseBadge: document.getElementById("sse-badge"),
@@ -164,11 +170,21 @@
   }
 
   // ---------- 3D / 2D Perspective Projection Engine ----------
+  function clampPan2d(px, py) {
+    const fp = state.floorplan || { width_m: 10, height_m: 8 };
+    const maxX = Math.max(2.5, fp.width_m * 0.65);
+    const maxY = Math.max(2.5, fp.height_m * 0.65);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, px)),
+      y: Math.max(-maxY, Math.min(maxY, py)),
+    };
+  }
+
   function makeCamera(rect) {
     const fp = state.floorplan || { width_m: 10, height_m: 8 };
-    const cx = fp.width_m * 0.5;
-    const cy = fp.height_m * 0.5;
     const mode2d = is2DMode();
+    const cx = fp.width_m * 0.5 + (mode2d ? state.pan2d.x : 0);
+    const cy = fp.height_m * 0.5 + (mode2d ? state.pan2d.y : 0);
     let cz = 0.0;
     let screenCYFrac = 0.52;
     if (!mode2d) {
@@ -217,7 +233,7 @@
       };
     }
 
-    function unprojectFloor(sx, sy) {
+    function unprojectFloorRaw(sx, sy) {
       let wx = cx;
       let wy = cy;
       for (let iter = 0; iter < 5; iter++) {
@@ -235,13 +251,18 @@
         wx += (j11 * ex - j01 * ey) / det;
         wy += (-j10 * ex + j00 * ey) / det;
       }
+      return { x: wx, y: wy };
+    }
+
+    function unprojectFloor(sx, sy) {
+      const raw = unprojectFloorRaw(sx, sy);
       return {
-        x: Math.max(0, Math.min(fp.width_m, Math.round(wx * 20) / 20)),
-        y: Math.max(0, Math.min(fp.height_m, Math.round(wy * 20) / 20)),
+        x: Math.max(0, Math.min(fp.width_m, Math.round(raw.x * 20) / 20)),
+        y: Math.max(0, Math.min(fp.height_m, Math.round(raw.y * 20) / 20)),
       };
     }
 
-    return { project, unprojectFloor, baseScale };
+    return { project, unprojectFloor, unprojectFloorRaw, baseScale };
   }
 
   // ---------- Color Maps for Heatmaps & Strata ----------
@@ -807,10 +828,28 @@
     });
   }
 
+  function syncCameraControlsUI() {
+    const mode2d = is2DMode();
+    if (el.btnAutoOrbit) {
+      el.btnAutoOrbit.classList.toggle("hidden", mode2d);
+      const orbitOn = !mode2d && state.autoOrbit;
+      el.btnAutoOrbit.classList.toggle("active", orbitOn);
+      el.btnAutoOrbit.setAttribute("aria-pressed", String(orbitOn));
+    }
+    if (el.btnCenter2d) {
+      el.btnCenter2d.classList.toggle("hidden", !mode2d);
+      const offCenter =
+        Math.hypot(state.pan2d.x, state.pan2d.y) > 0.08 ||
+        Math.abs(state.cam.zoom - 1.0) > 0.04;
+      el.btnCenter2d.classList.toggle("has-pan", mode2d && offCenter);
+    }
+  }
+
   function syncLegendMode() {
     const mode2d = is2DMode();
     el.legend3d.classList.toggle("hidden", mode2d);
     el.legend2d.classList.toggle("hidden", !mode2d);
+    syncCameraControlsUI();
   }
 
   // ---------- Distinct 3D vs 2D Marker Shapes ----------
@@ -1530,26 +1569,54 @@
     ctx.restore();
   }
 
-  // ---------- Smooth Animation Loop (Camera Transitions + Subtle Pulse + 3D Z-Scan) ----------
-  function animLoop() {
+  // ---------- Smooth Animation Loop (Camera Transitions + 3D Auto Orbit + 2D Pan + Z-Scan) ----------
+  function animLoop(nowTs) {
     state.frameTick += 1;
+    const dt = state.lastAnimMs > 0
+      ? Math.min(0.08, Math.max(0.001, (nowTs - state.lastAnimMs) / 1000))
+      : 0.016;
+    state.lastAnimMs = nowTs;
     let needsRender = false;
 
     if (state.camTarget) {
       const k = 0.3;
-      const dy = state.camTarget.yaw - state.cam.yaw;
+      const orbitActive = state.autoOrbit && !is2DMode() && !state.orbitDrag;
+      const dy = orbitActive ? 0 : state.camTarget.yaw - state.cam.yaw;
       const dp = state.camTarget.pitch - state.cam.pitch;
       const dz = state.camTarget.zoom - state.cam.zoom;
       if (Math.abs(dy) < 0.004 && Math.abs(dp) < 0.004 && Math.abs(dz) < 0.004) {
-        state.cam.yaw = state.camTarget.yaw;
+        if (!orbitActive) state.cam.yaw = state.camTarget.yaw;
         state.cam.pitch = state.camTarget.pitch;
         state.cam.zoom = state.camTarget.zoom;
         state.camTarget = null;
+        syncCameraControlsUI();
       } else {
-        state.cam.yaw += dy * k;
+        if (!orbitActive) state.cam.yaw += dy * k;
         state.cam.pitch += dp * k;
         state.cam.zoom += dz * k;
       }
+      needsRender = true;
+    }
+
+    if (state.autoOrbit && !is2DMode() && !state.orbitDrag) {
+      state.cam.yaw += 0.34 * dt;
+      if (state.cam.yaw > Math.PI) state.cam.yaw -= Math.PI * 2;
+      needsRender = true;
+    }
+
+    if (state.panTarget) {
+      const k = 0.25;
+      const dpx = state.panTarget.x - state.pan2d.x;
+      const dpy = state.panTarget.y - state.pan2d.y;
+      if (Math.abs(dpx) < 0.006 && Math.abs(dpy) < 0.006) {
+        state.pan2d.x = state.panTarget.x;
+        state.pan2d.y = state.panTarget.y;
+        state.panTarget = null;
+      } else {
+        state.pan2d.x += dpx * k;
+        state.pan2d.y += dpy * k;
+      }
+      syncCameraControlsUI();
       needsRender = true;
     }
 
@@ -2028,6 +2095,29 @@
   }
 
   // ---------- Camera Presets & Smooth 2D/3D Switching ----------
+  function setAutoOrbit(enabled, announce) {
+    const next = Boolean(enabled);
+    if (next && is2DMode()) {
+      setCameraPreset("iso", false);
+    }
+    state.autoOrbit = next;
+    syncCameraControlsUI();
+    if (announce) {
+      showToast(state.autoOrbit ? "3D Auto Orbit enabled" : "3D Auto Orbit paused");
+    }
+  }
+
+  function center2DMap(resetZoom, announce) {
+    state.panTarget = { x: 0, y: 0 };
+    if (resetZoom && is2DMode()) {
+      state.camTarget = { yaw: 0.0, pitch: Math.PI / 2, zoom: 1.0 };
+    }
+    syncCameraControlsUI();
+    if (announce) {
+      showToast("2D map centered");
+    }
+  }
+
   function setCameraPreset(preset, immediate) {
     state.camPreset = preset;
     let target;
@@ -2051,10 +2141,17 @@
       target = { yaw: -0.58, pitch: 0.46, zoom: 0.80 };
     } else {
       state.camPreset = "top";
+      state.autoOrbit = false;
       state.layers.above = false;
       state.layers.below = false;
       state.auto2DFromLayers = true;
       syncLayerButtons();
+      if (immediate) {
+        state.pan2d = { x: 0, y: 0 };
+        state.panTarget = null;
+      } else {
+        state.panTarget = { x: 0, y: 0 };
+      }
       target = { yaw: 0.0, pitch: Math.PI / 2, zoom: 1.0 };
     }
 
@@ -2068,6 +2165,7 @@
     document.querySelectorAll("#camera-group .cam-btn[data-cam]").forEach((b) => {
       b.classList.toggle("active", b.dataset.cam === state.camPreset);
     });
+    syncCameraControlsUI();
     render3DScene();
   }
 
@@ -2075,11 +2173,18 @@
   floorCanvas.addEventListener("pointerdown", (e) => {
     if (!state.floorplan) return;
     state.camTarget = null;
+    state.panTarget = null;
+    const rect = floorCanvas.getBoundingClientRect();
+    const cam = makeCamera(rect);
     state.orbitDrag = {
+      mode: is2DMode() ? "pan2d" : "orbit3d",
       x: e.clientX,
       y: e.clientY,
       yaw: state.cam.yaw,
       pitch: state.cam.pitch,
+      panX: state.pan2d.x,
+      panY: state.pan2d.y,
+      scale: cam.baseScale || 40,
       moved: false,
     };
     floorCanvas.classList.add("dragging");
@@ -2093,7 +2198,24 @@
     if (state.orbitDrag) {
       const dx = e.clientX - state.orbitDrag.x;
       const dy = e.clientY - state.orbitDrag.y;
-      if (Math.hypot(dx, dy) > 3) state.orbitDrag.moved = true;
+      if (Math.hypot(dx, dy) > 4) state.orbitDrag.moved = true;
+
+      if (state.orbitDrag.mode === "pan2d") {
+        const nextPan = clampPan2d(
+          state.orbitDrag.panX - dx / state.orbitDrag.scale,
+          state.orbitDrag.panY - dy / state.orbitDrag.scale
+        );
+        state.pan2d.x = nextPan.x;
+        state.pan2d.y = nextPan.y;
+        syncCameraControlsUI();
+        render3DScene();
+        return;
+      }
+
+      if (state.orbitDrag.moved && state.autoOrbit) {
+        state.autoOrbit = false;
+        syncCameraControlsUI();
+      }
       state.cam.yaw = state.orbitDrag.yaw + dx * 0.008;
       if (!state.layers.above && !state.layers.below) {
         state.cam.pitch = Math.PI / 2;
@@ -2148,17 +2270,37 @@
   floorCanvas.addEventListener("pointerup", async (e) => {
     if (!state.orbitDrag) return;
     const wasClick = !state.orbitDrag.moved;
+    const dragMode = state.orbitDrag.mode;
     state.orbitDrag = null;
     floorCanvas.classList.remove("dragging");
 
+    if (!wasClick) return;
+    const rect = floorCanvas.getBoundingClientRect();
+    const cam = makeCamera(rect);
+
+    // In 2D live mode (or Shift+click in simulator), clicking smoothly centers the map on the clicked point
+    if (dragMode === "pan2d" && (!state.telemetry?.simulator?.active || e.shiftKey)) {
+      const fp = state.floorplan || { width_m: 10, height_m: 8 };
+      const raw = cam.unprojectFloorRaw(e.clientX - rect.left, e.clientY - rect.top);
+      state.panTarget = clampPan2d(raw.x - fp.width_m * 0.5, raw.y - fp.height_m * 0.5);
+      syncCameraControlsUI();
+      return;
+    }
+
     // In Simulator mode, a quick click guides Walker A to that floor point
-    if (wasClick && state.telemetry?.simulator?.active) {
-      const rect = floorCanvas.getBoundingClientRect();
-      const w = makeCamera(rect).unprojectFloor(e.clientX - rect.left, e.clientY - rect.top);
+    if (state.telemetry?.simulator?.active) {
+      const w = cam.unprojectFloor(e.clientX - rect.left, e.clientY - rect.top);
       try {
         await api("POST", "/api/simulator/control", { move_to_x: w.x, move_to_y: w.y });
         showToast(`Guiding Walker A to (${w.x.toFixed(1)}m, ${w.y.toFixed(1)}m)`);
       } catch (_) {}
+    }
+  });
+
+  floorCanvas.addEventListener("dblclick", () => {
+    if (!state.floorplan) return;
+    if (is2DMode()) {
+      center2DMap(true, true);
     }
   });
 
@@ -2167,6 +2309,7 @@
     state.camTarget = null;
     const factor = e.deltaY > 0 ? 0.92 : 1.08;
     state.cam.zoom = Math.max(0.55, Math.min(2.2, state.cam.zoom * factor));
+    syncCameraControlsUI();
     render3DScene();
   }, { passive: false });
 
@@ -2176,15 +2319,29 @@
     if (btn) setCameraPreset(btn.dataset.cam, false);
   });
 
+  if (el.btnAutoOrbit) {
+    el.btnAutoOrbit.addEventListener("click", () => {
+      setAutoOrbit(!state.autoOrbit, true);
+    });
+  }
+
+  if (el.btnCenter2d) {
+    el.btnCenter2d.addEventListener("click", () => {
+      center2DMap(true, true);
+    });
+  }
+
   document.getElementById("btn-zoom-in").addEventListener("click", () => {
     state.camTarget = null;
     state.cam.zoom = Math.min(2.4, state.cam.zoom * 1.15);
+    syncCameraControlsUI();
     render3DScene();
   });
 
   document.getElementById("btn-zoom-out").addEventListener("click", () => {
     state.camTarget = null;
     state.cam.zoom = Math.max(0.55, state.cam.zoom * 0.87);
+    syncCameraControlsUI();
     render3DScene();
   });
 
@@ -2234,8 +2391,11 @@
       return;
     }
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
-    if (e.key === "2") setCameraPreset("top", false);
+    if (e.key === "1") setCameraPreset("top", false);
+    if (e.key === "2") setCameraPreset("side", false);
     if (e.key === "3") setCameraPreset("iso", false);
+    if (e.key === "o" || e.key === "O") setAutoOrbit(!state.autoOrbit, true);
+    if ((e.key === "c" || e.key === "C" || e.key === "0") && is2DMode()) center2DMap(true, true);
     if (e.key === "w" || e.key === "W") {
       state.layers.walls = !state.layers.walls;
       syncLayerButtons();
