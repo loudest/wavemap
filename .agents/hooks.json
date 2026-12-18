@@ -1,0 +1,11 @@
+{
+  "wavemap-session-bootstrap": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/session_start.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}

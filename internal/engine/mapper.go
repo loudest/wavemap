@@ -1,0 +1,2107 @@
+package engine
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"wavemap/internal/model"
+	"wavemap/internal/rfmath"
+)
+
+type signalTracker struct {
+	key          string
+	sourceNode   string
+	bssid        string
+	ssid         string
+	channel      int
+	freqMHz      int
+	kf           *Kalman1D
+	window       []float64
+	rawRSSI      float64
+	filteredRSSI float64
+	baselineRSSI float64
+	baselineInit bool
+	baselineCSI  []float64
+	lastCSI      []float64
+	csiEnergy    float64
+	motionScore  float64
+	stdDev       float64
+	deltaDB      float64
+	lastSeen     time.Time
+}
+
+type targetState struct {
+	id         string
+	label      string
+	tracker    *Tracker2D
+	confidence float64
+	method     string
+	trail      []model.Point2D
+	lastUpdate time.Time
+	missed     int
+}
+
+// Mapper processes incoming SignalFrames into real-time room coverage maps,
+// inferred RF obstructions, Radio Tomographic Imaging (RTI) motion heatmaps,
+// tracked moving targets, and per-room occupancy states.
+const trailRetention = 10 * time.Minute
+
+type fadedTrail struct {
+	id     string
+	label  string
+	x, y   float64
+	z      float64
+	layer  string
+	method string
+	trail  []model.Point2D
+}
+
+type lockedMeshPlacement struct {
+	id         string
+	bssid      string
+	isPrimary  bool
+	layer      string
+	x, y, z    float64
+	slotRank   int
+	lastSeenAt time.Time
+}
+
+type Mapper struct {
+	mu                 sync.RWMutex
+	floorplan          model.Floorplan
+	signals            map[string]*signalTracker
+	meshNodes          []model.MeshNode
+	lockedMesh         map[string]*lockedMeshPlacement
+	nextMeshSlot       int
+	autoMesh           bool
+	maxMeshNodes       int
+	meshBaseSSID       string
+	meshLayerOverrides map[string]string
+	targets            []*targetState
+	fadedTrails        []fadedTrail
+	nextTargetSeq      int
+	motionGrid         model.HeatmapGrid
+	coverageGrid       model.HeatmapGrid
+	obstructionGrid    model.HeatmapGrid
+	aboveGrid          model.HeatmapGrid
+	belowGrid          model.HeatmapGrid
+	coverageDirty      bool
+	roomStates      map[string]*model.RoomStatus
+	history         []model.HistoryPoint
+	events          []model.MotionEvent
+	eventSeq        int
+	latestCSI       []float64
+	lastFrameAt     time.Time
+	framesReceived  uint64
+	frameTimestamps []time.Time
+
+	// Calm baseline calibration window
+	calibrating     bool
+	calibrateStart  time.Time
+	calibrateEnd    time.Time
+	calSums         map[string]float64
+	calCounts       map[string]int
+	calCSISums      map[string][]float64
+	calCSICounts    map[string]int
+}
+
+// NewMapper creates a signal processing and mapping engine initialized with a floorplan.
+func NewMapper(fp model.Floorplan) *Mapper {
+	m := &Mapper{
+		floorplan:          fp,
+		signals:            make(map[string]*signalTracker),
+		lockedMesh:         make(map[string]*lockedMeshPlacement),
+		autoMesh:           true,
+		maxMeshNodes:       7,
+		meshLayerOverrides: make(map[string]string),
+		roomStates:         make(map[string]*model.RoomStatus),
+		coverageDirty:      true,
+		calSums:            make(map[string]float64),
+		calCounts:          make(map[string]int),
+		calCSISums:         make(map[string][]float64),
+		calCSICounts:       make(map[string]int),
+	}
+	m.initGridsLocked()
+	m.rebuildStaticGridsLocked()
+	return m
+}
+
+// SetFloorplan replaces the active floorplan and marks static maps for recomputation.
+func (m *Mapper) SetFloorplan(fp model.Floorplan) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if fp.WidthM <= 0 {
+		fp.WidthM = 14
+	}
+	if fp.HeightM <= 0 {
+		fp.HeightM = 10
+	}
+	if fp.Calibration.PathLossExponent <= 0 {
+		fp.Calibration.PathLossExponent = 2.65
+	}
+	if fp.Calibration.DefaultTxPower1m == 0 {
+		fp.Calibration.DefaultTxPower1m = -38.0
+	}
+	if fp.Calibration.MotionThreshold <= 0 {
+		fp.Calibration.MotionThreshold = 0.28
+	}
+	if fp.Calibration.BaselineAlpha <= 0 {
+		fp.Calibration.BaselineAlpha = 0.008
+	}
+	if fp.Calibration.GridResolutionM <= 0 {
+		fp.Calibration.GridResolutionM = 0.4
+	}
+	fp.UpdatedAt = time.Now()
+	m.floorplan = fp
+	m.lockedMesh = make(map[string]*lockedMeshPlacement)
+	m.nextMeshSlot = 0
+	m.initGridsLocked()
+	m.coverageDirty = true
+	m.rebuildStaticGridsLocked()
+}
+
+// GetFloorplan returns a deep-enough copy of the active floorplan.
+func (m *Mapper) GetFloorplan() model.Floorplan {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cp := m.floorplan
+	cp.Rooms = append([]model.Room(nil), m.floorplan.Rooms...)
+	cp.Walls = append([]model.Wall(nil), m.floorplan.Walls...)
+	cp.Anchors = append([]model.Anchor(nil), m.floorplan.Anchors...)
+	cp.Fingerprints = append([]model.Fingerprint(nil), m.floorplan.Fingerprints...)
+	return cp
+}
+
+// ResetSignals clears live signal trackers when switching capture sources.
+func (m *Mapper) ResetSignals() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signals = make(map[string]*signalTracker)
+	m.meshNodes = nil
+	m.lockedMesh = make(map[string]*lockedMeshPlacement)
+	m.nextMeshSlot = 0
+	m.targets = nil
+	m.fadedTrails = nil
+	m.latestCSI = nil
+	for i := range m.motionGrid.Values {
+		m.motionGrid.Values[i] = 0
+	}
+	for i := range m.aboveGrid.Values {
+		m.aboveGrid.Values[i] = 0
+	}
+	for i := range m.belowGrid.Values {
+		m.belowGrid.Values[i] = 0
+	}
+}
+
+// UpdateMeshConfig toggles auto mesh mapping, max node count, base SSID, or overrides a node's vertical layer.
+func (m *Mapper) UpdateMeshConfig(autoMesh *bool, maxNodes *int, baseSSID *string, overrideBSSID, overrideLayer string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if autoMesh != nil {
+		m.autoMesh = *autoMesh
+	}
+	if maxNodes != nil {
+		n := *maxNodes
+		if n < 2 {
+			n = 2
+		}
+		if n > 12 {
+			n = 12
+		}
+		m.maxMeshNodes = n
+	}
+	if baseSSID != nil {
+		m.meshBaseSSID = strings.TrimSpace(*baseSSID)
+	}
+	if overrideBSSID != "" {
+		k := strings.ToLower(overrideBSSID)
+		switch overrideLayer {
+		case "above", "room", "below":
+			m.meshLayerOverrides[k] = overrideLayer
+			if lk, ok := m.lockedMesh[k]; ok {
+				lk.layer = overrideLayer
+				lk.z = goLayerElevationZ(overrideLayer, lk.isPrimary, k)
+			}
+		default:
+			delete(m.meshLayerOverrides, k)
+			delete(m.lockedMesh, k)
+		}
+	}
+	for len(m.lockedMesh) > m.maxMeshNodes {
+		dropKey := ""
+		maxSlot := -1
+		for k, lk := range m.lockedMesh {
+			if !lk.isPrimary && lk.slotRank > maxSlot {
+				maxSlot = lk.slotRank
+				dropKey = k
+			}
+		}
+		if dropKey == "" {
+			break
+		}
+		delete(m.lockedMesh, dropKey)
+	}
+	m.inferMeshNodesLocked(time.Now())
+	m.updateVerticalGridsLocked()
+}
+
+// StartCalibration starts a calm-room baseline capture over the given duration.
+func (m *Mapper) StartCalibration(duration time.Duration) {
+	if duration <= 0 {
+		duration = 3 * time.Second
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	m.calibrating = true
+	m.calibrateStart = now
+	m.calibrateEnd = now.Add(duration)
+	m.calSums = make(map[string]float64)
+	m.calCounts = make(map[string]int)
+	m.calCSISums = make(map[string][]float64)
+	m.calCSICounts = make(map[string]int)
+	m.pushEventLocked("info", "System", "Baseline calibration started (keep rooms still)", 0)
+}
+
+// CaptureFingerprint records an RF survey point at (x, y) using the currently tracked signals.
+func (m *Mapper) CaptureFingerprint(x, y float64, label string) (model.Fingerprint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	signalsByBSSID := make(map[string]float64)
+	countsByBSSID := make(map[string]int)
+
+	// Aggregate current live RSSI per BSSID.
+	for _, st := range m.signals {
+		if time.Since(st.lastSeen) > 15*time.Second {
+			continue
+		}
+		signalsByBSSID[st.bssid] += st.filteredRSSI
+		countsByBSSID[st.bssid]++
+	}
+
+	// If no live signal matched yet, synthesize theoretical reading from anchored APs at (x,y)
+	// only when in empty state; otherwise return an error.
+	if len(signalsByBSSID) == 0 {
+		return model.Fingerprint{}, fmt.Errorf("no live Wi-Fi signals available yet to record a fingerprint")
+	}
+
+	meanSum := 0.0
+	for bssid, sum := range signalsByBSSID {
+		avg := math.Round((sum/float64(countsByBSSID[bssid]))*10) / 10
+		signalsByBSSID[bssid] = avg
+		meanSum += avg
+	}
+
+	// If multiple simulator sensors exist, adjust simulated survey fingerprint to reflect physical (x, y)
+	// so walk-through room mapping demonstrates accurate spatial signal decay & wall shadowing.
+	fp := model.Fingerprint{
+		ID:         fmt.Sprintf("fp-%d", time.Now().UnixNano()),
+		Label:      strings.TrimSpace(label),
+		X:          math.Round(x*100) / 100,
+		Y:          math.Round(y*100) / 100,
+		MeanRSSI:   math.Round((meanSum/float64(len(signalsByBSSID)))*10) / 10,
+		Signals:    signalsByBSSID,
+		SampleSize: len(signalsByBSSID),
+		RecordedAt: time.Now(),
+	}
+
+	m.floorplan.Fingerprints = append(m.floorplan.Fingerprints, fp)
+	m.floorplan.UpdatedAt = time.Now()
+	m.coverageDirty = true
+	m.rebuildStaticGridsLocked()
+
+	roomName := "Floorplan"
+	if r, ok := rfmath.FindRoom(x, y, m.floorplan.Rooms); ok {
+		roomName = r.Name
+	}
+	m.pushEventLocked("info", roomName, fmt.Sprintf("Recorded RF survey point at (%.1fm, %.1fm): %.1f dBm across %d APs", x, y, fp.MeanRSSI, len(signalsByBSSID)), 0)
+	return fp, nil
+}
+
+// CaptureSimulatedFingerprintAt records a realistic spatial RF reading at (x, y) when in simulator mode
+// so clicking anywhere on the floorplan in Survey mode samples the true RF field at that exact coordinate!
+func (m *Mapper) CaptureSimulatedFingerprintAt(x, y float64, label string) model.Fingerprint {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	signals := make(map[string]float64)
+	sum := 0.0
+	pathLoss := m.floorplan.Calibration.PathLossExponent
+	if pathLoss <= 0 {
+		pathLoss = 2.65
+	}
+	for _, a := range m.floorplan.Anchors {
+		if a.Role == "sensor" {
+			continue
+		}
+		tx := a.TxPower1m
+		if tx == 0 {
+			tx = m.floorplan.Calibration.DefaultTxPower1m
+		}
+		dist := rfmath.Dist(a.X, a.Y, x, y)
+		wallLoss := rfmath.WallAttenuationAlongRay(a.X, a.Y, x, y, m.floorplan.Walls)
+		rssi := math.Round(rfmath.PredictRSSI(tx, pathLoss, dist, wallLoss)*10) / 10
+		bssid := a.BSSID
+		if bssid == "" {
+			bssid = a.ID
+		}
+		signals[bssid] = rssi
+		sum += rssi
+	}
+
+	meanRSSI := -65.0
+	if len(signals) > 0 {
+		meanRSSI = math.Round((sum/float64(len(signals)))*10) / 10
+	}
+
+	fp := model.Fingerprint{
+		ID:         fmt.Sprintf("fp-%d", time.Now().UnixNano()),
+		Label:      strings.TrimSpace(label),
+		X:          math.Round(x*100) / 100,
+		Y:          math.Round(y*100) / 100,
+		MeanRSSI:   meanRSSI,
+		Signals:    signals,
+		SampleSize: len(signals),
+		RecordedAt: time.Now(),
+	}
+
+	m.floorplan.Fingerprints = append(m.floorplan.Fingerprints, fp)
+	m.floorplan.UpdatedAt = time.Now()
+	m.coverageDirty = true
+	m.rebuildStaticGridsLocked()
+
+	roomName := "Floorplan"
+	if r, ok := rfmath.FindRoom(x, y, m.floorplan.Rooms); ok {
+		roomName = r.Name
+	}
+	m.pushEventLocked("info", roomName, fmt.Sprintf("Surveyed (%.1fm, %.1fm): mean %.1f dBm", x, y, meanRSSI), 0)
+	return fp
+}
+
+// ClearFingerprints deletes all recorded RF fingerprints (or one by ID if id != "").
+func (m *Mapper) ClearFingerprints(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id == "" {
+		m.floorplan.Fingerprints = nil
+	} else {
+		filtered := m.floorplan.Fingerprints[:0]
+		for _, fp := range m.floorplan.Fingerprints {
+			if fp.ID != id {
+				filtered = append(filtered, fp)
+			}
+		}
+		m.floorplan.Fingerprints = filtered
+	}
+	m.floorplan.UpdatedAt = time.Now()
+	m.coverageDirty = true
+	m.rebuildStaticGridsLocked()
+}
+
+// ProcessFrame ingests a new SignalFrame and updates filters, heatmaps, targets, and room statuses.
+func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := frame.Timestamp
+	if now.IsZero() {
+		now = time.Now()
+	}
+	dt := now.Sub(m.lastFrameAt).Seconds()
+	if dt <= 0 || dt > 2.0 {
+		dt = 0.15
+	}
+	m.lastFrameAt = now
+	m.framesReceived++
+
+	// Maintain 5-second rolling frame rate timestamps.
+	m.frameTimestamps = append(m.frameTimestamps, now)
+	cutoff := now.Add(-5 * time.Second)
+	for len(m.frameTimestamps) > 0 && m.frameTimestamps[0].Before(cutoff) {
+		m.frameTimestamps = m.frameTimestamps[1:]
+	}
+
+	// Check calibration completion.
+	if m.calibrating && now.After(m.calibrateEnd) {
+		for key, sum := range m.calSums {
+			if st, ok := m.signals[key]; ok && m.calCounts[key] > 0 {
+				st.baselineRSSI = sum / float64(m.calCounts[key])
+				st.baselineInit = true
+			}
+		}
+		for key, csiSum := range m.calCSISums {
+			if st, ok := m.signals[key]; ok && m.calCSICounts[key] > 0 {
+				n := float64(m.calCSICounts[key])
+				base := make([]float64, len(csiSum))
+				for i := range csiSum {
+					base[i] = csiSum[i] / n
+				}
+				st.baselineCSI = base
+			}
+		}
+		m.calibrating = false
+		m.lockedMesh = make(map[string]*lockedMeshPlacement)
+		m.nextMeshSlot = 0
+		m.pushEventLocked("info", "System", "Calm room baseline calibrated (Mesh anchors re-locked)", 0)
+	}
+
+	alpha := m.floorplan.Calibration.BaselineAlpha
+	if alpha <= 0 {
+		alpha = 0.008
+	}
+
+	var (
+		bestCSIEnergy  float64
+		bestCSISpectrum []float64
+	)
+
+	// 1. Update per-link Kalman filters, variance, CSI spectral energy, and motion score.
+	for _, sm := range frame.Samples {
+		node := sm.SourceNode
+		if node == "" {
+			node = "local"
+		}
+		bssid := strings.ToLower(sm.BSSID)
+		key := node + "|" + bssid
+
+		st, ok := m.signals[key]
+		if !ok {
+			st = &signalTracker{
+				key:          key,
+				sourceNode:   node,
+				bssid:        bssid,
+				kf:           NewKalman1D(0.22, 1.1),
+				baselineRSSI: sm.RSSI,
+				baselineInit: true,
+			}
+			m.signals[key] = st
+		}
+
+		if sm.SSID != "" {
+			st.ssid = sm.SSID
+		}
+		if sm.Channel > 0 {
+			st.channel = sm.Channel
+		}
+		if sm.FreqMHz > 0 {
+			st.freqMHz = sm.FreqMHz
+		}
+		st.rawRSSI = sm.RSSI
+		st.filteredRSSI = st.kf.Update(sm.RSSI)
+		st.lastSeen = now
+
+		// Rolling window (up to 18 samples) for local variance / standard deviation.
+		st.window = append(st.window, sm.RSSI)
+		if len(st.window) > 18 {
+			st.window = st.window[len(st.window)-18:]
+		}
+		st.stdDev = computeStdDev(st.window)
+
+		// CSI subcarrier spectral energy calculation.
+		csiEnergy := 0.0
+		if len(sm.CSI) > 0 {
+			if len(st.baselineCSI) != len(sm.CSI) {
+				st.baselineCSI = append([]float64(nil), sm.CSI...)
+			}
+			var sqDiff, baseSq, frameDiff float64
+			for i, amp := range sm.CSI {
+				d := amp - st.baselineCSI[i]
+				sqDiff += d * d
+				baseSq += st.baselineCSI[i]*st.baselineCSI[i] + 1.0
+				if len(st.lastCSI) == len(sm.CSI) {
+					fd := amp - st.lastCSI[i]
+					frameDiff += fd * fd
+				}
+			}
+			relDev := math.Sqrt(sqDiff / baseSq)
+			relStep := math.Sqrt(frameDiff / baseSq)
+			csiEnergy = rfmath.Clamp((relDev-0.025)*2.1+(relStep-0.02)*1.8, 0, 1)
+			st.lastCSI = append(st.lastCSI[:0], sm.CSI...)
+			st.csiEnergy = 0.55*st.csiEnergy + 0.45*csiEnergy
+
+			if m.calibrating {
+				if len(m.calCSISums[key]) != len(sm.CSI) {
+					m.calCSISums[key] = make([]float64, len(sm.CSI))
+				}
+				for i, amp := range sm.CSI {
+					m.calCSISums[key][i] += amp
+				}
+				m.calCSICounts[key]++
+			} else if st.motionScore < 0.16 {
+				for i, amp := range sm.CSI {
+					st.baselineCSI[i] = (1.0-alpha)*st.baselineCSI[i] + alpha*amp
+				}
+			}
+
+			if st.csiEnergy >= bestCSIEnergy {
+				bestCSIEnergy = st.csiEnergy
+				bestCSISpectrum = sm.CSI
+			}
+		} else {
+			st.csiEnergy *= 0.85
+		}
+
+		// Accumulate calibration samples if calibrating.
+		if m.calibrating {
+			m.calSums[key] += sm.RSSI
+			m.calCounts[key]++
+		}
+
+		st.deltaDB = math.Abs(st.filteredRSSI - st.baselineRSSI)
+
+		// Combine body shadowing (deltaDB), multipath variance (stdDev), and CSI subcarrier energy.
+		deltaTerm := rfmath.Clamp((st.deltaDB-0.85)/6.2, 0, 1)
+		varTerm := rfmath.Clamp((st.stdDev-0.55)/2.4, 0, 1)
+		rawMotion := rfmath.Clamp(deltaTerm*0.44+varTerm*0.26+st.csiEnergy*0.42, 0, 1)
+		st.motionScore = 0.45*st.motionScore + 0.55*rawMotion
+
+		// Slowly adapt calm baseline; recover upward faster when signal strengthens after body leaves beam.
+		if !m.calibrating {
+			if st.filteredRSSI > st.baselineRSSI+0.6 && st.stdDev < 1.3 {
+				st.baselineRSSI = 0.88*st.baselineRSSI + 0.12*st.filteredRSSI
+			} else if st.motionScore < 0.16 && st.stdDev < 0.9 {
+				st.baselineRSSI = (1.0-alpha)*st.baselineRSSI + alpha*st.filteredRSSI
+			}
+		}
+	}
+
+	if len(bestCSISpectrum) > 0 {
+		m.latestCSI = append(m.latestCSI[:0], bestCSISpectrum...)
+	}
+
+	// 2. Auto-map Mesh Wi-Fi nodes -> build 3D links -> update Room, Above & Below grids.
+	m.inferMeshNodesLocked(now)
+	links := m.buildLinksLocked(now)
+	globalMotion, meanRSSI, maxCSI := m.computeGlobalMetricsLocked(now)
+	m.updateMotionGridLocked(links, globalMotion)
+	m.updateVerticalGridsLocked()
+
+	// 3. Localize targets via RTI peak tracking (device-free) or k-NN / Trilateration (active device).
+	m.updateTargetsLocked(now, dt, links)
+
+	// 4. Update per-room occupancy & motion state and emit notable events.
+	m.updateRoomsAndEventsLocked(now)
+
+	// 5. Append live waveform history point.
+	m.history = append(m.history, model.HistoryPoint{
+		Timestamp:   now.UnixMilli(),
+		MotionIndex: math.Round(globalMotion*1000) / 1000,
+		MeanRSSI:    math.Round(meanRSSI*10) / 10,
+		CSIEnergy:   math.Round(maxCSI*1000) / 1000,
+	})
+	if len(m.history) > 160 {
+		m.history = m.history[len(m.history)-160:]
+	}
+}
+
+// Snapshot returns the full real-time telemetry state for SSE streaming.
+func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.SimulatorState) model.TelemetrySnapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	now := time.Now()
+	if len(m.frameTimestamps) >= 2 {
+		span := m.frameTimestamps[len(m.frameTimestamps)-1].Sub(m.frameTimestamps[0]).Seconds()
+		if span > 0.1 {
+			capStatus.SampleRateHz = math.Round((float64(len(m.frameTimestamps)-1)/span)*10) / 10
+		}
+	}
+	capStatus.FramesReceived = m.framesReceived
+	capStatus.Calibrating = m.calibrating
+	if m.calibrating {
+		total := m.calibrateEnd.Sub(m.calibrateStart).Seconds()
+		elapsed := now.Sub(m.calibrateStart).Seconds()
+		if total > 0 {
+			capStatus.CalibratePct = int(rfmath.Clamp(elapsed/total*100, 0, 100))
+		}
+	}
+
+	apByBSSID := m.indexAPAnchorsLocked()
+	pathLoss := m.floorplan.Calibration.PathLossExponent
+	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
+
+	baseOverride := m.meshBaseSSID
+	if baseOverride != "" {
+		capStatus.ConnectedSSID = baseOverride
+	} else if capStatus.ConnectedSSID == "" {
+		for _, mn := range m.meshNodes {
+			if mn.IsPrimary {
+				capStatus.ConnectedSSID = mn.SSID
+				break
+			}
+		}
+	}
+
+	signals := make([]model.TrackedSignal, 0, len(m.signals))
+	for _, st := range m.signals {
+		if now.Sub(st.lastSeen) > 25*time.Second {
+			continue
+		}
+		tx := defaultTx
+		anchorID := ""
+		if ap, ok := apByBSSID[st.bssid]; ok {
+			anchorID = ap.ID
+			if ap.TxPower1m != 0 {
+				tx = ap.TxPower1m
+			}
+		}
+		displaySSID := st.ssid
+		if baseOverride != "" && (strings.Contains(st.bssid, ":connected") || strings.Contains(strings.ToLower(st.ssid), "(connected)")) {
+			displaySSID = baseOverride + " (connected)"
+		}
+		signals = append(signals, model.TrackedSignal{
+			Key:          st.key,
+			SourceNode:   st.sourceNode,
+			BSSID:        st.bssid,
+			SSID:         displaySSID,
+			Channel:      st.channel,
+			FreqMHz:      st.freqMHz,
+			RawRSSI:      math.Round(st.rawRSSI*10) / 10,
+			FilteredRSSI: math.Round(st.filteredRSSI*10) / 10,
+			BaselineRSSI: math.Round(st.baselineRSSI*10) / 10,
+			DeltaDB:      math.Round(st.deltaDB*10) / 10,
+			StdDev:       math.Round(st.stdDev*100) / 100,
+			CSIEnergy:    math.Round(st.csiEnergy*1000) / 1000,
+			MotionScore:  math.Round(st.motionScore*1000) / 1000,
+			EstDistanceM: math.Round(rfmath.EstimateDistanceM(st.filteredRSSI, tx, pathLoss)*10) / 10,
+			AnchorID:     anchorID,
+			LastSeen:     st.lastSeen,
+		})
+	}
+	sort.Slice(signals, func(i, j int) bool {
+		if signals[i].MotionScore != signals[j].MotionScore {
+			return signals[i].MotionScore > signals[j].MotionScore
+		}
+		return signals[i].FilteredRSSI > signals[j].FilteredRSSI
+	})
+
+	links := m.buildLinksLocked(now)
+	layers := m.computeLayerSummariesLocked()
+
+	targets := make([]model.TrackedTarget, 0, len(m.targets)+len(m.fadedTrails))
+	for _, tg := range m.targets {
+		roomID, roomName := "", ""
+		if r, ok := rfmath.FindRoom(tg.tracker.X, tg.tracker.Y, m.floorplan.Rooms); ok {
+			roomID = r.ID
+			roomName = r.Name
+		}
+		tz, tlayer := m.estimateTargetElevationLocked(tg.tracker.X, tg.tracker.Y)
+		trail := append([]model.Point2D(nil), tg.trail...)
+		targets = append(targets, model.TrackedTarget{
+			ID:         tg.id,
+			Label:      tg.label,
+			Active:     true,
+			X:          math.Round(tg.tracker.X*100) / 100,
+			Y:          math.Round(tg.tracker.Y*100) / 100,
+			Z:          tz,
+			Layer:      tlayer,
+			VX:         math.Round(tg.tracker.VX*100) / 100,
+			VY:         math.Round(tg.tracker.VY*100) / 100,
+			SpeedMPS:   math.Round(math.Hypot(tg.tracker.VX, tg.tracker.VY)*100) / 100,
+			Confidence: math.Round(tg.confidence*100) / 100,
+			RoomID:     roomID,
+			RoomName:   roomName,
+			Method:     tg.method,
+			Trail:      trail,
+		})
+	}
+	cutoffMS := now.Add(-trailRetention).UnixMilli()
+	for _, ft := range m.fadedTrails {
+		valid := make([]model.Point2D, 0, len(ft.trail))
+		for _, p := range ft.trail {
+			if p.TS == 0 || p.TS >= cutoffMS {
+				valid = append(valid, p)
+			}
+		}
+		if len(valid) < 2 {
+			continue
+		}
+		targets = append(targets, model.TrackedTarget{
+			ID:     ft.id,
+			Label:  ft.label,
+			Active: false,
+			X:      ft.x,
+			Y:      ft.y,
+			Z:      ft.z,
+			Layer:  ft.layer,
+			Method: ft.method,
+			Trail:  valid,
+		})
+	}
+
+	rooms := make([]model.RoomStatus, 0, len(m.floorplan.Rooms))
+	for _, r := range m.floorplan.Rooms {
+		if rs, ok := m.roomStates[r.ID]; ok {
+			rooms = append(rooms, *rs)
+		} else {
+			rooms = append(rooms, model.RoomStatus{
+				RoomID:   r.ID,
+				RoomName: r.Name,
+				State:    "calm",
+			})
+		}
+	}
+
+	globalMotion, _, _ := m.computeGlobalMetricsLocked(now)
+	motionState := m.classifyMotionLocked(globalMotion)
+
+	return model.TelemetrySnapshot{
+		Timestamp:        now,
+		Capture:          capStatus,
+		Simulator:        simState,
+		MotionIndex:      math.Round(globalMotion*1000) / 1000,
+		MotionState:      motionState,
+		AutoMesh:         m.autoMesh,
+		Signals:          signals,
+		MeshNodes:        append([]model.MeshNode(nil), m.meshNodes...),
+		Layers:           layers,
+		Links:            links,
+		Targets:          targets,
+		Rooms:            rooms,
+		MotionGrid:       cloneGrid(m.motionGrid),
+		CoverageGrid:     cloneGrid(m.coverageGrid),
+		ObstructionGrid:  cloneGrid(m.obstructionGrid),
+		AboveGrid:        cloneGrid(m.aboveGrid),
+		BelowGrid:        cloneGrid(m.belowGrid),
+		CSISpectrum:      append([]float64(nil), m.latestCSI...),
+		History:          append([]model.HistoryPoint(nil), m.history...),
+		Events:           append([]model.MotionEvent(nil), m.events...),
+		FingerprintCount: len(m.floorplan.Fingerprints),
+	}
+}
+
+func (m *Mapper) initGridsLocked() {
+	res := m.floorplan.Calibration.GridResolutionM
+	if res < 0.2 {
+		res = 0.4
+	}
+	cols := int(math.Ceil(m.floorplan.WidthM / res))
+	rows := int(math.Ceil(m.floorplan.HeightM / res))
+	if cols < 10 {
+		cols = 10
+	}
+	if cols > 64 {
+		cols = 64
+	}
+	if rows < 8 {
+		rows = 8
+	}
+	if rows > 48 {
+		rows = 48
+	}
+	size := cols * rows
+	m.motionGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+	m.coverageGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: -90, Max: -35, Values: make([]float64, size)}
+	m.obstructionGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+	m.aboveGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+	m.belowGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+}
+
+// rebuildStaticGridsLocked computes the RF Coverage Map (dBm) and Inferred Obstruction Map.
+func (m *Mapper) rebuildStaticGridsLocked() {
+	cols := m.coverageGrid.Cols
+	rows := m.coverageGrid.Rows
+	if cols == 0 || rows == 0 {
+		return
+	}
+	cellW := m.floorplan.WidthM / float64(cols)
+	cellH := m.floorplan.HeightM / float64(rows)
+	pathLoss := m.floorplan.Calibration.PathLossExponent
+	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
+
+	var aps []model.Anchor
+	for _, a := range m.floorplan.Anchors {
+		if a.Role != "sensor" {
+			aps = append(aps, a)
+		}
+	}
+
+	fps := m.floorplan.Fingerprints
+
+	// 1. Signal Coverage Grid: blend theoretical multi-wall coverage with IDW survey measurements.
+	for r := 0; r < rows; r++ {
+		cy := (float64(r) + 0.5) * cellH
+		for c := 0; c < cols; c++ {
+			cx := (float64(c) + 0.5) * cellW
+
+			// Theoretical strongest AP signal at (cx, cy).
+			modelBest := -92.0
+			for _, ap := range aps {
+				tx := ap.TxPower1m
+				if tx == 0 {
+					tx = defaultTx
+				}
+				d := rfmath.Dist(ap.X, ap.Y, cx, cy)
+				wLoss := rfmath.WallAttenuationAlongRay(ap.X, ap.Y, cx, cy, m.floorplan.Walls)
+				rssi := rfmath.PredictRSSI(tx, pathLoss, d, wLoss)
+				if rssi > modelBest {
+					modelBest = rssi
+				}
+			}
+
+			finalRSSI := modelBest
+			if len(fps) > 0 {
+				var wSum, valSum, minDist float64
+				minDist = 999
+				for _, fp := range fps {
+					d := rfmath.Dist(fp.X, fp.Y, cx, cy)
+					if d < minDist {
+						minDist = d
+					}
+					w := 1.0 / (d*d + 0.25)
+					wSum += w
+					valSum += w * fp.MeanRSSI
+				}
+				idwRSSI := valSum / wSum
+				// Blend IDW smoothly with model based on proximity to survey points.
+				if len(aps) == 0 {
+					finalRSSI = idwRSSI
+				} else {
+					surveyWeight := math.Exp(-minDist / 3.5)
+					finalRSSI = surveyWeight*idwRSSI + (1.0-surveyWeight)*modelBest
+				}
+			}
+			m.coverageGrid.Values[r*cols+c] = math.Round(finalRSSI*10) / 10
+		}
+	}
+
+	// 2. Obstruction Inference Grid: highlight regions where measured survey RSSI drops
+	// significantly below free-space expectation from anchored APs.
+	for i := range m.obstructionGrid.Values {
+		m.obstructionGrid.Values[i] = 0
+	}
+	if len(fps) > 0 && len(aps) > 0 {
+		for _, fp := range fps {
+			for _, ap := range aps {
+				bssid := strings.ToLower(ap.BSSID)
+				measured, ok := fp.Signals[bssid]
+				if !ok {
+					measured, ok = fp.Signals[ap.ID]
+				}
+				if !ok {
+					continue
+				}
+				tx := ap.TxPower1m
+				if tx == 0 {
+					tx = defaultTx
+				}
+				d := rfmath.Dist(ap.X, ap.Y, fp.X, fp.Y)
+				freeSpace := rfmath.PredictRSSI(tx, 2.2, d, 0)
+				excessLoss := freeSpace - measured
+				if excessLoss <= 4.0 {
+					continue
+				}
+				intensity := rfmath.Clamp((excessLoss-4.0)/14.0, 0, 1)
+				// Project excess attenuation along the ray between AP and survey point.
+				steps := int(math.Max(6, d/0.3))
+				for s := 1; s < steps; s++ {
+					t := float64(s) / float64(steps)
+					px := ap.X + (fp.X-ap.X)*t
+					py := ap.Y + (fp.Y-ap.Y)*t
+					c := int(px / cellW)
+					r := int(py / cellH)
+					if c >= 0 && c < cols && r >= 0 && r < rows {
+						idx := r*cols + c
+						if intensity > m.obstructionGrid.Values[idx] {
+							m.obstructionGrid.Values[idx] = math.Round(intensity*1000) / 1000
+						}
+					}
+				}
+			}
+		}
+	}
+
+	m.coverageDirty = false
+}
+
+func (m *Mapper) indexAPAnchorsLocked() map[string]model.Anchor {
+	out := make(map[string]model.Anchor)
+	for _, a := range m.floorplan.Anchors {
+		if a.Role != "sensor" && a.BSSID != "" {
+			out[strings.ToLower(a.BSSID)] = a
+		}
+	}
+	return out
+}
+
+func (m *Mapper) indexSensorAnchorsLocked() map[string]model.Anchor {
+	out := make(map[string]model.Anchor)
+	for _, a := range m.floorplan.Anchors {
+		if a.Role == "sensor" {
+			if a.NodeID != "" {
+				out[a.NodeID] = a
+			}
+			out[a.ID] = a
+		}
+	}
+	return out
+}
+
+func (m *Mapper) hostSensorPosLocked() (float64, float64, float64) {
+	for _, a := range m.floorplan.Anchors {
+		if a.Role == "sensor" && (a.NodeID == "local" || a.NodeID == "") {
+			return a.X, a.Y, 1.1
+		}
+	}
+	for _, a := range m.floorplan.Anchors {
+		if a.Role == "sensor" {
+			return a.X, a.Y, 1.1
+		}
+	}
+	return m.floorplan.WidthM * 0.5, m.floorplan.HeightM * 0.5, 1.1
+}
+
+func (m *Mapper) inferMeshNodesLocked(now time.Time) {
+	pathLoss := m.floorplan.Calibration.PathLossExponent
+	if pathLoss < 1.8 {
+		pathLoss = 2.65
+	}
+	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
+	hx, hy, _ := m.hostSensorPosLocked()
+	apAnchors := m.indexAPAnchorsLocked()
+
+	byBSSID := make(map[string]*signalTracker)
+	for _, st := range m.signals {
+		if now.Sub(st.lastSeen) > 45*time.Second || st.filteredRSSI < -88 {
+			continue
+		}
+		if prev, ok := byBSSID[st.bssid]; !ok || st.filteredRSSI > prev.filteredRSSI {
+			byBSSID[st.bssid] = st
+		}
+	}
+	if len(byBSSID) == 0 {
+		m.meshNodes = nil
+		return
+	}
+
+	for bssid, lk := range m.lockedMesh {
+		if _, ok := byBSSID[bssid]; !ok && now.Sub(lk.lastSeenAt) > 60*time.Second {
+			delete(m.lockedMesh, bssid)
+		}
+	}
+
+	all := make([]*signalTracker, 0, len(byBSSID))
+	for _, st := range byBSSID {
+		all = append(all, st)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].baselineRSSI > all[j].baselineRSSI })
+
+	primaryBSSID := ""
+	for _, lk := range m.lockedMesh {
+		if lk.isPrimary {
+			if _, ok := byBSSID[lk.bssid]; ok {
+				primaryBSSID = lk.bssid
+			}
+			break
+		}
+	}
+	if primaryBSSID == "" {
+		primaryBSSID = all[0].bssid
+		for _, st := range all {
+			if strings.Contains(st.bssid, ":connected") || strings.Contains(strings.ToLower(st.ssid), "(connected)") {
+				primaryBSSID = st.bssid
+				break
+			}
+		}
+	}
+
+	primary := byBSSID[primaryBSSID]
+	primaryBase := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(primary.ssid), "(connected)"))
+	primaryHasSSID := primaryBase != "" && !strings.HasPrefix(primaryBase, "Connected AP") && !strings.HasPrefix(primaryBase, "AP Ch") && primaryBase != "<hidden>"
+	primaryOUI := goMacOUI(primary.bssid)
+	primary5G := primary.freqMHz >= 5000 || primary.channel > 14
+
+	maxRX := math.Max(1.8, m.floorplan.WidthM*0.44)
+	maxRY := math.Max(1.6, m.floorplan.HeightM*0.44)
+
+	if _, ok := m.lockedMesh[primaryBSSID]; !ok {
+		d := rfmath.EstimateDistanceM(primary.baselineRSSI, defaultTx, pathLoss)
+		layer := "room"
+		if ov, has := m.meshLayerOverrides[primaryBSSID]; has {
+			layer = ov
+		}
+		z := goLayerElevationZ(layer, true, primaryBSSID)
+		var nx, ny float64
+		if ap, has := apAnchors[primaryBSSID]; has {
+			nx, ny = ap.X, ap.Y
+		} else if fx, fy, has := m.estimateAPFromFingerprintsLocked(primaryBSSID); has {
+			nx, ny = fx, fy
+		} else {
+			horiz := rfmath.Clamp(d*0.85, 1.9, maxRX*0.86)
+			nx = rfmath.Clamp(hx+math.Cos(-0.38)*math.Min(horiz, maxRX), 0.7, m.floorplan.WidthM-0.7)
+			ny = rfmath.Clamp(hy+math.Sin(-0.38)*math.Min(horiz, maxRY), 0.7, m.floorplan.HeightM-0.7)
+		}
+		m.lockedMesh[primaryBSSID] = &lockedMeshPlacement{
+			id:         "mesh-0",
+			bssid:      primaryBSSID,
+			isPrimary:  true,
+			layer:      layer,
+			x:          math.Round(nx*100) / 100,
+			y:          math.Round(ny*100) / 100,
+			z:          z,
+			slotRank:   0,
+			lastSeenAt: now,
+		}
+		if m.nextMeshSlot == 0 {
+			m.nextMeshSlot = 1
+		}
+	}
+
+	if m.autoMesh && len(m.lockedMesh) < m.maxMeshNodes {
+		type cand struct {
+			score float64
+			st    *signalTracker
+		}
+		var cands []cand
+		for _, st := range all {
+			if _, already := m.lockedMesh[st.bssid]; already {
+				continue
+			}
+			sc := (st.baselineRSSI + 95.0) * 0.72
+			base := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(st.ssid), "(connected)"))
+			if primaryHasSSID && base != "" && base == primaryBase {
+				sc += 65.0
+			}
+			if o := goMacOUI(st.bssid); primaryOUI != "" && o == primaryOUI {
+				sc += 45.0
+			}
+			if (st.freqMHz >= 5000 || st.channel > 14) == primary5G {
+				sc += 8.0
+			}
+			if st.channel != primary.channel && st.channel > 0 {
+				sc += 5.0
+			}
+			cands = append(cands, cand{score: sc, st: st})
+		}
+		sort.Slice(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
+
+		for _, c := range cands {
+			if len(m.lockedMesh) >= m.maxMeshNodes {
+				break
+			}
+			st := c.st
+			slot := m.nextMeshSlot
+			if slot < 1 {
+				slot = 1
+			}
+			m.nextMeshSlot = slot + 1
+
+			aboveCount, belowCount := 0, 0
+			for _, v := range m.lockedMesh {
+				if v.layer == "above" {
+					aboveCount++
+				} else if v.layer == "below" {
+					belowCount++
+				}
+			}
+			band := "2.4GHz"
+			if st.freqMHz >= 5900 {
+				band = "6GHz"
+			} else if st.freqMHz >= 5000 || st.channel > 14 {
+				band = "5GHz"
+			}
+
+			layer := "room"
+			h := goStableHash(st.bssid)
+			if ov, has := m.meshLayerOverrides[st.bssid]; has {
+				layer = ov
+			} else {
+				relLoss := primary.baselineRSSI - st.baselineRSSI
+				if relLoss <= 9.0 && st.baselineRSSI >= -52.0 && slot <= 2 {
+					layer = "room"
+				} else if aboveCount == 0 && slot >= 1 {
+					layer = "above"
+				} else if belowCount == 0 && slot >= 2 {
+					layer = "below"
+				} else if relLoss <= 14.0 && st.baselineRSSI >= -57.0 && slot%3 == 0 {
+					layer = "room"
+				} else if (band == "5GHz" && h%3 != 0) || (aboveCount <= belowCount && h%2 == 0) {
+					layer = "above"
+				} else {
+					layer = "below"
+				}
+			}
+
+			z := goLayerElevationZ(layer, false, st.bssid)
+			d := rfmath.EstimateDistanceM(st.baselineRSSI, defaultTx, pathLoss)
+			var nx, ny float64
+			if ap, has := apAnchors[st.bssid]; has {
+				nx, ny = ap.X, ap.Y
+			} else if fx, fy, has := m.estimateAPFromFingerprintsLocked(st.bssid); has {
+				nx, ny = fx, fy
+			} else {
+				angle := 0.45 + float64(slot)*2.39996 + float64(h%17)*0.02
+				dz := math.Abs(z - 1.1)
+				rawH := math.Sqrt(math.Max(1.2, d*d-dz*dz*0.5))
+				horiz := rfmath.Clamp(1.6+rawH*0.28, 1.8, math.Max(maxRX, maxRY))
+				nx = rfmath.Clamp(hx+math.Cos(angle)*math.Min(horiz, maxRX), 0.7, m.floorplan.WidthM-0.7)
+				ny = rfmath.Clamp(hy+math.Sin(angle)*math.Min(horiz, maxRY), 0.7, m.floorplan.HeightM-0.7)
+			}
+
+			m.lockedMesh[st.bssid] = &lockedMeshPlacement{
+				id:         fmt.Sprintf("mesh-%d", slot),
+				bssid:      st.bssid,
+				isPrimary:  false,
+				layer:      layer,
+				x:          math.Round(nx*100) / 100,
+				y:          math.Round(ny*100) / 100,
+				z:          z,
+				slotRank:   slot,
+				lastSeenAt: now,
+			}
+		}
+	}
+
+	ordered := make([]*lockedMeshPlacement, 0, len(m.lockedMesh))
+	for _, lk := range m.lockedMesh {
+		if m.autoMesh || lk.isPrimary {
+			ordered = append(ordered, lk)
+		}
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].isPrimary != ordered[j].isPrimary {
+			return ordered[i].isPrimary
+		}
+		return ordered[i].slotRank < ordered[j].slotRank
+	})
+
+	effectiveBase := m.meshBaseSSID
+	if effectiveBase == "" && primaryHasSSID {
+		effectiveBase = primaryBase
+	}
+
+	nodes := make([]model.MeshNode, 0, len(ordered))
+	for _, lk := range ordered {
+		st, ok := byBSSID[lk.bssid]
+		if !ok {
+			continue
+		}
+		lk.lastSeenAt = now
+		if ap, has := apAnchors[lk.bssid]; has {
+			lk.x = math.Round(ap.X*100) / 100
+			lk.y = math.Round(ap.Y*100) / 100
+		}
+		band := "2.4GHz"
+		if st.freqMHz >= 5900 {
+			band = "6GHz"
+		} else if st.freqMHz >= 5000 || st.channel > 14 {
+			band = "5GHz"
+		}
+		steadyD := rfmath.EstimateDistanceM(st.baselineRSSI, defaultTx, pathLoss)
+
+		rawClean := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(st.ssid), "(connected)"))
+		isGeneric := rawClean == "" || strings.HasPrefix(rawClean, "AP Ch") || strings.HasPrefix(rawClean, "Connected AP") || rawClean == "<hidden>"
+		label := rawClean
+		if lk.isPrimary {
+			if effectiveBase != "" {
+				label = effectiveBase
+			} else if label == "" {
+				label = "Primary Base Station"
+			}
+		} else if isGeneric {
+			if effectiveBase != "" {
+				label = fmt.Sprintf("%s (Mesh Ch%d)", effectiveBase, st.channel)
+			} else if st.ssid != "" {
+				label = st.ssid
+			} else {
+				label = fmt.Sprintf("Mesh-%d", lk.slotRank)
+			}
+		}
+
+		conf := 0.84
+		if lk.isPrimary {
+			conf = 0.96
+		}
+		nodes = append(nodes, model.MeshNode{
+			ID:           lk.id,
+			BSSID:        lk.bssid,
+			SSID:         label,
+			IsPrimary:    lk.isPrimary,
+			Layer:        lk.layer,
+			X:            lk.x,
+			Y:            lk.y,
+			Z:            lk.z,
+			RSSI:         math.Round(st.filteredRSSI*10) / 10,
+			DeltaDB:      math.Round(st.deltaDB*10) / 10,
+			MotionScore:  math.Round(st.motionScore*1000) / 1000,
+			EstDistanceM: math.Round(steadyD*10) / 10,
+			Channel:      st.channel,
+			Band:         band,
+			Confidence:   conf,
+		})
+	}
+	m.meshNodes = nodes
+}
+
+func goLayerElevationZ(layer string, isPrimary bool, bssid string) float64 {
+	h := goStableHash(bssid)
+	switch layer {
+	case "above":
+		return math.Round((3.4+float64(h%6)*0.12)*100) / 100
+	case "below":
+		return math.Round((-2.9-float64(h%6)*0.12)*100) / 100
+	default:
+		if isPrimary {
+			return 1.7
+		}
+		return math.Round((1.4+float64(h%5)*0.25)*100) / 100
+	}
+}
+
+func (m *Mapper) estimateAPFromFingerprintsLocked(bssid string) (float64, float64, bool) {
+	var wx, wy, wSum float64
+	count := 0
+	for _, fp := range m.floorplan.Fingerprints {
+		if rssi, ok := fp.Signals[bssid]; ok {
+			w := math.Pow(math.Max(0.1, (rssi+100.0)/10.0), 3)
+			wx += fp.X * w
+			wy += fp.Y * w
+			wSum += w
+			count++
+		}
+	}
+	if count >= 3 && wSum > 0 {
+		return wx / wSum, wy / wSum, true
+	}
+	return 0, 0, false
+}
+
+func (m *Mapper) updateVerticalGridsLocked() {
+	cols := m.aboveGrid.Cols
+	rows := m.aboveGrid.Rows
+	if cols == 0 || rows == 0 {
+		return
+	}
+	cellW := m.floorplan.WidthM / float64(cols)
+	cellH := m.floorplan.HeightM / float64(rows)
+	pathLoss := m.floorplan.Calibration.PathLossExponent
+	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
+
+	hasManualAPs := false
+	for _, a := range m.floorplan.Anchors {
+		if a.Role != "sensor" {
+			hasManualAPs = true
+			break
+		}
+	}
+	fpsEmpty := len(m.floorplan.Fingerprints) == 0
+
+	for r := 0; r < rows; r++ {
+		cy := (float64(r) + 0.5) * cellH
+		for c := 0; c < cols; c++ {
+			cx := (float64(c) + 0.5) * cellW
+			idx := r*cols + c
+
+			aboveVal, belowVal := 0.0, 0.0
+			roomBest := -88.0
+
+			for _, mn := range m.meshNodes {
+				d2 := rfmath.Dist(mn.X, mn.Y, cx, cy)
+				sigNorm := rfmath.Clamp((mn.RSSI+92.0)/52.0, 0.12, 1.0)
+				energy := rfmath.Clamp(sigNorm*0.62+mn.MotionScore*0.72, 0, 1) * math.Exp(-(d2*d2)/6.5)
+
+				switch mn.Layer {
+				case "above":
+					if energy > aboveVal {
+						aboveVal = energy
+					}
+					bleed := rfmath.PredictRSSI(defaultTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 11.0)
+					if bleed > roomBest {
+						roomBest = bleed
+					}
+				case "below":
+					if energy > belowVal {
+						belowVal = energy
+					}
+					bleed := rfmath.PredictRSSI(defaultTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 12.0)
+					if bleed > roomBest {
+						roomBest = bleed
+					}
+				default:
+					if energy*0.24 > aboveVal {
+						aboveVal = energy * 0.24
+					}
+					if energy*0.22 > belowVal {
+						belowVal = energy * 0.22
+					}
+					wLoss := rfmath.WallAttenuationAlongRay(mn.X, mn.Y, cx, cy, m.floorplan.Walls)
+					rssi := rfmath.PredictRSSI(defaultTx, pathLoss, d2, wLoss)
+					if rssi > roomBest {
+						roomBest = rssi
+					}
+				}
+			}
+
+			rmMot := m.motionGrid.Values[idx]
+			aboveVal = rfmath.Clamp(math.Max(aboveVal, rmMot*0.28), 0, 1)
+			belowVal = rfmath.Clamp(math.Max(belowVal, rmMot*0.25), 0, 1)
+
+			m.aboveGrid.Values[idx] = math.Round((0.55*m.aboveGrid.Values[idx]+0.45*aboveVal)*1000) / 1000
+			m.belowGrid.Values[idx] = math.Round((0.55*m.belowGrid.Values[idx]+0.45*belowVal)*1000) / 1000
+
+			if !hasManualAPs && fpsEmpty && len(m.meshNodes) > 0 {
+				m.coverageGrid.Values[idx] = math.Round(roomBest*10) / 10
+			}
+		}
+	}
+}
+
+func (m *Mapper) computeLayerSummariesLocked() []model.LayerSummary {
+	type spec struct {
+		layer string
+		label string
+		elev  float64
+		grid  model.HeatmapGrid
+	}
+	specs := []spec{
+		{"above", "Above (+3.4m Upper)", 3.4, m.aboveGrid},
+		{"room", "Current Room (0.0m)", 0.0, m.motionGrid},
+		{"below", "Below (-3.0m Lower)", -3.0, m.belowGrid},
+	}
+	out := make([]model.LayerSummary, 0, 3)
+	for _, sp := range specs {
+		var cnt int
+		var rssiSum, maxNodeMot float64
+		for _, n := range m.meshNodes {
+			if n.Layer == sp.layer {
+				cnt++
+				rssiSum += n.RSSI
+				if n.MotionScore > maxNodeMot {
+					maxNodeMot = n.MotionScore
+				}
+			}
+		}
+		meanRSSI := -78.0
+		if cnt > 0 {
+			meanRSSI = math.Round((rssiSum/float64(cnt))*10) / 10
+		}
+		gridPeak := 0.0
+		for _, v := range sp.grid.Values {
+			if v > gridPeak {
+				gridPeak = v
+			}
+		}
+		mot := maxNodeMot
+		if sp.layer == "room" && gridPeak > mot {
+			mot = gridPeak
+		}
+		mot = math.Round(mot*1000) / 1000
+		out = append(out, model.LayerSummary{
+			Layer:       sp.layer,
+			Label:       sp.label,
+			ElevationM:  sp.elev,
+			NodeCount:   cnt,
+			MeanRSSI:    meanRSSI,
+			MotionLevel: mot,
+			State:       m.classifyMotionLocked(mot),
+		})
+	}
+	return out
+}
+
+func (m *Mapper) estimateTargetElevationLocked(x, y float64) (float64, string) {
+	bestLayer := "room"
+	bestZ := 1.2
+	bestScore := 0.0
+	for _, mn := range m.meshNodes {
+		d := rfmath.Dist(mn.X, mn.Y, x, y)
+		sc := mn.MotionScore / (d + 1.0)
+		if sc > bestScore && mn.MotionScore >= 0.22 {
+			bestScore = sc
+			bestLayer = mn.Layer
+			switch bestLayer {
+			case "above":
+				bestZ = 3.5
+			case "below":
+				bestZ = -2.8
+			default:
+				bestZ = 1.2
+			}
+		}
+	}
+	return bestZ, bestLayer
+}
+
+func (m *Mapper) buildLinksLocked(now time.Time) []model.LinkState {
+	aps := m.indexAPAnchorsLocked()
+	sensors := m.indexSensorAnchorsLocked()
+
+	var fallbackSensor *model.Anchor
+	for _, a := range m.floorplan.Anchors {
+		if a.Role == "sensor" {
+			cp := a
+			fallbackSensor = &cp
+			break
+		}
+	}
+
+	links := make([]model.LinkState, 0)
+	covered := make(map[string]bool)
+
+	for _, st := range m.signals {
+		if now.Sub(st.lastSeen) > 10*time.Second {
+			continue
+		}
+		ap, hasAP := aps[st.bssid]
+		if !hasAP {
+			continue
+		}
+		sensor, hasSensor := sensors[st.sourceNode]
+		if !hasSensor && fallbackSensor != nil && st.sourceNode == "local" {
+			sensor = *fallbackSensor
+			hasSensor = true
+		}
+		if !hasSensor {
+			continue
+		}
+		covered[st.bssid] = true
+		links = append(links, model.LinkState{
+			Key:         st.key,
+			FromID:      ap.ID,
+			ToID:        sensor.ID,
+			Kind:        "sensing",
+			X1:          ap.X,
+			Y1:          ap.Y,
+			Z1:          1.8,
+			X2:          sensor.X,
+			Y2:          sensor.Y,
+			Z2:          1.1,
+			MotionScore: math.Round(st.motionScore*1000) / 1000,
+			DeltaDB:     math.Round(st.deltaDB*10) / 10,
+			RSSI:        math.Round(st.filteredRSSI*10) / 10,
+		})
+	}
+
+	if len(m.meshNodes) > 0 {
+		hx, hy, hz := m.hostSensorPosLocked()
+		primary := m.meshNodes[0]
+		for _, mn := range m.meshNodes {
+			if mn.IsPrimary {
+				primary = mn
+				break
+			}
+		}
+		for _, mn := range m.meshNodes {
+			if !covered[mn.BSSID] {
+				links = append(links, model.LinkState{
+					Key:         "mesh-sense|" + mn.BSSID,
+					FromID:      mn.ID,
+					ToID:        "rx-local",
+					Kind:        "sensing",
+					X1:          mn.X,
+					Y1:          mn.Y,
+					Z1:          mn.Z,
+					X2:          hx,
+					Y2:          hy,
+					Z2:          hz,
+					MotionScore: mn.MotionScore,
+					DeltaDB:     mn.DeltaDB,
+					RSSI:        mn.RSSI,
+				})
+			}
+			if !mn.IsPrimary {
+				links = append(links, model.LinkState{
+					Key:         fmt.Sprintf("mesh-backhaul|%s|%s", primary.ID, mn.ID),
+					FromID:      primary.ID,
+					ToID:        mn.ID,
+					Kind:        "backhaul",
+					X1:          primary.X,
+					Y1:          primary.Y,
+					Z1:          primary.Z,
+					X2:          mn.X,
+					Y2:          mn.Y,
+					Z2:          mn.Z,
+					MotionScore: math.Round(((primary.MotionScore+mn.MotionScore)*0.5)*1000) / 1000,
+					DeltaDB:     mn.DeltaDB,
+					RSSI:        mn.RSSI,
+				})
+			}
+		}
+	}
+
+	sort.Slice(links, func(i, j int) bool { return links[i].Key < links[j].Key })
+	return links
+}
+
+func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion float64) {
+	cols := m.motionGrid.Cols
+	rows := m.motionGrid.Rows
+	if cols == 0 || rows == 0 {
+		return
+	}
+	cellW := m.floorplan.WidthM / float64(cols)
+	cellH := m.floorplan.HeightM / float64(rows)
+
+	if len(links) == 0 {
+		hx, hy := m.floorplan.WidthM*0.5, m.floorplan.HeightM*0.5
+		for _, a := range m.floorplan.Anchors {
+			if a.Role == "sensor" {
+				hx, hy = a.X, a.Y
+				if a.NodeID == "local" || a.NodeID == "" {
+					break
+				}
+			}
+		}
+		for r := 0; r < rows; r++ {
+			cy := (float64(r) + 0.5) * cellH
+			for c := 0; c < cols; c++ {
+				cx := (float64(c) + 0.5) * cellW
+				idx := r*cols + c
+				d := rfmath.Dist(hx, hy, cx, cy)
+				val := 0.0
+				if globalMotion >= 0.06 && d < 3.6 {
+					val = rfmath.Clamp(globalMotion*math.Exp(-(d*d)/4.2), 0, 1)
+				}
+				blended := 0.48*m.motionGrid.Values[idx] + 0.52*val
+				if blended < 0.025 {
+					blended = 0
+				}
+				m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
+			}
+		}
+		return
+	}
+
+	for r := 0; r < rows; r++ {
+		cy := (float64(r) + 0.5) * cellH
+		for c := 0; c < cols; c++ {
+			cx := (float64(c) + 0.5) * cellW
+			idx := r*cols + c
+
+			var num, den float64
+			var activeHits int
+			for _, lk := range links {
+				if lk.Kind == "backhaul" {
+					continue
+				}
+				excess := rfmath.FresnelExcessPath(lk.X1, lk.Y1, lk.X2, lk.Y2, cx, cy)
+				if excess > 1.35 {
+					continue
+				}
+				w := math.Exp(-excess / 0.28)
+				// Include BOTH calm and disturbed links in the denominator so calm links
+				// suppress single-beam streaks across empty rooms (true RTI back-projection).
+				den += w
+				if lk.MotionScore >= 0.08 {
+					num += w * lk.MotionScore
+					if w > 0.25 && lk.MotionScore >= 0.18 {
+						activeHits++
+					}
+				}
+			}
+
+			val := 0.0
+			if den > 0.04 && num > 0 {
+				base := num / (den + 0.45)
+				// Reinforce true multi-link intersections while gently damping isolated single-link streaks.
+				if activeHits >= 2 {
+					base *= 1.35
+				} else {
+					base *= 0.72
+				}
+				val = rfmath.Clamp(base, 0, 1)
+			}
+			// Smooth temporal blend.
+			blended := 0.48*m.motionGrid.Values[idx] + 0.52*val
+			if blended < 0.025 {
+				blended = 0
+			}
+			m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
+		}
+	}
+}
+
+type peakCandidate struct {
+	x, y       float64
+	confidence float64
+	method     string
+}
+
+func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.LinkState) {
+	thresh := m.floorplan.Calibration.MotionThreshold
+	if thresh <= 0 {
+		thresh = 0.28
+	}
+
+	var peaks []peakCandidate
+
+	// Method A: Device-free RTI peak detection across the 2D motion grid.
+	if len(links) >= 2 {
+		cols := m.motionGrid.Cols
+		rows := m.motionGrid.Rows
+		cellW := m.floorplan.WidthM / float64(cols)
+		cellH := m.floorplan.HeightM / float64(rows)
+
+		type gridCell struct {
+			c, r int
+			val  float64
+		}
+		var hot []gridCell
+		for r := 0; r < rows; r++ {
+			for c := 0; c < cols; c++ {
+				v := m.motionGrid.Values[r*cols+c]
+				if v >= thresh {
+					hot = append(hot, gridCell{c: c, r: r, val: v})
+				}
+			}
+		}
+		sort.Slice(hot, func(i, j int) bool { return hot[i].val > hot[j].val })
+
+		// Non-maximum suppression with weighted local centroid refinement.
+		for _, cell := range hot {
+			if len(peaks) >= 3 {
+				break
+			}
+			cx := (float64(cell.c) + 0.5) * cellW
+			cy := (float64(cell.r) + 0.5) * cellH
+
+			tooClose := false
+			for _, p := range peaks {
+				if rfmath.Dist(cx, cy, p.x, p.y) < 3.0 {
+					tooClose = true
+					break
+				}
+			}
+			if tooClose {
+				continue
+			}
+
+			// Compute weighted centroid in a 3x3 neighborhood around peak.
+			var wx, wy, wSum float64
+			for dr := -1; dr <= 1; dr++ {
+				for dc := -1; dc <= 1; dc++ {
+					nr, nc := cell.r+dr, cell.c+dc
+					if nr >= 0 && nr < rows && nc >= 0 && nc < cols {
+						v := m.motionGrid.Values[nr*cols+nc]
+						if v > thresh*0.5 {
+							wx += ((float64(nc) + 0.5) * cellW) * v
+							wy += ((float64(nr) + 0.5) * cellH) * v
+							wSum += v
+						}
+					}
+				}
+			}
+			if wSum > 0 {
+				cx = wx / wSum
+				cy = wy / wSum
+			}
+			peaks = append(peaks, peakCandidate{
+				x:          cx,
+				y:          cy,
+				confidence: rfmath.Clamp(cell.val, 0.25, 0.98),
+				method:     "rti",
+			})
+		}
+	}
+
+	// Method B: Active Device Localization (k-NN Fingerprinting or Trilateration)
+	if len(peaks) == 0 {
+		if x, y, conf, ok := m.localizeByKNNLocked(now); ok {
+			peaks = append(peaks, peakCandidate{x: x, y: y, confidence: conf, method: "knn"})
+		} else {
+			sensingCnt := 0
+			for _, lk := range links {
+				if lk.Kind != "backhaul" {
+					sensingCnt++
+				}
+			}
+			if sensingCnt < 2 {
+				if x, y, conf, ok := m.localizeByTrilaterationLocked(now); ok {
+					peaks = append(peaks, peakCandidate{x: x, y: y, confidence: conf, method: "trilateration"})
+				}
+			}
+		}
+	}
+
+	cutoffMS := now.Add(-trailRetention).UnixMilli()
+	nowMS := now.UnixMilli()
+	keptFaded := m.fadedTrails[:0]
+	for _, ft := range m.fadedTrails {
+		valid := ft.trail[:0]
+		for _, p := range ft.trail {
+			if p.TS == 0 || p.TS >= cutoffMS {
+				valid = append(valid, p)
+			}
+		}
+		if len(valid) >= 2 {
+			ft.trail = valid
+			keptFaded = append(keptFaded, ft)
+		}
+	}
+	m.fadedTrails = keptFaded
+
+	// Associate peaks to existing trackers using greedy nearest-neighbor gating.
+	usedPeak := make([]bool, len(peaks))
+	alive := m.targets[:0]
+	for _, tg := range m.targets {
+		valid := tg.trail[:0]
+		for _, p := range tg.trail {
+			if p.TS == 0 || p.TS >= cutoffMS {
+				valid = append(valid, p)
+			}
+		}
+		tg.trail = valid
+
+		bestIdx := -1
+		bestDist := 3.8 // association gate in meters
+		for pi, pk := range peaks {
+			if usedPeak[pi] {
+				continue
+			}
+			d := rfmath.Dist(tg.tracker.X, tg.tracker.Y, pk.x, pk.y)
+			if d < bestDist {
+				bestDist = d
+				bestIdx = pi
+			}
+		}
+		if bestIdx >= 0 {
+			pk := peaks[bestIdx]
+			usedPeak[bestIdx] = true
+			tg.tracker.Update(pk.x, pk.y, dt)
+			tg.confidence = 0.6*tg.confidence + 0.4*pk.confidence
+			tg.method = pk.method
+			tg.lastUpdate = now
+			tg.missed = 0
+			pt := model.Point2D{
+				X:  math.Round(tg.tracker.X*100) / 100,
+				Y:  math.Round(tg.tracker.Y*100) / 100,
+				TS: nowMS,
+			}
+			if len(tg.trail) == 0 ||
+				rfmath.Dist(tg.trail[len(tg.trail)-1].X, tg.trail[len(tg.trail)-1].Y, pt.X, pt.Y) >= 0.18 ||
+				nowMS-tg.trail[len(tg.trail)-1].TS >= 2000 {
+				tg.trail = append(tg.trail, pt)
+				if len(tg.trail) > 600 {
+					tg.trail = tg.trail[len(tg.trail)-600:]
+				}
+			}
+			alive = append(alive, tg)
+		} else {
+			tg.missed++
+			tg.confidence *= 0.8
+			if tg.missed < 6 && now.Sub(tg.lastUpdate) < 1200*time.Millisecond {
+				alive = append(alive, tg)
+			} else if len(tg.trail) >= 2 {
+				tz, tlayer := m.estimateTargetElevationLocked(tg.tracker.X, tg.tracker.Y)
+				m.fadedTrails = append(m.fadedTrails, fadedTrail{
+					id:     tg.id,
+					label:  tg.label,
+					x:      math.Round(tg.tracker.X*100) / 100,
+					y:      math.Round(tg.tracker.Y*100) / 100,
+					z:      tz,
+					layer:  tlayer,
+					method: tg.method,
+					trail:  append([]model.Point2D(nil), tg.trail...),
+				})
+				if len(m.fadedTrails) > 24 {
+					m.fadedTrails = m.fadedTrails[len(m.fadedTrails)-24:]
+				}
+			}
+		}
+	}
+	m.targets = alive
+
+	// Spawn new trackers for unmatched peaks (capped at 3 concurrent tracked targets).
+	for pi, pk := range peaks {
+		if usedPeak[pi] || len(m.targets) >= 3 {
+			continue
+		}
+		m.nextTargetSeq++
+		m.targets = append(m.targets, &targetState{
+			id:         fmt.Sprintf("target-%d", m.nextTargetSeq),
+			label:      fmt.Sprintf("Target %d", m.nextTargetSeq),
+			tracker:    NewTracker2D(pk.x, pk.y),
+			confidence: pk.confidence,
+			method:     pk.method,
+			trail:      []model.Point2D{{X: pk.x, Y: pk.y, TS: nowMS}},
+			lastUpdate: now,
+		})
+	}
+}
+
+// localizeByKNNLocked uses Weighted k-Nearest Neighbors (k=3) in RSSI signal space.
+func (m *Mapper) localizeByKNNLocked(now time.Time) (float64, float64, float64, bool) {
+	if len(m.floorplan.Fingerprints) < 2 {
+		return 0, 0, 0, false
+	}
+	live := make(map[string]float64)
+	for _, st := range m.signals {
+		if now.Sub(st.lastSeen) <= 10*time.Second {
+			live[st.bssid] = st.filteredRSSI
+		}
+	}
+	if len(live) == 0 {
+		return 0, 0, 0, false
+	}
+
+	type neighbor struct {
+		fp   model.Fingerprint
+		dist float64
+	}
+	var cands []neighbor
+	for _, fp := range m.floorplan.Fingerprints {
+		var sqSum float64
+		overlap := 0
+		for bssid, rssi := range live {
+			if ref, ok := fp.Signals[bssid]; ok {
+				d := rssi - ref
+				sqSum += d * d
+				overlap++
+			}
+		}
+		if overlap == 0 {
+			continue
+		}
+		rms := math.Sqrt(sqSum / float64(overlap))
+		cands = append(cands, neighbor{fp: fp, dist: rms})
+	}
+	if len(cands) == 0 {
+		return 0, 0, 0, false
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].dist < cands[j].dist })
+	k := 3
+	if len(cands) < k {
+		k = len(cands)
+	}
+	var wx, wy, wSum float64
+	for i := 0; i < k; i++ {
+		w := 1.0 / (cands[i].dist + 1.0)
+		wx += cands[i].fp.X * w
+		wy += cands[i].fp.Y * w
+		wSum += w
+	}
+	conf := rfmath.Clamp(1.0-(cands[0].dist/20.0), 0.25, 0.92)
+	return wx / wSum, wy / wSum, conf, true
+}
+
+// localizeByTrilaterationLocked computes an inverse-distance weighted centroid from >= 2 anchored APs.
+func (m *Mapper) localizeByTrilaterationLocked(now time.Time) (float64, float64, float64, bool) {
+	aps := m.indexAPAnchorsLocked()
+	pathLoss := m.floorplan.Calibration.PathLossExponent
+	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
+
+	var wx, wy, wSum float64
+	matched := 0
+	for _, st := range m.signals {
+		if now.Sub(st.lastSeen) > 10*time.Second {
+			continue
+		}
+		ap, ok := aps[st.bssid]
+		if !ok {
+			continue
+		}
+		tx := ap.TxPower1m
+		if tx == 0 {
+			tx = defaultTx
+		}
+		d := rfmath.EstimateDistanceM(st.filteredRSSI, tx, pathLoss)
+		w := 1.0 / (d*d + 0.5)
+		wx += ap.X * w
+		wy += ap.Y * w
+		wSum += w
+		matched++
+	}
+	if matched < 2 || wSum == 0 {
+		return 0, 0, 0, false
+	}
+	conf := rfmath.Clamp(float64(matched)*0.24, 0.3, 0.85)
+	return wx / wSum, wy / wSum, conf, true
+}
+
+func (m *Mapper) updateRoomsAndEventsLocked(now time.Time) {
+	cols := m.motionGrid.Cols
+	rows := m.motionGrid.Rows
+	cellW := m.floorplan.WidthM / float64(cols)
+	cellH := m.floorplan.HeightM / float64(rows)
+
+	activeIDs := make(map[string]bool)
+	for _, r := range m.floorplan.Rooms {
+		activeIDs[r.ID] = true
+		rs, ok := m.roomStates[r.ID]
+		if !ok {
+			rs = &model.RoomStatus{RoomID: r.ID, RoomName: r.Name, State: "calm"}
+			m.roomStates[r.ID] = rs
+		}
+		rs.RoomName = r.Name
+
+		// Sample max motion energy and mean coverage dBm inside room bounds.
+		maxMotion := 0.0
+		var covSum float64
+		covCount := 0
+		for row := 0; row < rows; row++ {
+			cy := (float64(row) + 0.5) * cellH
+			if cy < r.Y || cy > r.Y+r.H {
+				continue
+			}
+			for col := 0; col < cols; col++ {
+				cx := (float64(col) + 0.5) * cellW
+				if cx < r.X || cx > r.X+r.W {
+					continue
+				}
+				idx := row*cols + col
+				if m.motionGrid.Values[idx] > maxMotion {
+					maxMotion = m.motionGrid.Values[idx]
+				}
+				covSum += m.coverageGrid.Values[idx]
+				covCount++
+			}
+		}
+
+		// Count tracked targets inside this room.
+		tCount := 0
+		for _, tg := range m.targets {
+			if rfmath.PointInRoom(tg.tracker.X, tg.tracker.Y, r) {
+				tCount++
+				if tg.confidence > maxMotion {
+					maxMotion = tg.confidence
+				}
+			}
+		}
+
+		prevState := rs.State
+		rs.MotionLevel = math.Round(maxMotion*1000) / 1000
+		rs.TargetCount = tCount
+		if covCount > 0 {
+			rs.MeanSignalDBm = math.Round((covSum/float64(covCount))*10) / 10
+		}
+
+		newState := m.classifyMotionLocked(maxMotion)
+		if tCount > 0 && newState == "calm" {
+			newState = "subtle"
+		}
+		rs.State = newState
+		rs.Occupied = newState != "calm" || tCount > 0
+		if newState != "calm" {
+			rs.LastMotionAt = now
+		}
+
+		// Emit room transition events without spamming.
+		if prevState == "calm" && newState == "active" {
+			m.pushEventLocked("active", r.Name, fmt.Sprintf("Active movement detected in %s", r.Name), maxMotion)
+		} else if prevState == "active" && newState == "calm" {
+			m.pushEventLocked("info", r.Name, fmt.Sprintf("%s returned to calm state", r.Name), maxMotion)
+		}
+	}
+
+	for id := range m.roomStates {
+		if !activeIDs[id] {
+			delete(m.roomStates, id)
+		}
+	}
+}
+
+func (m *Mapper) classifyMotionLocked(level float64) string {
+	thresh := m.floorplan.Calibration.MotionThreshold
+	if thresh <= 0 {
+		thresh = 0.28
+	}
+	if level >= thresh {
+		return "active"
+	}
+	if level >= thresh*0.52 {
+		return "subtle"
+	}
+	return "calm"
+}
+
+func (m *Mapper) computeGlobalMetricsLocked(now time.Time) (motionIndex, meanRSSI, maxCSI float64) {
+	var rssiSum float64
+	var activeCount int
+	var topScores []float64
+	for _, st := range m.signals {
+		if now.Sub(st.lastSeen) > 10*time.Second {
+			continue
+		}
+		rssiSum += st.filteredRSSI
+		activeCount++
+		topScores = append(topScores, st.motionScore)
+		if st.csiEnergy > maxCSI {
+			maxCSI = st.csiEnergy
+		}
+	}
+	if activeCount == 0 {
+		return 0, -90, 0
+	}
+	meanRSSI = rssiSum / float64(activeCount)
+	sort.Slice(topScores, func(i, j int) bool { return topScores[i] > topScores[j] })
+	// Average top 3 link motion scores so localized movement in one room stands out clearly.
+	n := 3
+	if len(topScores) < n {
+		n = len(topScores)
+	}
+	for i := 0; i < n; i++ {
+		motionIndex += topScores[i]
+	}
+	motionIndex /= float64(n)
+	return rfmath.Clamp(motionIndex, 0, 1), meanRSSI, maxCSI
+}
+
+func (m *Mapper) pushEventLocked(severity, roomName, msg string, energy float64) {
+	now := time.Now()
+	// Deduplicate identical messages within 3 seconds.
+	if len(m.events) > 0 {
+		last := m.events[0]
+		if last.Message == msg && now.Sub(last.Timestamp) < 3*time.Second {
+			return
+		}
+	}
+	m.eventSeq++
+	ev := model.MotionEvent{
+		ID:        fmt.Sprintf("ev-%d", m.eventSeq),
+		Timestamp: now,
+		Severity:  severity,
+		RoomName:  roomName,
+		Message:   msg,
+		Energy:    math.Round(energy*100) / 100,
+	}
+	m.events = append([]model.MotionEvent{ev}, m.events...)
+	if len(m.events) > 40 {
+		m.events = m.events[:40]
+	}
+}
+
+func goMacOUI(bssid string) string {
+	if len(bssid) == 17 && bssid[2] == ':' && bssid[5] == ':' {
+		return strings.ToLower(bssid[:8])
+	}
+	return ""
+}
+
+func goStableHash(s string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func computeStdDev(vals []float64) float64 {
+	n := len(vals)
+	if n < 2 {
+		return 0
+	}
+	var sum float64
+	for _, v := range vals {
+		sum += v
+	}
+	mean := sum / float64(n)
+	var sq float64
+	for _, v := range vals {
+		d := v - mean
+		sq += d * d
+	}
+	return math.Sqrt(sq / float64(n))
+}
+
+func cloneGrid(g model.HeatmapGrid) model.HeatmapGrid {
+	cp := g
+	cp.Values = append([]float64(nil), g.Values...)
+	return cp
+}

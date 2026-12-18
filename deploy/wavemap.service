@@ -1,0 +1,21 @@
+[Unit]
+Description=WaveMap Wi-Fi Room Mapper and Movement Tracker
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wavemap
+Group=wavemap
+WorkingDirectory=/var/lib/wavemap
+ExecStart=/usr/local/bin/wavemap --listen 0.0.0.0:8080 --data-dir /var/lib/wavemap --mode auto
+Restart=on-failure
+RestartSec=3
+
+# Allow Wi-Fi scanning via iw / nl80211 without running as full root
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

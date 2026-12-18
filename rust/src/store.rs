@@ -1,0 +1,306 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+
+use crate::json::{self, Json};
+use crate::model::{
+    Anchor, CalibrationConfig, Floorplan, Room, SignalFrame, Wall, format_rfc3339, now_ms,
+};
+
+#[derive(Debug, Clone)]
+pub struct RecordingInfo {
+    pub name: String,
+    pub size_bytes: u64,
+    pub mod_time_ms: i64,
+}
+
+impl RecordingInfo {
+    pub fn to_json(&self) -> Json {
+        let mut m = Json::obj();
+        m.insert("name".into(), Json::Str(self.name.clone()));
+        m.insert("size_bytes".into(), Json::Num(self.size_bytes as f64));
+        m.insert("mod_time".into(), Json::Str(format_rfc3339(self.mod_time_ms)));
+        Json::Obj(m)
+    }
+}
+
+struct RecorderState {
+    file: Option<File>,
+    name: String,
+}
+
+pub struct Store {
+    data_dir: PathBuf,
+    record_dir: PathBuf,
+    rec: Mutex<RecorderState>,
+}
+
+impl Store {
+    pub fn new(data_dir: &str) -> Result<Self, String> {
+        let base = if data_dir.is_empty() {
+            PathBuf::from("./data")
+        } else {
+            PathBuf::from(data_dir)
+        };
+        let record_dir = base.join("recordings");
+        fs::create_dir_all(&record_dir).map_err(|e| format!("create data dir: {e}"))?;
+        Ok(Self {
+            data_dir: base,
+            record_dir,
+            rec: Mutex::new(RecorderState {
+                file: None,
+                name: String::new(),
+            }),
+        })
+    }
+
+    fn floorplan_path(&self) -> PathBuf {
+        self.data_dir.join("floorplan.json")
+    }
+
+    pub fn load_floorplan(&self) -> Result<Floorplan, String> {
+        let path = self.floorplan_path();
+        if !path.exists() {
+            let fp = preset_floorplan("room");
+            let _ = self.save_floorplan(&fp);
+            return Ok(fp);
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let parsed = json::parse(&raw)
+            .ok()
+            .and_then(|j| Floorplan::from_json(&j))
+            .unwrap_or_else(|| preset_floorplan("room"));
+        Ok(parsed)
+    }
+
+    pub fn save_floorplan(&self, fp: &Floorplan) -> Result<(), String> {
+        let mut copy = fp.clone();
+        copy.updated_at_ms = now_ms();
+        let data = copy.to_json().to_json_pretty();
+        let tmp = self.data_dir.join("floorplan.json.tmp");
+        fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, self.floorplan_path()).map_err(|e| e.to_string())
+    }
+
+    pub fn start_recording(&self, label: &str) -> Result<String, String> {
+        let mut st = self.rec.lock().unwrap();
+        if st.file.is_some() {
+            return Ok(st.name.clone());
+        }
+        let safe: String = label
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let prefix = if safe.is_empty() { "capture" } else { &safe };
+        let name = format!("{prefix}-{}.jsonl", now_ms() / 1000);
+        let f = File::create(self.record_dir.join(&name)).map_err(|e| e.to_string())?;
+        st.file = Some(f);
+        st.name = name.clone();
+        Ok(name)
+    }
+
+    pub fn append_frame(&self, frame: &SignalFrame) {
+        let mut st = self.rec.lock().unwrap();
+        if let Some(ref mut f) = st.file {
+            let line = frame.to_json().to_json_string();
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    pub fn stop_recording(&self) -> String {
+        let mut st = self.rec.lock().unwrap();
+        st.file = None;
+        std::mem::take(&mut st.name)
+    }
+
+    pub fn recording_status(&self) -> (bool, String) {
+        let st = self.rec.lock().unwrap();
+        (st.file.is_some(), st.name.clone())
+    }
+
+    pub fn list_recordings(&self) -> Vec<RecordingInfo> {
+        let Ok(entries) = fs::read_dir(&self.record_dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".jsonl") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if !meta.is_file() {
+                    continue;
+                }
+                let mod_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                out.push(RecordingInfo {
+                    name,
+                    size_bytes: meta.len(),
+                    mod_time_ms: mod_ms,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.mod_time_ms.cmp(&a.mod_time_ms));
+        out
+    }
+
+    pub fn load_recording(&self, name: &str) -> Result<Vec<SignalFrame>, String> {
+        let clean = Path::new(name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "invalid recording name".to_string())?;
+        if !clean.ends_with(".jsonl") {
+            return Err("invalid recording name".to_string());
+        }
+        let file = File::open(self.record_dir.join(clean)).map_err(|e| e.to_string())?;
+        let reader = BufReader::new(file);
+        let mut frames = Vec::new();
+        for line in reader.lines().map_while(Result::ok) {
+            if let Ok(j) = json::parse(&line) {
+                if let Some(fr) = SignalFrame::from_json(&j) {
+                    frames.push(fr);
+                }
+            }
+        }
+        Ok(frames)
+    }
+}
+
+pub fn preset_floorplan(name: &str) -> Floorplan {
+    let cal = CalibrationConfig::default();
+    let updated = now_ms();
+    match name {
+        "room" | "" => Floorplan {
+            name: "Single Room 3D Volume (Mesh Auto-Map)".into(),
+            width_m: 10.0,
+            height_m: 8.0,
+            calibration: cal,
+            rooms: vec![Room {
+                id: "rm-main".into(),
+                name: "Current Room".into(),
+                x: 0.4,
+                y: 0.4,
+                w: 9.2,
+                h: 7.2,
+                color: "#06b6d4".into(),
+            }],
+            walls: vec![
+                Wall { id: "w-n".into(), x1: 0.4, y1: 0.4, x2: 9.6, y2: 0.4, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-s".into(), x1: 0.4, y1: 7.6, x2: 9.6, y2: 7.6, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-w".into(), x1: 0.4, y1: 0.4, x2: 0.4, y2: 7.6, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-e".into(), x1: 9.6, y1: 0.4, x2: 9.6, y2: 7.6, material: "drywall".into(), attenuation_db: 3.5 },
+            ],
+            anchors: vec![Anchor {
+                id: "rx-local".into(),
+                label: "YOU".into(),
+                role: "sensor".into(),
+                bssid: String::new(),
+                node_id: "local".into(),
+                x: 5.0,
+                y: 4.0,
+                tx_power_1m: 0.0,
+            }],
+            fingerprints: Vec::new(),
+            updated_at_ms: updated,
+        },
+        "studio" => Floorplan {
+            name: "Ubuntu Studio Loft".into(),
+            width_m: 10.0,
+            height_m: 8.0,
+            calibration: cal,
+            rooms: vec![
+                Room { id: "rm-main".into(), name: "Main Studio".into(), x: 0.4, y: 0.4, w: 6.2, h: 7.2, color: "#0ea5e9".into() },
+                Room { id: "rm-work".into(), name: "Work Bay".into(), x: 6.6, y: 0.4, w: 3.0, h: 4.0, color: "#10b981".into() },
+                Room { id: "rm-bath".into(), name: "Utility".into(), x: 6.6, y: 4.4, w: 3.0, h: 3.2, color: "#8b5cf6".into() },
+            ],
+            walls: vec![
+                Wall { id: "w-outer-n".into(), x1: 0.4, y1: 0.4, x2: 9.6, y2: 0.4, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-outer-s".into(), x1: 0.4, y1: 7.6, x2: 9.6, y2: 7.6, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-outer-w".into(), x1: 0.4, y1: 0.4, x2: 0.4, y2: 7.6, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-outer-e".into(), x1: 9.6, y1: 0.4, x2: 9.6, y2: 7.6, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-int-1".into(), x1: 6.6, y1: 0.4, x2: 6.6, y2: 2.4, material: "glass".into(), attenuation_db: 2.0 },
+                Wall { id: "w-int-2".into(), x1: 6.6, y1: 3.8, x2: 6.6, y2: 7.6, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-int-3".into(), x1: 6.6, y1: 4.4, x2: 9.6, y2: 4.4, material: "drywall".into(), attenuation_db: 3.5 },
+            ],
+            anchors: vec![
+                Anchor { id: "ap-1".into(), label: "Router-North".into(), role: "ap".into(), bssid: "aa:bb:cc:11:22:01".into(), node_id: String::new(), x: 1.4, y: 1.1, tx_power_1m: -38.0 },
+                Anchor { id: "ap-2".into(), label: "Mesh-East".into(), role: "ap".into(), bssid: "aa:bb:cc:11:22:02".into(), node_id: String::new(), x: 8.8, y: 1.4, tx_power_1m: -38.0 },
+                Anchor { id: "rx-1".into(), label: "Ubuntu-South".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-south".into(), x: 5.0, y: 7.0, tx_power_1m: 0.0 },
+                Anchor { id: "rx-2".into(), label: "ESP32-West".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-west".into(), x: 1.0, y: 6.4, tx_power_1m: 0.0 },
+            ],
+            fingerprints: Vec::new(),
+            updated_at_ms: updated,
+        },
+        "blank" => Floorplan {
+            name: "Custom Floorplan".into(),
+            width_m: 12.0,
+            height_m: 9.0,
+            calibration: cal,
+            rooms: Vec::new(),
+            walls: Vec::new(),
+            anchors: vec![Anchor {
+                id: "rx-local".into(),
+                label: "Ubuntu-Host".into(),
+                role: "sensor".into(),
+                bssid: String::new(),
+                node_id: "local".into(),
+                x: 6.0,
+                y: 4.5,
+                tx_power_1m: 0.0,
+            }],
+            fingerprints: Vec::new(),
+            updated_at_ms: updated,
+        },
+        _ => Floorplan {
+            name: "Smart Apartment (RF Mesh Demo)".into(),
+            width_m: 14.0,
+            height_m: 10.0,
+            calibration: cal,
+            rooms: vec![
+                Room { id: "rm-living".into(), name: "Living Room".into(), x: 0.5, y: 0.5, w: 5.5, h: 4.8, color: "#0ea5e9".into() },
+                Room { id: "rm-office".into(), name: "Home Office".into(), x: 8.0, y: 0.5, w: 5.5, h: 4.8, color: "#10b981".into() },
+                Room { id: "rm-hall".into(), name: "Hallway".into(), x: 6.0, y: 0.5, w: 2.0, h: 9.0, color: "#6366f1".into() },
+                Room { id: "rm-bedroom".into(), name: "Bedroom".into(), x: 0.5, y: 5.3, w: 5.5, h: 4.2, color: "#a855f7".into() },
+                Room { id: "rm-kitchen".into(), name: "Kitchen & Dining".into(), x: 8.0, y: 5.3, w: 5.5, h: 4.2, color: "#f59e0b".into() },
+            ],
+            walls: vec![
+                Wall { id: "w-ext-n".into(), x1: 0.5, y1: 0.5, x2: 13.5, y2: 0.5, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-ext-s".into(), x1: 0.5, y1: 9.5, x2: 13.5, y2: 9.5, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-ext-w".into(), x1: 0.5, y1: 0.5, x2: 0.5, y2: 9.5, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-ext-e".into(), x1: 13.5, y1: 0.5, x2: 13.5, y2: 9.5, material: "concrete".into(), attenuation_db: 10.0 },
+                Wall { id: "w-liv-bed".into(), x1: 0.5, y1: 5.3, x2: 6.0, y2: 5.3, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-liv-hall-a".into(), x1: 6.0, y1: 0.5, x2: 6.0, y2: 2.3, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-liv-hall-b".into(), x1: 6.0, y1: 3.8, x2: 6.0, y2: 6.4, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-bed-hall".into(), x1: 6.0, y1: 8.0, x2: 6.0, y2: 9.5, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-off-hall-a".into(), x1: 8.0, y1: 0.5, x2: 8.0, y2: 2.4, material: "glass".into(), attenuation_db: 2.0 },
+                Wall { id: "w-off-hall-b".into(), x1: 8.0, y1: 3.9, x2: 8.0, y2: 6.2, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-kit-hall".into(), x1: 8.0, y1: 7.8, x2: 8.0, y2: 9.5, material: "drywall".into(), attenuation_db: 3.5 },
+                Wall { id: "w-off-kit".into(), x1: 8.0, y1: 5.3, x2: 11.4, y2: 5.3, material: "wood".into(), attenuation_db: 4.0 },
+            ],
+            anchors: vec![
+                Anchor { id: "ap-living".into(), label: "AP-Living-5G".into(), role: "ap".into(), bssid: "aa:bb:cc:11:22:01".into(), node_id: String::new(), x: 1.2, y: 1.2, tx_power_1m: -38.0 },
+                Anchor { id: "ap-office".into(), label: "AP-Office-5G".into(), role: "ap".into(), bssid: "aa:bb:cc:11:22:02".into(), node_id: String::new(), x: 12.8, y: 1.2, tx_power_1m: -38.0 },
+                Anchor { id: "ap-kitchen".into(), label: "AP-Kitchen-2G".into(), role: "ap".into(), bssid: "aa:bb:cc:11:22:03".into(), node_id: String::new(), x: 12.8, y: 8.8, tx_power_1m: -39.0 },
+                Anchor { id: "rx-west".into(), label: "Ubuntu-Node-W".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-west".into(), x: 1.2, y: 8.8, tx_power_1m: 0.0 },
+                Anchor { id: "rx-center".into(), label: "ESP32-Hall".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-center".into(), x: 7.0, y: 1.1, tx_power_1m: 0.0 },
+                Anchor { id: "rx-south".into(), label: "Ubuntu-Node-S".into(), role: "sensor".into(), bssid: String::new(), node_id: "node-south".into(), x: 7.0, y: 9.0, tx_power_1m: 0.0 },
+            ],
+            fingerprints: Vec::new(),
+            updated_at_ms: updated,
+        },
+    }
+}

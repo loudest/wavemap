@@ -1,0 +1,13 @@
+# Build outputs
+dist/
+rust/target/
+
+# Runtime state and recordings
+data/
+.harness-tmp/
+
+# OS and editor noise
+.DS_Store
+*.log
+*.tmp
+*.swp

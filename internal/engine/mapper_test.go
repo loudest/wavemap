@@ -1,0 +1,200 @@
+package engine
+
+import (
+	"testing"
+	"time"
+
+	"wavemap/internal/model"
+	"wavemap/internal/rfmath"
+)
+
+func sampleFloorplan() model.Floorplan {
+	return model.Floorplan{
+		Name:    "Test Floorplan",
+		WidthM:  10,
+		HeightM: 8,
+		Rooms: []model.Room{
+			{ID: "r1", Name: "Living Room", X: 0, Y: 0, W: 5, H: 8},
+			{ID: "r2", Name: "Office", X: 5, Y: 0, W: 5, H: 8},
+		},
+		Walls: []model.Wall{
+			{ID: "w1", X1: 5, Y1: 0, X2: 5, Y2: 8, Material: "concrete", AttenuationDB: 10.0},
+		},
+		Anchors: []model.Anchor{
+			{ID: "ap1", Label: "AP-West", Role: "ap", BSSID: "aa:bb:cc:00:00:01", X: 1, Y: 1, TxPower1m: -38},
+			{ID: "ap2", Label: "AP-East", Role: "ap", BSSID: "aa:bb:cc:00:00:02", X: 9, Y: 1, TxPower1m: -38},
+			{ID: "rx1", Label: "Node-South", Role: "sensor", NodeID: "node-1", X: 5, Y: 7},
+			{ID: "rx2", Label: "Node-West", Role: "sensor", NodeID: "node-2", X: 1, Y: 7},
+		},
+		Calibration: model.CalibrationConfig{
+			PathLossExponent: 2.6,
+			DefaultTxPower1m: -38,
+			MotionThreshold:  0.25,
+			BaselineAlpha:    0.01,
+			GridResolutionM:  0.5,
+		},
+	}
+}
+
+func TestWallAttenuationAndPathLoss(t *testing.T) {
+	fp := sampleFloorplan()
+	loss := rfmath.WallAttenuationAlongRay(1, 4, 9, 4, fp.Walls)
+	if loss != 10.0 {
+		t.Fatalf("expected 10 dB wall loss crossing x=5, got %v", loss)
+	}
+	noLoss := rfmath.WallAttenuationAlongRay(1, 2, 4, 6, fp.Walls)
+	if noLoss != 0 {
+		t.Fatalf("expected 0 dB loss within same room, got %v", noLoss)
+	}
+	d := rfmath.EstimateDistanceM(-38, -38, 2.6)
+	if d < 0.99 || d > 1.01 {
+		t.Fatalf("expected ~1m at reference TxPower, got %v", d)
+	}
+}
+
+func TestRTIMotionDetectionAndRoomOccupancy(t *testing.T) {
+	m := NewMapper(sampleFloorplan())
+	t0 := time.Now()
+
+	// Feed calm baseline frames first.
+	for i := 0; i < 10; i++ {
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*100) * time.Millisecond),
+			SourceMode: model.SourceSimulator,
+			Samples: []model.SignalSample{
+				{SourceNode: "node-1", BSSID: "aa:bb:cc:00:00:01", SSID: "AP-West", RSSI: -54, CSI: []float64{20, 22, 21, 20}},
+				{SourceNode: "node-2", BSSID: "aa:bb:cc:00:00:01", SSID: "AP-West", RSSI: -52, CSI: []float64{24, 25, 24, 23}},
+				{SourceNode: "node-1", BSSID: "aa:bb:cc:00:00:02", SSID: "AP-East", RSSI: -55, CSI: []float64{19, 20, 20, 21}},
+			},
+		})
+	}
+	calmSnap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if calmSnap.MotionState != "calm" {
+		t.Fatalf("expected calm baseline state, got %q (index=%.3f)", calmSnap.MotionState, calmSnap.MotionIndex)
+	}
+
+	// Inject body perturbation on the two Living Room links (node-1 & node-2 to AP-West).
+	for i := 10; i < 20; i++ {
+		delta := -7.5
+		if i%2 == 0 {
+			delta = -4.0
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*100) * time.Millisecond),
+			SourceMode: model.SourceSimulator,
+			Samples: []model.SignalSample{
+				{SourceNode: "node-1", BSSID: "aa:bb:cc:00:00:01", SSID: "AP-West", RSSI: -54 + delta, CSI: []float64{11, 29, 13, 27}},
+				{SourceNode: "node-2", BSSID: "aa:bb:cc:00:00:01", SSID: "AP-West", RSSI: -52 + delta, CSI: []float64{14, 32, 12, 31}},
+				{SourceNode: "node-1", BSSID: "aa:bb:cc:00:00:02", SSID: "AP-East", RSSI: -55, CSI: []float64{19, 20, 20, 21}},
+			},
+		})
+	}
+	activeSnap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if activeSnap.MotionState != "active" {
+		t.Fatalf("expected active motion state, got %q (index=%.3f)", activeSnap.MotionState, activeSnap.MotionIndex)
+	}
+	if len(activeSnap.Targets) == 0 {
+		t.Fatalf("expected at least 1 tracked RTI target")
+	}
+	if activeSnap.Targets[0].RoomName != "Living Room" {
+		t.Fatalf("expected target in Living Room, got %q at (%.2f, %.2f)", activeSnap.Targets[0].RoomName, activeSnap.Targets[0].X, activeSnap.Targets[0].Y)
+	}
+}
+
+func TestFingerprintKNNLocalization(t *testing.T) {
+	fp := sampleFloorplan()
+	// Remove sensors so only single-node active localization applies.
+	fp.Anchors = fp.Anchors[:2]
+	fp.Fingerprints = []model.Fingerprint{
+		{ID: "f1", X: 2, Y: 4, MeanRSSI: -52, Signals: map[string]float64{"aa:bb:cc:00:00:01": -44, "aa:bb:cc:00:00:02": -68}},
+		{ID: "f2", X: 8, Y: 4, MeanRSSI: -52, Signals: map[string]float64{"aa:bb:cc:00:00:01": -69, "aa:bb:cc:00:00:02": -43}},
+	}
+	m := NewMapper(fp)
+	m.ProcessFrame(model.SignalFrame{
+		Timestamp: time.Now(),
+		Samples: []model.SignalSample{
+			{SourceNode: "local", BSSID: "aa:bb:cc:00:00:01", RSSI: -68},
+			{SourceNode: "local", BSSID: "aa:bb:cc:00:00:02", RSSI: -44},
+		},
+	})
+	snap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if len(snap.Targets) != 1 || snap.Targets[0].Method != "knn" {
+		t.Fatalf("expected 1 knn target, got %+v", snap.Targets)
+	}
+	if snap.Targets[0].RoomName != "Office" {
+		t.Fatalf("expected k-NN target in Office (near x=8), got %+v", snap.Targets[0])
+	}
+}
+
+func TestMeshOffKeepsPrimaryRouterAnd10mTrailRetention(t *testing.T) {
+	m := NewMapper(sampleFloorplan())
+	t0 := time.Now()
+
+	m.ProcessFrame(model.SignalFrame{
+		Timestamp:  t0,
+		SourceMode: model.SourceMacOSWifi,
+		Samples: []model.SignalSample{
+			{SourceNode: "local", BSSID: "mac:en0:connected", SSID: "HomeWiFi (connected)", Channel: 36, FreqMHz: 5180, RSSI: -46},
+			{SourceNode: "local", BSSID: "mac:en0:ch44:01", SSID: "AP-Ch44", Channel: 44, FreqMHz: 5220, RSSI: -58},
+			{SourceNode: "local", BSSID: "mac:en0:ch1:02", SSID: "AP-Ch1", Channel: 1, FreqMHz: 2412, RSSI: -72},
+		},
+	})
+	snapOn := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if !snapOn.AutoMesh {
+		t.Fatalf("expected AutoMesh=true by default")
+	}
+	if len(snapOn.MeshNodes) < 2 {
+		t.Fatalf("expected multiple mesh nodes when auto_mesh=true, got %d", len(snapOn.MeshNodes))
+	}
+
+	// Turning Mesh Auto-Mapper OFF should still keep the single primary connected router mapped.
+	off := false
+	m.UpdateMeshConfig(&off, nil, nil, "", "")
+	snapOff := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if snapOff.AutoMesh {
+		t.Fatalf("expected AutoMesh=false after toggle")
+	}
+	if len(snapOff.MeshNodes) != 1 || !snapOff.MeshNodes[0].IsPrimary {
+		t.Fatalf("expected exactly 1 primary router when auto_mesh=false, got %+v", snapOff.MeshNodes)
+	}
+
+	// Archived departed target trail should persist for up to 10 minutes, then expire past 10 minutes.
+	m.mu.Lock()
+	m.fadedTrails = append(m.fadedTrails, fadedTrail{
+		id:    "target-1",
+		label: "Target 1",
+		x:     4.0,
+		y:     3.5,
+		z:     1.2,
+		layer: "room",
+		trail: []model.Point2D{
+			{X: 2.0, Y: 2.0, TS: t0.Add(-5 * time.Minute).UnixMilli()},
+			{X: 4.0, Y: 3.5, TS: t0.Add(-4 * time.Minute).UnixMilli()},
+		},
+	})
+	m.mu.Unlock()
+
+	snapKeep := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	foundArchived := false
+	for _, tg := range snapKeep.Targets {
+		if tg.ID == "target-1" && !tg.Active && len(tg.Trail) == 2 {
+			foundArchived = true
+		}
+	}
+	if !foundArchived {
+		t.Fatalf("expected archived trail within 10m to remain visible, got %+v", snapKeep.Targets)
+	}
+
+	// Expire the archived trail past 10 minutes.
+	m.mu.Lock()
+	m.fadedTrails[0].trail[0].TS = t0.Add(-12 * time.Minute).UnixMilli()
+	m.fadedTrails[0].trail[1].TS = t0.Add(-11 * time.Minute).UnixMilli()
+	m.mu.Unlock()
+
+	snapExpired := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	for _, tg := range snapExpired.Targets {
+		if tg.ID == "target-1" {
+			t.Fatalf("expected trail older than 10m to disappear, got %+v", tg)
+		}
+	}
+}

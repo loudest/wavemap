@@ -1,0 +1,151 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime"
+	"syscall"
+	"time"
+
+	"wavemap/internal/capture"
+	"wavemap/internal/model"
+	"wavemap/internal/server"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "emit-udp" {
+		runUDPEmitter(os.Args[2:])
+		return
+	}
+
+	listenAddr := flag.String("listen", ":8080", "HTTP server listen address (e.g. :8080 or 0.0.0.0:8080)")
+	dataDir := flag.String("data-dir", "./data", "Directory for floorplan JSON and session recordings")
+	modeStr := flag.String("mode", "auto", "Capture mode: auto, macos_wifi, linux_iw, linux_proc, udp_csi, simulator")
+	iface := flag.String("iface", "", "Wireless interface (e.g. en0 on macOS, wlan0 on Linux; auto-detected if empty)")
+	udpAddr := flag.String("udp-addr", ":5500", "UDP listen address for CSI/RSSI packets")
+	hz := flag.Int("hz", 8, "SSE UI telemetry broadcast rate in Hz")
+	flag.Parse()
+
+	mode := resolveMode(*modeStr)
+
+	srv, err := server.New(server.Config{
+		ListenAddr:  *listenAddr,
+		DataDir:     *dataDir,
+		InitialMode: mode,
+		Interface:   *iface,
+		UDPAddr:     *udpAddr,
+		BroadcastHz: *hz,
+	})
+	if err != nil {
+		log.Fatalf("failed to initialize WaveMap server: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv.StartBackground(ctx)
+
+	httpServer := &http.Server{
+		Addr:              *listenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+
+	displayURL := "http://" + *listenAddr
+	if len(*listenAddr) > 0 && (*listenAddr)[0] == ':' {
+		displayURL = "http://localhost" + *listenAddr
+	}
+	log.Printf("WaveMap Wi-Fi Room Mapper & Movement Tracker starting on %s (mode=%s, os=%s/%s)",
+		displayURL, mode, runtime.GOOS, runtime.GOARCH)
+	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("HTTP server error: %v", err)
+	}
+}
+
+func resolveMode(flagVal string) model.SourceMode {
+	switch flagVal {
+	case "simulator":
+		return model.SourceSimulator
+	case "linux_iw":
+		return model.SourceLinuxIW
+	case "linux_proc":
+		return model.SourceLinuxProc
+	case "macos_wifi":
+		return model.SourceMacOSWifi
+	case "udp_csi":
+		return model.SourceUDPCSI
+	default:
+		if runtime.GOOS == "darwin" {
+			return model.SourceMacOSWifi
+		}
+		if runtime.GOOS == "linux" && len(capture.DetectLinuxWirelessInterfaces()) > 0 {
+			return model.SourceLinuxIW
+		}
+		return model.SourceSimulator
+	}
+}
+
+// runUDPEmitter streams synthetic multi-node CSI/RSSI UDP JSON packets for testing udp_csi mode.
+func runUDPEmitter(args []string) {
+	fs := flag.NewFlagSet("emit-udp", flag.ExitOnError)
+	target := fs.String("target", "127.0.0.1:5500", "Target UDP host:port")
+	node := fs.String("node", "node-west", "Sensor node ID matching a floorplan sensor anchor")
+	bssid := fs.String("bssid", "aa:bb:cc:11:22:01", "AP BSSID matching a floorplan AP anchor")
+	duration := fs.Duration("duration", 20*time.Second, "How long to emit test packets")
+	_ = fs.Parse(args)
+
+	conn, err := net.Dial("udp", *target)
+	if err != nil {
+		log.Fatalf("failed to dial UDP %s: %v", *target, err)
+	}
+	defer conn.Close()
+
+	log.Printf("Emitting UDP CSI/RSSI telemetry to %s (node=%s, bssid=%s) for %s...", *target, *node, *bssid, *duration)
+	end := time.Now().Add(*duration)
+	ticker := time.NewTicker(125 * time.Millisecond)
+	defer ticker.Stop()
+
+	t := 0.0
+	for now := range ticker.C {
+		if now.After(end) {
+			break
+		}
+		t += 0.25
+		// Alternate calm vs simulated human crossing wave.
+		motion := 0.0
+		if math.Sin(t*0.35) > 0.1 {
+			motion = (math.Sin(t*0.35) - 0.1) * 1.1
+		}
+		rssi := -54.0 - motion*7.5 + math.Sin(t*2.1)*motion*1.8
+		csi := make([]float64, 52)
+		for k := range csi {
+			csi[k] = math.Round((22.0+4.0*math.Sin(float64(k)*0.18)+motion*8.5*math.Sin(float64(k)*0.45+t*2.0))*100) / 100
+		}
+		pkt := capture.UDPPacket{
+			SourceNode: *node,
+			BSSID:      *bssid,
+			SSID:       "UDP-CSI-AP",
+			FreqMHz:    5180,
+			RSSI:       &rssi,
+			CSI:        csi,
+		}
+		data, _ := json.Marshal(pkt)
+		_, _ = conn.Write(data)
+	}
+	fmt.Println("UDP emission complete.")
+}

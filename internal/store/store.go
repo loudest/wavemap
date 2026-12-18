@@ -1,0 +1,316 @@
+package store
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"wavemap/internal/model"
+)
+
+// Store manages floorplan JSON persistence and RF session JSONL recordings.
+type Store struct {
+	dataDir    string
+	recordDir  string
+	mu         sync.Mutex
+	recFile    *os.File
+	recName    string
+	recEncoder *json.Encoder
+}
+
+// RecordingInfo describes a saved RF capture log.
+type RecordingInfo struct {
+	Name      string    `json:"name"`
+	SizeBytes int64     `json:"size_bytes"`
+	ModTime   time.Time `json:"mod_time"`
+}
+
+// NewStore creates a store backed by dataDir.
+func NewStore(dataDir string) (*Store, error) {
+	if dataDir == "" {
+		dataDir = "./data"
+	}
+	recDir := filepath.Join(dataDir, "recordings")
+	if err := os.MkdirAll(recDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create data directory: %w", err)
+	}
+	return &Store{
+		dataDir:   dataDir,
+		recordDir: recDir,
+	}, nil
+}
+
+func (s *Store) floorplanPath() string {
+	return filepath.Join(s.dataDir, "floorplan.json")
+}
+
+// LoadFloorplan loads the saved floorplan or returns the default single-room 3D preset.
+func (s *Store) LoadFloorplan() (model.Floorplan, error) {
+	raw, err := os.ReadFile(s.floorplanPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			fp := PresetFloorplan("room")
+			_ = s.SaveFloorplan(fp)
+			return fp, nil
+		}
+		return model.Floorplan{}, err
+	}
+	var fp model.Floorplan
+	if err := json.Unmarshal(raw, &fp); err != nil {
+		return PresetFloorplan("room"), nil
+	}
+	if fp.WidthM <= 0 || fp.HeightM <= 0 {
+		return PresetFloorplan("room"), nil
+	}
+	return fp, nil
+}
+
+// SaveFloorplan persists the floorplan atomically to disk.
+func (s *Store) SaveFloorplan(fp model.Floorplan) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fp.UpdatedAt = time.Now()
+	data, err := json.MarshalIndent(fp, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.floorplanPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.floorplanPath())
+}
+
+// StartRecording opens a new JSONL file to record incoming SignalFrames.
+func (s *Store) StartRecording(label string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recFile != nil {
+		return s.recName, nil
+	}
+	safe := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '-'
+	}, strings.TrimSpace(label))
+	if safe == "" {
+		safe = "capture"
+	}
+	name := fmt.Sprintf("%s-%s.jsonl", safe, time.Now().Format("20060102-150405"))
+	f, err := os.Create(filepath.Join(s.recordDir, name))
+	if err != nil {
+		return "", err
+	}
+	s.recFile = f
+	s.recName = name
+	s.recEncoder = json.NewEncoder(f)
+	return name, nil
+}
+
+// AppendFrame writes one SignalFrame if recording is currently active.
+func (s *Store) AppendFrame(frame model.SignalFrame) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recEncoder == nil {
+		return
+	}
+	_ = s.recEncoder.Encode(frame)
+}
+
+// StopRecording closes the active recording file.
+func (s *Store) StopRecording() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recFile == nil {
+		return ""
+	}
+	name := s.recName
+	_ = s.recFile.Close()
+	s.recFile = nil
+	s.recEncoder = nil
+	s.recName = ""
+	return name
+}
+
+// RecordingStatus reports whether a capture is being recorded and its filename.
+func (s *Store) RecordingStatus() (bool, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recFile != nil, s.recName
+}
+
+// ListRecordings lists all saved JSONL recordings newest first.
+func (s *Store) ListRecordings() ([]RecordingInfo, error) {
+	entries, err := os.ReadDir(s.recordDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []RecordingInfo
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, RecordingInfo{
+			Name:      e.Name(),
+			SizeBytes: info.Size(),
+			ModTime:   info.ModTime(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ModTime.After(out[j].ModTime) })
+	return out, nil
+}
+
+// LoadRecording reads all SignalFrames from a saved JSONL recording.
+func (s *Store) LoadRecording(name string) ([]model.SignalFrame, error) {
+	clean := filepath.Base(name)
+	if !strings.HasSuffix(clean, ".jsonl") {
+		return nil, fmt.Errorf("invalid recording name")
+	}
+	f, err := os.Open(filepath.Join(s.recordDir, clean))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var frames []model.SignalFrame
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		var fr model.SignalFrame
+		if err := json.Unmarshal(scanner.Bytes(), &fr); err == nil {
+			frames = append(frames, fr)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return frames, nil
+}
+
+// PresetFloorplan returns a ready-to-use floorplan template.
+func PresetFloorplan(name string) model.Floorplan {
+	cal := model.CalibrationConfig{
+		PathLossExponent: 2.65,
+		DefaultTxPower1m: -38.0,
+		MotionThreshold:  0.26,
+		BaselineAlpha:    0.008,
+		GridResolutionM:  0.4,
+	}
+
+	switch name {
+	case "room", "":
+		return model.Floorplan{
+			Name:        "Single Room 3D Volume (Mesh Auto-Map)",
+			WidthM:      10.0,
+			HeightM:     8.0,
+			Calibration: cal,
+			Rooms: []model.Room{
+				{ID: "rm-main", Name: "Current Room", X: 0.4, Y: 0.4, W: 9.2, H: 7.2, Color: "#06b6d4"},
+			},
+			Walls: []model.Wall{
+				{ID: "w-n", X1: 0.4, Y1: 0.4, X2: 9.6, Y2: 0.4, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-s", X1: 0.4, Y1: 7.6, X2: 9.6, Y2: 7.6, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-w", X1: 0.4, Y1: 0.4, X2: 0.4, Y2: 7.6, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-e", X1: 9.6, Y1: 0.4, X2: 9.6, Y2: 7.6, Material: "drywall", AttenuationDB: 3.5},
+			},
+			Anchors: []model.Anchor{
+				{ID: "rx-local", Label: "YOU", Role: "sensor", NodeID: "local", X: 5.0, Y: 4.0},
+			},
+			UpdatedAt: time.Now(),
+		}
+
+	case "studio":
+		return model.Floorplan{
+			Name:        "Ubuntu Studio Loft",
+			WidthM:      10.0,
+			HeightM:     8.0,
+			Calibration: cal,
+			Rooms: []model.Room{
+				{ID: "rm-main", Name: "Main Studio", X: 0.4, Y: 0.4, W: 6.2, H: 7.2, Color: "#0ea5e9"},
+				{ID: "rm-work", Name: "Work Bay", X: 6.6, Y: 0.4, W: 3.0, H: 4.0, Color: "#10b981"},
+				{ID: "rm-bath", Name: "Utility", X: 6.6, Y: 4.4, W: 3.0, H: 3.2, Color: "#8b5cf6"},
+			},
+			Walls: []model.Wall{
+				{ID: "w-outer-n", X1: 0.4, Y1: 0.4, X2: 9.6, Y2: 0.4, Material: "concrete", AttenuationDB: 10.0},
+				{ID: "w-outer-s", X1: 0.4, Y1: 7.6, X2: 9.6, Y2: 7.6, Material: "concrete", AttenuationDB: 10.0},
+				{ID: "w-outer-w", X1: 0.4, Y1: 0.4, X2: 0.4, Y2: 7.6, Material: "concrete", AttenuationDB: 10.0},
+				{ID: "w-outer-e", X1: 9.6, Y1: 0.4, X2: 9.6, Y2: 7.6, Material: "concrete", AttenuationDB: 10.0},
+				{ID: "w-int-1", X1: 6.6, Y1: 0.4, X2: 6.6, Y2: 2.4, Material: "glass", AttenuationDB: 2.0},
+				{ID: "w-int-2", X1: 6.6, Y1: 3.8, X2: 6.6, Y2: 7.6, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-int-3", X1: 6.6, Y1: 4.4, X2: 9.6, Y2: 4.4, Material: "drywall", AttenuationDB: 3.5},
+			},
+			Anchors: []model.Anchor{
+				{ID: "ap-1", Label: "Router-North", Role: "ap", BSSID: "aa:bb:cc:11:22:01", X: 1.4, Y: 1.1, TxPower1m: -38},
+				{ID: "ap-2", Label: "Mesh-East", Role: "ap", BSSID: "aa:bb:cc:11:22:02", X: 8.8, Y: 1.4, TxPower1m: -38},
+				{ID: "rx-1", Label: "Ubuntu-South", Role: "sensor", NodeID: "node-south", X: 5.0, Y: 7.0},
+				{ID: "rx-2", Label: "ESP32-West", Role: "sensor", NodeID: "node-west", X: 1.0, Y: 6.4},
+			},
+			UpdatedAt: time.Now(),
+		}
+
+	case "blank":
+		return model.Floorplan{
+			Name:        "Custom Floorplan",
+			WidthM:      12.0,
+			HeightM:     9.0,
+			Calibration: cal,
+			Rooms:       []model.Room{},
+			Walls:       []model.Wall{},
+			Anchors: []model.Anchor{
+				{ID: "rx-local", Label: "Ubuntu-Host", Role: "sensor", NodeID: "local", X: 6.0, Y: 4.5},
+			},
+			UpdatedAt: time.Now(),
+		}
+
+	default: // "apartment"
+		return model.Floorplan{
+			Name:        "Smart Apartment (RF Mesh Demo)",
+			WidthM:      14.0,
+			HeightM:     10.0,
+			Calibration: cal,
+			Rooms: []model.Room{
+				{ID: "rm-living", Name: "Living Room", X: 0.5, Y: 0.5, W: 5.5, H: 4.8, Color: "#0ea5e9"},
+				{ID: "rm-office", Name: "Home Office", X: 8.0, Y: 0.5, W: 5.5, H: 4.8, Color: "#10b981"},
+				{ID: "rm-hall", Name: "Hallway", X: 6.0, Y: 0.5, W: 2.0, H: 9.0, Color: "#6366f1"},
+				{ID: "rm-bedroom", Name: "Bedroom", X: 0.5, Y: 5.3, W: 5.5, H: 4.2, Color: "#a855f7"},
+				{ID: "rm-kitchen", Name: "Kitchen & Dining", X: 8.0, Y: 5.3, W: 5.5, H: 4.2, Color: "#f59e0b"},
+			},
+			Walls: []model.Wall{
+				// Exterior concrete boundary
+				{ID: "w-ext-n", X1: 0.5, Y1: 0.5, X2: 13.5, Y2: 0.5, Material: "concrete", AttenuationDB: 10.0},
+				{ID: "w-ext-s", X1: 0.5, Y1: 9.5, X2: 13.5, Y2: 9.5, Material: "concrete", AttenuationDB: 10.0},
+				{ID: "w-ext-w", X1: 0.5, Y1: 0.5, X2: 0.5, Y2: 9.5, Material: "concrete", AttenuationDB: 10.0},
+				{ID: "w-ext-e", X1: 13.5, Y1: 0.5, X2: 13.5, Y2: 9.5, Material: "concrete", AttenuationDB: 10.0},
+				// Interior partitions with doorway openings
+				{ID: "w-liv-bed", X1: 0.5, Y1: 5.3, X2: 6.0, Y2: 5.3, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-liv-hall-a", X1: 6.0, Y1: 0.5, X2: 6.0, Y2: 2.3, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-liv-hall-b", X1: 6.0, Y1: 3.8, X2: 6.0, Y2: 6.4, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-bed-hall", X1: 6.0, Y1: 8.0, X2: 6.0, Y2: 9.5, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-off-hall-a", X1: 8.0, Y1: 0.5, X2: 8.0, Y2: 2.4, Material: "glass", AttenuationDB: 2.0},
+				{ID: "w-off-hall-b", X1: 8.0, Y1: 3.9, X2: 8.0, Y2: 6.2, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-kit-hall", X1: 8.0, Y1: 7.8, X2: 8.0, Y2: 9.5, Material: "drywall", AttenuationDB: 3.5},
+				{ID: "w-off-kit", X1: 8.0, Y1: 5.3, X2: 11.4, Y2: 5.3, Material: "wood", AttenuationDB: 4.0},
+			},
+			Anchors: []model.Anchor{
+				{ID: "ap-living", Label: "AP-Living-5G", Role: "ap", BSSID: "aa:bb:cc:11:22:01", X: 1.2, Y: 1.2, TxPower1m: -38},
+				{ID: "ap-office", Label: "AP-Office-5G", Role: "ap", BSSID: "aa:bb:cc:11:22:02", X: 12.8, Y: 1.2, TxPower1m: -38},
+				{ID: "ap-kitchen", Label: "AP-Kitchen-2G", Role: "ap", BSSID: "aa:bb:cc:11:22:03", X: 12.8, Y: 8.8, TxPower1m: -39},
+				{ID: "rx-west", Label: "Ubuntu-Node-W", Role: "sensor", NodeID: "node-west", X: 1.2, Y: 8.8},
+				{ID: "rx-center", Label: "ESP32-Hall", Role: "sensor", NodeID: "node-center", X: 7.0, Y: 1.1},
+				{ID: "rx-south", Label: "Ubuntu-Node-S", Role: "sensor", NodeID: "node-south", X: 7.0, Y: 9.0},
+			},
+			UpdatedAt: time.Now(),
+		}
+	}
+}
