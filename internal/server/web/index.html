@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap - Wi-Fi Movement Detector</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220' stroke='%2306b6d4' stroke-width='2'/%3E%3Cpath d='M7 16a12.5 12.5 0 0 1 18 0' fill='none' stroke='%2306b6d4' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M11 20a7 7 0 0 1 10 0' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='24.5' r='2.2' fill='%2306b6d4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=3d23" />
+  <link rel="stylesheet" href="/styles.css?v=3d26" />
 </head>
 <body>
   <div class="app-shell">
@@ -224,7 +224,7 @@
           <div class="wave-legend">
             <span class="wave-key"><i class="wave-dot dot-motion"></i>Motion</span>
             <span class="wave-key"><i class="wave-dot dot-thresh"></i>Threshold</span>
-            <span class="wave-key"><i class="wave-dot dot-csi"></i>Signal Flux</span>
+            <span class="wave-key"><i class="wave-dot dot-csi"></i>CSI Energy</span>
           </div>
         </section>
 
@@ -240,7 +240,7 @@
               <span>Motion Threshold</span>
               <span id="val-threshold" class="mono">0.26</span>
             </div>
-            <input id="slider-threshold" type="range" min="0.04" max="0.75" step="0.01" value="0.26" />
+            <input id="slider-threshold" type="range" min="0.03" max="0.90" step="0.01" value="0.26" />
             <div class="slider-scale">
               <span>More Sensitive</span>
               <span>Less Sensitive</span>
@@ -285,7 +285,7 @@
               <span>Walk Speed</span>
               <span id="val-sim-speed" class="mono">1.0x</span>
             </div>
-            <input id="slider-sim-speed" type="range" min="0.3" max="2.5" step="0.1" value="1.0" />
+            <input id="slider-sim-speed" type="range" min="0.2" max="3.0" step="0.1" value="1.0" />
           </div>
         </section>
 
@@ -312,7 +312,7 @@
         <div class="drawer-sub">Capture source, mesh tuning &amp; RF diagnostics</div>
       </div>
       <div class="drawer-header-right">
-        <span id="os-badge" class="tag mono">rust</span>
+        <span id="os-badge" class="tag mono">--</span>
         <button id="btn-close-drawer" class="icon-btn" title="Close settings (Esc)" aria-label="Close settings">&times;</button>
       </div>
     </div>
@@ -353,7 +353,7 @@
               </label>
               <label id="udp-addr-field" class="field hidden">
                 <span>UDP Addr</span>
-                <input id="source-udp" type="text" value=":5500" disabled />
+                <input id="source-udp" type="text" value="127.0.0.1:5500" disabled />
               </label>
             </div>
 
@@ -474,7 +474,7 @@
               <span>Max Mesh Nodes</span>
               <span id="val-mesh-max" class="mono">7</span>
             </div>
-            <input id="slider-mesh-max" type="range" min="2" max="12" step="1" value="7" />
+            <input id="slider-mesh-max" type="range" min="1" max="12" step="1" value="7" />
           </div>
 
           <div class="slider-group">
@@ -495,16 +495,16 @@
               <span>Path-Loss Exponent (n)</span>
               <span id="val-pathloss" class="mono">2.65</span>
             </div>
-            <input id="slider-pathloss" type="range" min="1.8" max="4.0" step="0.05" value="2.65" />
+            <input id="slider-pathloss" type="range" min="1.5" max="5.0" step="0.05" value="2.65" />
           </div>
 
           <div id="mesh-list" class="mesh-list"></div>
         </section>
 
-        <section class="panel">
+        <section class="panel" title="Estimated 3D strata from RSSI heuristics; override individual AP layers in Mesh settings">
           <div class="panel-header">
             <h2>3D Vertical Scan Strata</h2>
-            <span class="tag tag-cyan mono">3 LAYERS</span>
+            <span class="tag tag-cyan mono">ESTIMATED</span>
           </div>
           <div id="strata-list" class="room-list"></div>
         </section>
@@ -543,6 +543,6 @@
     </div>
   </aside>
 
-  <script src="/app.js?v=3d25"></script>
+  <script src="/app.js?v=3d26"></script>
 </body>
 </html>

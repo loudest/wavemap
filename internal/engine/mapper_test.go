@@ -353,7 +353,7 @@ func Test24GHzWiFi4AndWiFi7MLOTrackingAndDistance(t *testing.T) {
 			SourceMode: model.SourceMacOSWifi,
 			Interface:  "en0",
 			Samples: []model.SignalSample{
-				{SourceNode: "local", BSSID: "mac:en0:connected:2g:ch6", SSID: "Home24 (connected)", Channel: 6, FreqMHz: 2437, WiFiGen: "Wi-Fi 4", RSSI: -39.0 + jitter},
+				{SourceNode: "local", BSSID: "mac:en0:connected:2g:ch6", SSID: "Home24 (connected)", Channel: 6, FreqMHz: 2437, WiFiGen: "Wi-Fi 4", RSSI: -37.5 + jitter},
 				{SourceNode: "local", BSSID: "24:a4:3c:10:22:02", SSID: "Home24", Channel: 36, FreqMHz: 5180, WiFiGen: "Wi-Fi 7", RSSI: -44.0},
 			},
 		})
@@ -380,7 +380,7 @@ func Test24GHzWiFi4AndWiFi7MLOTrackingAndDistance(t *testing.T) {
 			SourceMode: model.SourceMacOSWifi,
 			Interface:  "en0",
 			Samples: []model.SignalSample{
-				{SourceNode: "local", BSSID: "mac:en0:connected:2g:ch6", SSID: "Home24 (connected)", Channel: 6, FreqMHz: 2437, WiFiGen: "Wi-Fi 4", RSSI: -39.0 + dip},
+				{SourceNode: "local", BSSID: "mac:en0:connected:2g:ch6", SSID: "Home24 (connected)", Channel: 6, FreqMHz: 2437, WiFiGen: "Wi-Fi 4", RSSI: -37.5 + dip},
 			},
 		})
 	}

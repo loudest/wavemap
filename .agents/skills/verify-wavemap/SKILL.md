@@ -36,7 +36,7 @@ Run deterministic backend, API/SSE/security, and live browser UI verification be
    - Click **`Side`** or **`3D Orbit`** (or enable `Above (+Z)`) to confirm 3D Pyramid/Cubes/Orbs, 3D legend, and working **`Auto Orbit`** toggle (`O`).
    - Open the **Settings** drawer and verify:
      - Clean movement-first UI (no removed room preset selector, import/export JSON, Survey Pt, Pin AP, or Erase buttons).
-     - Browser OS source filtering: Apple browsers (iOS/iPadOS/MacOS) show only `macOS CoreWLAN / AirPort Scanner` and `Live RF Simulator (Movement Demo)`; Linux browsers show only `Linux iw / nmcli Scanner`, `Linux /proc/net/wireless`, and `Live RF Simulator (Movement Demo)`.
+     - Server-OS-first source filtering (with browser-OS fallback): Apple servers show only `macOS CoreWLAN / AirPort Scanner` and `Live RF Simulator (Movement Demo)`; Linux servers show only `Linux iw / nmcli Scanner`, `Linux /proc/net/wireless`, and `Live RF Simulator (Movement Demo)` (even when tunneled from a Mac/iOS browser).
      - **Wall Inference** 3-mode toggle defaults to `Edge (No LLM)` with AI sub-controls hidden; selecting `Browser 3B` shows WebGPU status, 3-model selector, auto-refine interval, and `Load & Refine` / `Unload`; selecting `Local Server` shows LM Studio (`:1234`) and Ollama (`:11434`) loopback presets, `Test Server`, and `Refine Walls`; switching back to `Edge (No LLM)` hides both AI sub-panels.
      - **Visible Dotted Trails** slider (under *Mesh & RF Calibration*) defaults to `10m` and adjusts cleanly from `1m` to `60m` (persisted via `POST /api/source` `trail_retention_min`).
      - Turning Mesh `AUTO: OFF` hides satellites and highlights the single connected Router (`ROUTER LOCATION (FROM YOU)`, `ROUTER:` badge, `[ROUTER]` card).

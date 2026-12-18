@@ -44,6 +44,12 @@ func parseLoopbackEndpoint(raw string) (loopbackEndpoint, error) {
 	if err != nil || strings.ToLower(u.Scheme) != "http" || u.User != nil || u.Host == "" {
 		return loopbackEndpoint{}, errors.New("local LLM endpoint must use http:// on loopback (127.0.0.1, localhost, or [::1])")
 	}
+	if strings.Contains(trimmed, "%") {
+		return loopbackEndpoint{}, errors.New("local LLM endpoint must not contain percent-encoded characters")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return loopbackEndpoint{}, errors.New("port must be between 1 and 65535")
+	}
 	normPath := strings.TrimRight(u.Path, "/")
 	switch normPath {
 	case "", "/v1", "/v1/chat/completions", "/v1/models":
@@ -267,7 +273,7 @@ func refineWallsViaLocalLLM(endpointURL, requestedModel, systemPrompt, userPromp
 	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
 		return "", nil, "", errors.New("local LLM response missing choices[0].message.content")
 	}
-	usedModel := strings.TrimSpace(parsed.Model)
+	usedModel := sanitizeLLMText(parsed.Model, 128)
 	if usedModel == "" {
 		usedModel = modelName
 	}
@@ -347,10 +353,20 @@ func parseProposedWallsBytes(data []byte) ([]model.ProposedWall, error) {
 	return out, nil
 }
 
+func asciiLowerBytes(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
 func stripThinkBlocks(s string) string {
 	cur := s
 	for {
-		lower := strings.ToLower(cur)
+		lower := asciiLowerBytes(cur)
 		start := strings.Index(lower, "<think>")
 		if start < 0 {
 			break

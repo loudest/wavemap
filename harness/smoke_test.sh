@@ -249,6 +249,8 @@ try:
     expect_status("POST", "/api/source", b'{"trail_retention_min":0}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", ("[" * 120 + "]" * 120).encode("utf-8"), {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", b'{"a":"' + (b"x" * (1024 * 1024 + 1024)) + b'"}', {"Content-Type": "application/json"}, 413)
+    expect_status("POST", "/api/ingest", b'{"source_node":"n1","samples":[{"bssid":"aa:bb:cc:11:22:01"}]}', {"Content-Type": "application/json"}, 400)
+    expect_status("PUT", "/api/floorplan", b'"not-an-object"', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}{"evil":1}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/calibration/baseline", b'{bad json', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/recordings/start", b'{bad json', {"Content-Type": "application/json"}, 400)
@@ -279,7 +281,10 @@ try:
     req_json("POST", "/api/walls/config", {"mode": "browser_llm"})
     with urllib.request.urlopen(base_url + "/llm-worker.js", timeout=5.0) as wresp2:
         whdrs2 = {k.lower(): v for k, v in wresp2.headers.items()}
-        assert "huggingface.co" in whdrs2.get("content-security-policy", ""), f"browser_llm missing scoped worker CSP: {whdrs2}"
+        wcsp = whdrs2.get("content-security-policy", "")
+        assert "default-src 'none'" in wcsp, f"browser_llm worker CSP must set default-src 'none': {whdrs2}"
+        assert "huggingface.co" in wcsp and "https://hf.co" in wcsp and "data:" in wcsp, f"browser_llm missing scoped worker CSP directives: {whdrs2}"
+        assert "connect-src 'self'" not in wcsp, f"browser_llm worker CSP must not grant connect-src 'self': {whdrs2}"
         assert whdrs2.get("x-frame-options", "").upper() == "DENY", f"worker missing X-Frame-Options DENY: {whdrs2}"
         assert "camera=()" in whdrs2.get("permissions-policy", ""), f"worker missing Permissions-Policy: {whdrs2}"
     with urllib.request.urlopen(base_url + "/", timeout=5.0) as main_resp:

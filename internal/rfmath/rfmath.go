@@ -25,10 +25,14 @@ func Dist(x1, y1, x2, y2 float64) float64 {
 	return math.Hypot(x2-x1, y2-y1)
 }
 
-// SegmentsIntersect checks if segment (p1->p2) intersects segment (q1->q2).
+// SegmentsIntersect checks if segment (p1->p2) intersects segment (q1->q2), including endpoints and collinear overlaps.
 func SegmentsIntersect(x1, y1, x2, y2, x3, y3, x4, y4 float64) bool {
 	ccw := func(ax, ay, bx, by, cx, cy float64) float64 {
 		return (bx-ax)*(cy-ay) - (by-ay)*(cx-ax)
+	}
+	onSeg := func(ax, ay, bx, by, px, py float64) bool {
+		return px >= math.Min(ax, bx)-1e-9 && px <= math.Max(ax, bx)+1e-9 &&
+			py >= math.Min(ay, by)-1e-9 && py <= math.Max(ay, by)+1e-9
 	}
 	d1 := ccw(x1, y1, x2, y2, x3, y3)
 	d2 := ccw(x1, y1, x2, y2, x4, y4)
@@ -39,7 +43,11 @@ func SegmentsIntersect(x1, y1, x2, y2, x3, y3, x4, y4 float64) bool {
 		((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
 		return true
 	}
-	return false
+	const eps = 1e-9
+	return (math.Abs(d1) <= eps && onSeg(x1, y1, x2, y2, x3, y3)) ||
+		(math.Abs(d2) <= eps && onSeg(x1, y1, x2, y2, x4, y4)) ||
+		(math.Abs(d3) <= eps && onSeg(x3, y3, x4, y4, x1, y1)) ||
+		(math.Abs(d4) <= eps && onSeg(x3, y3, x4, y4, x2, y2))
 }
 
 // WallAttenuationAlongRay computes total dB attenuation from walls intersecting (x1,y1)->(x2,y2).
@@ -126,12 +134,14 @@ func FreqMHzToChannel(freq int) int {
 // BandFromFreqChannel returns "2.4GHz", "5GHz", or "6GHz".
 func BandFromFreqChannel(freqMHz, channel int) string {
 	switch {
-	case freqMHz >= 5925:
+	case freqMHz >= 5925 && freqMHz <= 7125:
 		return "6GHz"
-	case freqMHz >= 5000:
+	case freqMHz >= 4900 && freqMHz < 5925:
 		return "5GHz"
 	case freqMHz >= 2400 && freqMHz < 3000:
 		return "2.4GHz"
+	case channel > 177 && channel <= 233:
+		return "6GHz"
 	case channel > 14:
 		return "5GHz"
 	case channel > 0:
@@ -146,14 +156,17 @@ func Is24GHzBand(freqMHz, channel int) bool {
 	return (freqMHz >= 2400 && freqMHz < 3000) || (freqMHz == 0 && channel >= 1 && channel <= 14)
 }
 
-// BandTxPower1m applies a Friis 1m reference offset so 2.4 GHz, 5 GHz, and 6 GHz
-// distance estimates stay calibrated across Wi-Fi 1 through Wi-Fi 8.
+// BandTxPower1m applies a continuous Friis 1m reference offset relative to 5.18 GHz
+// (`20 * log10(5180 / freqMHz)`) so 2.4 GHz, 5 GHz, and 6 GHz distance estimates stay calibrated.
 func BandTxPower1m(defaultTx float64, freqMHz, channel int) float64 {
-	if freqMHz >= 5925 {
-		return defaultTx - 2.0
+	if freqMHz >= 2400 && freqMHz <= 7125 {
+		return defaultTx - 20.0*math.Log10(float64(freqMHz)/5180.0)
+	}
+	if channel > 177 && channel <= 233 {
+		return defaultTx - 1.97
 	}
 	if Is24GHzBand(freqMHz, channel) {
-		return defaultTx + 5.0
+		return defaultTx + 6.55
 	}
 	return defaultTx
 }

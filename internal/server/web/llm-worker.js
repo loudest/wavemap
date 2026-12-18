@@ -7,6 +7,7 @@ const ALLOWED_MODELS = new Set([
   "Qwen2.5-1.5B-Instruct-q4f16_1-MLC",
 ]);
 
+const WEBLLM_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
 const MAX_PROMPT_CHARS = 32 * 1024;
 const MAX_OUTPUT_CHARS = 128 * 1024;
 
@@ -16,20 +17,20 @@ let loadedKey = "";
 let refining = false;
 
 function stripThinkBlocks(text) {
-  let out = String(text || "");
-  while (true) {
-    const low = out.toLowerCase();
-    const start = low.indexOf("<think>");
-    if (start < 0) break;
-    const relEnd = low.slice(start).indexOf("</think>");
-    if (relEnd >= 0) {
-      out = out.slice(0, start) + out.slice(start + relEnd + 8);
-    } else {
-      out = out.slice(0, start);
-      break;
-    }
+  return String(text || "").replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "");
+}
+
+function parseStrictFinite(val) {
+  if (typeof val === "number") {
+    return Number.isFinite(val) ? val : NaN;
   }
-  return out;
+  if (typeof val === "string") {
+    const t = val.trim();
+    if (!t) return NaN;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
 }
 
 function extractCodeFence(text) {
@@ -69,23 +70,27 @@ function parseWallsFromLLMText(raw) {
       if (!arr) continue;
       return arr
         .slice(0, 64)
-        .filter(
-          (w) =>
-            w &&
-            Number.isFinite(Number(w.x1)) &&
-            Number.isFinite(Number(w.y1)) &&
-            Number.isFinite(Number(w.x2)) &&
-            Number.isFinite(Number(w.y2))
-        )
-        .map((w) => ({
-          x1: Number(w.x1),
-          y1: Number(w.y1),
-          x2: Number(w.x2),
-          y2: Number(w.y2),
-          kind: typeof w.kind === "string" ? w.kind : "partition",
-          material: typeof w.material === "string" ? w.material : "drywall",
-          confidence: Number.isFinite(Number(w.confidence)) ? Number(w.confidence) : 0.78,
-        }));
+        .map((w) => {
+          if (!w || typeof w !== "object") return null;
+          const x1 = parseStrictFinite(w.x1);
+          const y1 = parseStrictFinite(w.y1);
+          const x2 = parseStrictFinite(w.x2);
+          const y2 = parseStrictFinite(w.y2);
+          if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+            return null;
+          }
+          const conf = parseStrictFinite(w.confidence);
+          return {
+            x1,
+            y1,
+            x2,
+            y2,
+            kind: typeof w.kind === "string" ? w.kind : "partition",
+            material: typeof w.material === "string" ? w.material : "drywall",
+            confidence: Number.isFinite(conf) ? conf : 0.78,
+          };
+        })
+        .filter(Boolean);
     } catch (_) {
       // Try next candidate slice.
     }
@@ -106,6 +111,12 @@ async function checkWebGPU() {
       return {
         available: false,
         detail: "No WebGPU adapter found (GPU may be disabled or unsupported on this driver).",
+      };
+    }
+    if (adapter.features && !adapter.features.has("shader-f16")) {
+      return {
+        available: false,
+        detail: "WebGPU adapter lacks shader-f16 support required by q4f16_1 3B models (use Local Server mode instead).",
       };
     }
     const info = adapter.info || {};
@@ -157,7 +168,7 @@ async function ensureEngine(modelId) {
     text: "Loading WebLLM runtime...",
   });
   try {
-    webllmMod = await import("https://esm.run/@mlc-ai/web-llm");
+    webllmMod = await import(WEBLLM_MODULE_URL);
   } catch (err) {
     throw new Error(
       `Failed to load WebLLM runtime (check network/CSP): ${err && err.message ? err.message : String(err)}`

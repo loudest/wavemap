@@ -18,22 +18,37 @@ const (
 	maxUDPPacketBytes  = 65535
 	maxSamplesPerFrame = 256
 	maxCSISubcarriers  = 512
+	maxUDPPacketsPerS  = 500
 )
+
+// UDPPacketSample decodes a batch item with pointer RSSI so missing "rssi" cannot default to 0 dBm.
+type UDPPacketSample struct {
+	BSSID       string    `json:"bssid"`
+	SSID        string    `json:"ssid,omitempty"`
+	Channel     int       `json:"channel,omitempty"`
+	FreqMHz     int       `json:"freq_mhz,omitempty"`
+	WiFiGen     string    `json:"wifi_gen,omitempty"`
+	RSSI        *float64  `json:"rssi"`
+	Noise       float64   `json:"noise,omitempty"`
+	LinkQuality float64   `json:"link_quality,omitempty"`
+	CSI         []float64 `json:"csi,omitempty"`
+	SourceNode  string    `json:"source_node,omitempty"`
+}
 
 // UDPPacket accepts either a single sample or a batch of samples over UDP JSON.
 // Compatible with ESP32-CSI bridges, Linux Nexmon/PicoScenes forwarders, and multi-node Ubuntu scanners.
 type UDPPacket struct {
-	SourceNode string               `json:"source_node"`
-	Interface  string               `json:"interface,omitempty"`
-	BSSID      string               `json:"bssid,omitempty"`
-	SSID       string               `json:"ssid,omitempty"`
-	Channel    int                  `json:"channel,omitempty"`
-	FreqMHz    int                  `json:"freq_mhz,omitempty"`
-	WiFiGen    string               `json:"wifi_gen,omitempty"`
-	RSSI       *float64             `json:"rssi,omitempty"`
-	Noise      float64              `json:"noise,omitempty"`
-	CSI        []float64            `json:"csi,omitempty"`
-	Samples    []model.SignalSample `json:"samples,omitempty"`
+	SourceNode string            `json:"source_node"`
+	Interface  string            `json:"interface,omitempty"`
+	BSSID      string            `json:"bssid,omitempty"`
+	SSID       string            `json:"ssid,omitempty"`
+	Channel    int               `json:"channel,omitempty"`
+	FreqMHz    int               `json:"freq_mhz,omitempty"`
+	WiFiGen    string            `json:"wifi_gen,omitempty"`
+	RSSI       *float64          `json:"rssi,omitempty"`
+	Noise      float64           `json:"noise,omitempty"`
+	CSI        []float64         `json:"csi,omitempty"`
+	Samples    []UDPPacketSample `json:"samples,omitempty"`
 }
 
 // UDPCSISource listens on a UDP socket for JSON RSSI/CSI telemetry frames.
@@ -91,12 +106,23 @@ func (s *UDPCSISource) Start(ctx context.Context, out chan<- model.SignalFrame) 
 	}()
 
 	buf := make([]byte, 65535)
+	rateWindowStart := time.Now()
+	rateCount := 0
 	for {
 		n, remoteAddr, err := pc.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			continue
+		}
+		now := time.Now()
+		if now.Sub(rateWindowStart) >= time.Second {
+			rateWindowStart = now
+			rateCount = 0
+		}
+		rateCount++
+		if rateCount > maxUDPPacketsPerS {
 			continue
 		}
 		frame, ok := ParseUDPPacket(buf[:n], remoteAddr.String())
@@ -164,41 +190,57 @@ func ParseUDPPacket(payload []byte, fallbackNode string) (model.SignalFrame, boo
 		if limit > maxSamplesPerFrame {
 			limit = maxSamplesPerFrame
 		}
-		for _, sm := range pkt.Samples[:limit] {
-			sm.BSSID = strings.ToLower(SanitizeUntrustedText(sm.BSSID, 64))
-			if sm.BSSID == "" || math.IsNaN(sm.RSSI) || math.IsInf(sm.RSSI, 0) || sm.RSSI < -120 || sm.RSSI > 0 {
+		for _, rawSm := range pkt.Samples[:limit] {
+			if rawSm.RSSI == nil {
 				continue
 			}
-			sm.SSID = SanitizeUntrustedText(sm.SSID, 64)
-			sm.WiFiGen = NormalizeWiFiGen(sm.WiFiGen)
-			sm.SourceNode = SanitizeUntrustedText(sm.SourceNode, 64)
-			if sm.SourceNode == "" {
-				sm.SourceNode = node
+			rssi := *rawSm.RSSI
+			bssid := strings.ToLower(SanitizeUntrustedText(rawSm.BSSID, 64))
+			if bssid == "" || math.IsNaN(rssi) || math.IsInf(rssi, 0) || rssi < -120 || rssi >= 0 {
+				continue
 			}
-			if math.IsNaN(sm.Noise) || math.IsInf(sm.Noise, 0) || sm.Noise == 0 || sm.Noise < -120 || sm.Noise > -10 {
-				sm.Noise = -95
+			srcNode := SanitizeUntrustedText(rawSm.SourceNode, 64)
+			if srcNode == "" {
+				srcNode = node
 			}
-			if sm.FreqMHz < 0 || sm.FreqMHz > 10000 {
-				sm.FreqMHz = 0
+			noise := rawSm.Noise
+			if math.IsNaN(noise) || math.IsInf(noise, 0) || noise == 0 || noise < -120 || noise > -10 {
+				noise = -95
 			}
-			if sm.Channel < 0 || sm.Channel > 300 {
-				sm.Channel = 0
+			freq := rawSm.FreqMHz
+			if freq < 0 || freq > 10000 {
+				freq = 0
 			}
-			if sm.Channel == 0 && sm.FreqMHz > 0 {
-				sm.Channel = rfmath.FreqMHzToChannel(sm.FreqMHz)
+			ch := rawSm.Channel
+			if ch < 0 || ch > 300 {
+				ch = 0
 			}
-			sm.CSI = filterCSI(sm.CSI)
-			if math.IsNaN(sm.LinkQuality) || math.IsInf(sm.LinkQuality, 0) || sm.LinkQuality == 0 {
-				sm.LinkQuality = rfmath.RSSIToQuality(sm.RSSI)
+			if ch == 0 && freq > 0 {
+				ch = rfmath.FreqMHzToChannel(freq)
+			}
+			lq := rawSm.LinkQuality
+			if math.IsNaN(lq) || math.IsInf(lq, 0) || lq == 0 {
+				lq = rfmath.RSSIToQuality(rssi)
 			} else {
-				sm.LinkQuality = rfmath.Clamp(sm.LinkQuality, 0, 1)
+				lq = rfmath.Clamp(lq, 0, 1)
 			}
-			samples = append(samples, sm)
+			samples = append(samples, model.SignalSample{
+				BSSID:       bssid,
+				SSID:        SanitizeUntrustedText(rawSm.SSID, 64),
+				Channel:     ch,
+				FreqMHz:     freq,
+				WiFiGen:     NormalizeWiFiGen(rawSm.WiFiGen),
+				RSSI:        rssi,
+				Noise:       noise,
+				LinkQuality: lq,
+				CSI:         filterCSI(rawSm.CSI),
+				SourceNode:  srcNode,
+			})
 		}
 	} else if pkt.BSSID != "" && pkt.RSSI != nil {
 		bssid := strings.ToLower(SanitizeUntrustedText(pkt.BSSID, 64))
 		rssi := *pkt.RSSI
-		if bssid == "" || math.IsNaN(rssi) || math.IsInf(rssi, 0) || rssi < -120 || rssi > 0 {
+		if bssid == "" || math.IsNaN(rssi) || math.IsInf(rssi, 0) || rssi < -120 || rssi >= 0 {
 			return model.SignalFrame{}, false
 		}
 		noise := pkt.Noise

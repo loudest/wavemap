@@ -40,9 +40,10 @@ if [[ -z "$BIN_PATH" ]]; then
     echo "Using pre-built Go Linux binary..."
     BIN_PATH="$ROOT_DIR/dist/wavemap-linux-$LINUX_ARCH"
   else
-    echo "No pre-built binary found and neither Rust nor Go toolchain is installed." >&2
-    echo "Install Rust (preferred): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
-    echo "Or pass a binary path: sudo ./scripts/install-ubuntu.sh ./dist/wavemap-linux-$LINUX_ARCH" >&2
+    echo "No pre-built binary found and neither Rust nor Go toolchain is installed in PATH." >&2
+    echo "Note: sudo may omit ~/.cargo/bin from PATH. Build as your regular user first:" >&2
+    echo "  ./scripts/build.sh && sudo ./scripts/install-ubuntu.sh ./dist/wavemap" >&2
+    echo "Or install Rust (preferred, >= 1.85): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
   fi
 fi
@@ -52,9 +53,9 @@ if [[ -L "$BIN_PATH" || ! -f "$BIN_PATH" ]]; then
   exit 1
 fi
 
-echo "Installing wireless utility packages (iw, libcap2-bin)..."
+echo "Installing wireless utility package (iw)..."
 apt-get update -qq
-apt-get install -y -qq iw libcap2-bin
+apt-get install -y -qq iw
 
 if ! id -u wavemap >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin wavemap
@@ -62,9 +63,10 @@ fi
 
 echo "Installing WaveMap binary ($BIN_PATH) to /usr/local/bin/wavemap (root:wavemap 0750)..."
 install -o root -g wavemap -m 0750 "$BIN_PATH" /usr/local/bin/wavemap
-
-echo "Granting CAP_NET_ADMIN and CAP_NET_RAW (restricted to root and wavemap group)..."
-setcap cap_net_admin,cap_net_raw+eip /usr/local/bin/wavemap
+# Note: Do NOT stamp file capabilities (`setcap`) onto /usr/local/bin/wavemap.
+# Linux kernel security/commoncap.c clears AmbientCapabilities when a binary has
+# file capabilities under NoNewPrivileges=true. Instead, deploy/wavemap.service
+# grants AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW cleanly to the service.
 
 install -d -m 0700 -o wavemap -g wavemap /var/lib/wavemap
 chown -hR wavemap:wavemap /var/lib/wavemap
@@ -77,5 +79,5 @@ if [[ -f "$ROOT_DIR/deploy/wavemap.service" ]]; then
   systemctl enable --now wavemap.service
   echo "WaveMap service started on http://127.0.0.1:8080 (for remote access, tunnel via: ssh -L 8080:127.0.0.1:8080 user@host)"
 else
-  echo "Installed /usr/local/bin/wavemap. Run with: sudo -u wavemap /usr/local/bin/wavemap --listen 127.0.0.1:8080"
+  echo "Installed /usr/local/bin/wavemap. Start via systemd AmbientCapabilities or run with sudo."
 fi

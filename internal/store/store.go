@@ -2,7 +2,9 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -40,15 +42,75 @@ func isSafeRecordingFilename(name string) bool {
 	return true
 }
 
+func ensurePrivateDir(dir string) error {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("path is not a real directory: %s", dir)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	} else {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("path is not a real directory: %s", dir)
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+func readBoundedJSONLLine(r *bufio.Reader, maxLen int) ([]byte, bool, error) {
+	var buf []byte
+	oversized := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if !oversized {
+				if len(buf)+len(frag) > maxLen {
+					oversized = true
+					buf = nil
+				} else {
+					buf = append(buf, frag...)
+				}
+			}
+			continue
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, false, err
+		}
+		if len(frag) == 0 && len(buf) == 0 && !oversized && errors.Is(err, io.EOF) {
+			return nil, false, io.EOF
+		}
+		if !oversized {
+			if len(buf)+len(frag) > maxLen {
+				oversized = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		break
+	}
+	if oversized {
+		return nil, true, nil
+	}
+	buf = bytes.TrimRight(buf, "\r\n")
+	return buf, false, nil
+}
+
 // Store manages floorplan JSON persistence and RF session JSONL recordings.
 type Store struct {
 	dataDir      string
 	recordDir    string
-	mu           sync.Mutex
-	recFile      *os.File
-	recName      string
-	recBytes     int64
-	recEncoder   *json.Encoder
+	mu       sync.Mutex
+	recFile  *os.File
+	recName  string
+	recBytes int64
 }
 
 // RecordingInfo describes a saved RF capture log.
@@ -64,11 +126,12 @@ func NewStore(dataDir string) (*Store, error) {
 		dataDir = "./data"
 	}
 	recDir := filepath.Join(dataDir, "recordings")
-	if err := os.MkdirAll(recDir, 0o700); err != nil {
+	if err := ensurePrivateDir(dataDir); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
-	_ = os.Chmod(dataDir, 0o700)
-	_ = os.Chmod(recDir, 0o700)
+	if err := ensurePrivateDir(recDir); err != nil {
+		return nil, fmt.Errorf("create recordings directory: %w", err)
+	}
 	return &Store{
 		dataDir:   dataDir,
 		recordDir: recDir,
@@ -132,6 +195,11 @@ func (s *Store) SaveFloorplan(fp model.Floorplan) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -189,7 +257,6 @@ func (s *Store) StartRecording(label string) (string, error) {
 	s.recFile = f
 	s.recName = name
 	s.recBytes = 0
-	s.recEncoder = json.NewEncoder(f)
 	return name, nil
 }
 
@@ -208,7 +275,6 @@ func (s *Store) AppendFrame(frame model.SignalFrame) {
 	if s.recBytes+addBytes > maxRecordingBytes {
 		_ = s.recFile.Close()
 		s.recFile = nil
-		s.recEncoder = nil
 		s.recName = ""
 		s.recBytes = 0
 		return
@@ -216,6 +282,11 @@ func (s *Store) AppendFrame(frame model.SignalFrame) {
 	line = append(line, '\n')
 	if n, err := s.recFile.Write(line); err == nil {
 		s.recBytes += int64(n)
+	} else {
+		_ = s.recFile.Close()
+		s.recFile = nil
+		s.recName = ""
+		s.recBytes = 0
 	}
 }
 
@@ -229,7 +300,6 @@ func (s *Store) StopRecording() string {
 	name := s.recName
 	_ = s.recFile.Close()
 	s.recFile = nil
-	s.recEncoder = nil
 	s.recName = ""
 	s.recBytes = 0
 	return name
@@ -248,7 +318,7 @@ func (s *Store) ListRecordings() ([]RecordingInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []RecordingInfo
+	out := make([]RecordingInfo, 0)
 	for _, e := range entries {
 		if len(out) >= maxListRecordings {
 			break
@@ -286,20 +356,23 @@ func (s *Store) LoadRecording(name string) ([]model.SignalFrame, error) {
 		return nil, fmt.Errorf("invalid recording file")
 	}
 
-	var frames []model.SignalFrame
-	scanner := bufio.NewScanner(io.LimitReader(f, maxRecordingBytes))
-	scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
-	for scanner.Scan() {
-		if len(frames) >= maxReplayFrames {
-			break
+	frames := make([]model.SignalFrame, 0)
+	reader := bufio.NewReaderSize(io.LimitReader(f, maxRecordingBytes), 64*1024)
+	for len(frames) < maxReplayFrames {
+		line, oversized, err := readBoundedJSONLLine(reader, 256*1024)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("failed to read recording")
+		}
+		if oversized || len(line) == 0 {
+			continue
 		}
 		var fr model.SignalFrame
-		if err := json.Unmarshal(scanner.Bytes(), &fr); err == nil {
+		if err := json.Unmarshal(line, &fr); err == nil {
 			frames = append(frames, fr)
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("failed to read recording")
 	}
 	return frames, nil
 }

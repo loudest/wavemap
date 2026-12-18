@@ -1,12 +1,13 @@
 use std::fs;
-use std::net::{IpAddr, UdpSocket};
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_SAMPLES_PER_FRAME: usize = 256;
 const MAX_SCAN_SAMPLES: usize = 512;
@@ -14,6 +15,68 @@ const MAX_MLO_LINKS: usize = 16;
 const MAX_PROC_IFACES: usize = 64;
 const MAX_CSI_SUBCARRIERS: usize = 512;
 const MAX_UDP_PACKET_BYTES: usize = 65_535;
+const MAX_UDP_PACKETS_PER_SEC: u64 = 500;
+const MAX_CMD_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Runs an external command with a wall-clock timeout and bounded stdout/stderr capture.
+/// Kills and reaps the child process if it exceeds `timeout`.
+pub fn run_command_with_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{prog} timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(15)));
+            }
+        }
+    }
+}
 
 /// Normalizes an untrusted Wi-Fi generation string against the canonical Wi-Fi 1..8 allowlist.
 pub fn normalize_wifi_gen(raw: &str) -> String {
@@ -60,43 +123,75 @@ pub fn is_valid_udp_addr(addr: &str) -> bool {
     if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<IpAddr>().is_ok()
+    if host.starts_with('[') || host.ends_with(']') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    if host.contains(':') {
+        return false;
+    }
+    host.parse::<Ipv4Addr>().is_ok()
 }
 
 /// Checks that a candidate binary is an absolute path to a regular, executable file
 /// inside a non-group/world-writable directory and is not group- or world-writable itself
-/// (prevents privileged PATH/binary hijacking).
+/// (prevents privileged PATH/symlink/binary hijacking).
 pub fn is_trusted_executable_path(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if (mode & 0o111) == 0 || (mode & 0o022) != 0 {
-            return false;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
         }
-        if let Some(parent) = path.parent() {
-            let Ok(pmeta) = fs::metadata(parent) else {
+        let my_uid = unsafe { geteuid() };
+        let allowed_uid = |uid: u32| uid == 0 || uid == my_uid;
+
+        if let Some(orig_parent) = path.parent() {
+            let Ok(opmeta) = fs::metadata(orig_parent) else {
                 return false;
             };
-            if (pmeta.permissions().mode() & 0o022) != 0 {
+            if (opmeta.permissions().mode() & 0o022) != 0 || !allowed_uid(opmeta.uid()) {
                 return false;
             }
         }
+        let Ok(canon) = fs::canonicalize(path) else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(&canon) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) == 0 || (mode & 0o022) != 0 || !allowed_uid(meta.uid()) {
+            return false;
+        }
+        if let Some(parent) = canon.parent() {
+            let Ok(pmeta) = fs::metadata(parent) else {
+                return false;
+            };
+            if (pmeta.permissions().mode() & 0o022) != 0 || !allowed_uid(pmeta.uid()) {
+                return false;
+            }
+        }
+        return true;
     }
-    true
+    #[cfg(not(unix))]
+    {
+        let Ok(canon) = fs::canonicalize(path) else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(&canon) else {
+            return false;
+        };
+        meta.is_file()
+    }
 }
 
 /// Resolves the first trusted system binary from a fixed list of absolute paths
@@ -215,7 +310,17 @@ pub fn detect_linux_wireless_interfaces_in(sys_net_dir: &Path) -> Vec<String> {
             ifaces.push(name);
         }
     }
-    ifaces.sort();
+    ifaces.sort_by(|a, b| {
+        let rank = |s: &str| -> u8 {
+            let low = s.to_ascii_lowercase();
+            if low.starts_with("p2p") || low.starts_with("mon") || low.starts_with("ap") {
+                1
+            } else {
+                0
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
     ifaces
 }
 
@@ -326,7 +431,7 @@ fn wifi_gen_from_rank(rank: u8, freq_mhz: i32) -> String {
         8 => "Wi-Fi 8".to_string(),
         7 => "Wi-Fi 7".to_string(),
         6 => {
-            if freq_mhz >= 5925 {
+            if (5925..=7125).contains(&freq_mhz) {
                 "Wi-Fi 6E".to_string()
             } else {
                 "Wi-Fi 6".to_string()
@@ -341,7 +446,9 @@ fn wifi_gen_from_rank(rank: u8, freq_mhz: i32) -> String {
         }
         4 => "Wi-Fi 4".to_string(),
         3 => {
-            if freq_mhz >= 5000 {
+            if (5925..=7125).contains(&freq_mhz) {
+                "Wi-Fi 6E".to_string()
+            } else if freq_mhz >= 5000 {
                 "Wi-Fi 2".to_string()
             } else {
                 "Wi-Fi 3".to_string()
@@ -409,7 +516,8 @@ fn detect_iw_scan_gen_rank(trimmed: &str) -> u8 {
         || low.starts_with("uhr mac capabilities")
         || low.starts_with("uhr phy capabilities")
         || low.starts_with("elr capabilities")
-        || low.starts_with("npca")
+        || low.starts_with("npca:")
+        || low.starts_with("npca ")
     {
         8
     } else if low.starts_with("eht capabilities")
@@ -476,6 +584,9 @@ fn resolve_legacy_rank(gen_rank: u8, saw_ofdm: bool, saw_dsss: bool, freq_mhz: i
     if gen_rank > 0 {
         return gen_rank;
     }
+    if (5925..=7125).contains(&freq_mhz) {
+        return 6;
+    }
     if freq_mhz >= 5000 && (saw_ofdm || saw_dsss) {
         2
     } else if saw_ofdm {
@@ -485,6 +596,37 @@ fn resolve_legacy_rank(gen_rank: u8, saw_ofdm: bool, saw_dsss: bool, freq_mhz: i
     } else {
         0
     }
+}
+
+fn is_hidden_iw_ssid(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty() || trimmed.replace("\\x00", "").trim().is_empty()
+}
+
+fn extract_inline_freq_signal(trimmed: &str) -> (Option<i32>, Option<f64>) {
+    let mut freq = None;
+    let mut sig = None;
+    if let Some(pos) = trimmed.find("freq:") {
+        let rest = &trimmed[pos + 5..];
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Ok(f) = tok.parse::<f64>() {
+                if f.is_finite() && (2000.0..=10_000.0).contains(&f) {
+                    freq = Some(f.round() as i32);
+                }
+            }
+        }
+    }
+    if let Some(pos) = trimmed.find("signal:") {
+        let rest = &trimmed[pos + 7..];
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Ok(s) = tok.parse::<f64>() {
+                if s.is_finite() && (-120.0..=0.0).contains(&s) {
+                    sig = Some(s);
+                }
+            }
+        }
+    }
+    (freq, sig)
 }
 
 fn extract_link_bssid(trimmed: &str) -> Option<String> {
@@ -584,15 +726,24 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("freq:") {
             if let Ok(freq) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
-                s.freq_mhz = freq.round() as i32;
+                if freq.is_finite() && (2000.0..=10_000.0).contains(&freq) {
+                    s.freq_mhz = freq.round() as i32;
+                }
             }
         } else if let Some(v) = trimmed.strip_prefix("signal:") {
             if let Ok(sig) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
-                s.rssi = sig;
-                has_rssi = true;
+                if sig.is_finite() && (-120.0..=0.0).contains(&sig) {
+                    s.rssi = sig;
+                    has_rssi = true;
+                }
             }
         } else if let Some(v) = trimmed.strip_prefix("SSID:") {
-            s.ssid = sanitize_untrusted_text(v, 64);
+            let clean = sanitize_untrusted_text(v, 64);
+            s.ssid = if is_hidden_iw_ssid(&clean) {
+                String::new()
+            } else {
+                clean
+            };
         } else if let Some(v) = trimmed.strip_prefix("DS Parameter set: channel") {
             if let Ok(ch) = v.trim().split_whitespace().next().unwrap_or("").parse::<i32>() {
                 s.channel = ch;
@@ -627,7 +778,7 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
 /// Parses output from `iw dev <iface> link`, supporting legacy single-link (Wi-Fi 1-6E)
 /// and Wi-Fi 7/8 (802.11be/bn) MLO multi-link associations across 2.4/5/6 GHz.
 pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalSample>, String> {
-    if raw.contains("Not connected.") {
+    if raw.trim_start().starts_with("Not connected.") {
         return Err("interface not connected to an AP".to_string());
     }
     let node = if source_node.is_empty() {
@@ -653,6 +804,7 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
     let mut single = LinkAccum::default();
     let mut mlo_links: Vec<LinkAccum> = Vec::new();
     let mut cur_mlo: Option<LinkAccum> = None;
+    let mut skip_mlo = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -669,7 +821,12 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
         } else if trimmed.starts_with("MLD addr:") {
             is_mld = true;
         } else if let Some(v) = trimmed.strip_prefix("SSID:") {
-            root_ssid = sanitize_untrusted_text(v, 64);
+            let clean = sanitize_untrusted_text(v, 64);
+            root_ssid = if is_hidden_iw_ssid(&clean) {
+                String::new()
+            } else {
+                clean
+            };
         } else if let Some(mac) = extract_link_bssid(trimmed) {
             if let Some(prev) = cur_mlo.take() {
                 if mlo_links.len() < MAX_MLO_LINKS {
@@ -677,21 +834,41 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
                 }
             }
             if mlo_links.len() < MAX_MLO_LINKS {
-                cur_mlo = Some(LinkAccum {
+                let mut acc = LinkAccum {
                     bssid: mac,
                     ..Default::default()
-                });
+                };
+                let (inline_freq, inline_sig) = extract_inline_freq_signal(trimmed);
+                if let Some(f) = inline_freq {
+                    acc.freq_mhz = f;
+                }
+                if let Some(s) = inline_sig {
+                    acc.rssi = s;
+                    acc.has_rssi = true;
+                }
+                cur_mlo = Some(acc);
+                skip_mlo = false;
+            } else {
+                cur_mlo = None;
+                skip_mlo = true;
             }
         } else {
+            if skip_mlo {
+                continue;
+            }
             let target = cur_mlo.as_mut().unwrap_or(&mut single);
             if let Some(v) = trimmed.strip_prefix("freq:") {
                 if let Ok(f) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
-                    target.freq_mhz = f.round() as i32;
+                    if f.is_finite() && (2000.0..=10_000.0).contains(&f) {
+                        target.freq_mhz = f.round() as i32;
+                    }
                 }
             } else if let Some(v) = trimmed.strip_prefix("signal:") {
                 if let Ok(sig) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
-                    target.rssi = sig;
-                    target.has_rssi = true;
+                    if sig.is_finite() && (-120.0..=0.0).contains(&sig) {
+                        target.rssi = sig;
+                        target.has_rssi = true;
+                    }
                 }
             } else if trimmed.starts_with("tx bitrate:") || trimmed.starts_with("rx bitrate:") {
                 let r = detect_iw_bitrate_gen_rank(trimmed);
@@ -893,25 +1070,44 @@ pub fn parse_proc_wireless(raw: &str, filter_iface: &str, source_node: &str) -> 
         if iface.is_empty() {
             continue;
         }
-        if !filter_iface.is_empty() && filter_iface != "auto" && iface != filter_iface {
+        if !filter_iface.is_empty()
+            && !filter_iface.eq_ignore_ascii_case("auto")
+            && iface != filter_iface
+        {
             continue;
         }
         let fields: Vec<&str> = rhs.split_whitespace().collect();
         if fields.len() < 4 {
             continue;
         }
-        let link_val = fields[1].trim_end_matches('.').parse::<f64>().unwrap_or(0.0);
+        let mut link_val = fields[1].trim_end_matches('.').parse::<f64>().unwrap_or(0.0);
+        if !link_val.is_finite() {
+            link_val = 0.0;
+        }
         let Ok(mut level_val) = fields[2].trim_end_matches('.').parse::<f64>() else {
             continue;
         };
-        let mut noise_val = fields[3].trim_end_matches('.').parse::<f64>().unwrap_or(-95.0);
-        if level_val > 0.0 {
-            level_val -= 256.0;
+        if !level_val.is_finite() {
+            continue;
         }
-        if noise_val > 0.0 {
+        let mut noise_val = fields[3].trim_end_matches('.').parse::<f64>().unwrap_or(-95.0);
+        if !noise_val.is_finite() {
+            noise_val = -95.0;
+        }
+        // Linux WEXT encodes unsigned 8-bit dBm offsets (> 64..255) as value - 256;
+        // relative 1..64 scales map onto -95..-35 dBm. Disconnected 0 or invalid -256 are skipped.
+        if level_val > 64.0 && level_val <= 255.0 {
+            level_val -= 256.0;
+        } else if level_val > 0.0 && level_val <= 64.0 {
+            level_val = -95.0 + (level_val / 64.0) * 60.0;
+        }
+        if level_val == 0.0 || level_val < -120.0 || level_val > -5.0 {
+            continue;
+        }
+        if noise_val > 64.0 && noise_val <= 255.0 {
             noise_val -= 256.0;
         }
-        if noise_val == 0.0 {
+        if noise_val == 0.0 || noise_val < -120.0 || noise_val > -10.0 {
             noise_val = -95.0;
         }
         let quality = if link_val > 0.0 {
@@ -947,11 +1143,25 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            fallback_node
-                .rsplit_once(':')
-                .map(|(h, _)| h.to_string())
-                .filter(|h| !h.is_empty())
-                .unwrap_or_else(|| fallback_node.to_string())
+            if let Ok(sock) = fallback_node.parse::<SocketAddr>() {
+                sock.ip().to_string()
+            } else if fallback_node.parse::<IpAddr>().is_ok() {
+                fallback_node.to_string()
+            } else if let Some(rest) = fallback_node.strip_prefix('[') {
+                rest.split(']')
+                    .next()
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or(fallback_node)
+                    .to_string()
+            } else if fallback_node.matches(':').count() == 1 {
+                fallback_node
+                    .split_once(':')
+                    .map(|(h, _)| h.to_string())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| fallback_node.to_string())
+            } else {
+                fallback_node.to_string()
+            }
         });
     let node = sanitize_untrusted_text(&raw_node, 64);
     let node = if node.is_empty() {
@@ -968,7 +1178,7 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
                 if sm.bssid.is_empty()
                     || !sm.rssi.is_finite()
                     || sm.rssi < -120.0
-                    || sm.rssi > 0.0
+                    || sm.rssi >= 0.0
                 {
                     continue;
                 }
@@ -1004,11 +1214,21 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
         }
     } else if let (Some(bssid), Some(rssi)) = (j.get_str("bssid"), j.get_f64("rssi")) {
         let clean_bssid = sanitize_untrusted_text(bssid, 64).to_lowercase();
-        if clean_bssid.is_empty() || !rssi.is_finite() || rssi < -120.0 || rssi > 0.0 {
+        if clean_bssid.is_empty() || !rssi.is_finite() || rssi < -120.0 || rssi >= 0.0 {
             return None;
         }
-        let freq = j.get_i64("freq_mhz").unwrap_or(0).clamp(0, 10_000) as i32;
-        let mut ch = j.get_i64("channel").unwrap_or(0).clamp(0, 300) as i32;
+        let raw_freq = j.get_i64("freq_mhz").unwrap_or(0);
+        let freq = if (0..=10_000).contains(&raw_freq) {
+            raw_freq as i32
+        } else {
+            0
+        };
+        let raw_ch = j.get_i64("channel").unwrap_or(0);
+        let mut ch = if (0..=300).contains(&raw_ch) {
+            raw_ch as i32
+        } else {
+            0
+        };
         if ch == 0 && freq > 0 {
             ch = freq_mhz_to_channel(freq);
         }
@@ -1126,9 +1346,9 @@ pub fn run_linux_iw_loop(
     set_health(&health, false, &iface, &format!("initializing Linux Wi-Fi on {iface}"));
 
     let iw_bin = resolve_trusted_binary(TRUSTED_IW_PATHS)
-        .filter(|p| Command::new(p).arg("--version").output().is_ok());
+        .filter(|p| run_command_with_timeout(p, &["--version"], Duration::from_secs(2)).is_ok());
     let nmcli_bin = resolve_trusted_binary(TRUSTED_NMCLI_PATHS)
-        .filter(|p| Command::new(p).arg("--version").output().is_ok());
+        .filter(|p| run_command_with_timeout(p, &["--version"], Duration::from_secs(2)).is_ok());
     if iw_bin.is_none() && nmcli_bin.is_none() {
         set_health(
             &health,
@@ -1231,8 +1451,8 @@ pub fn run_linux_iw_loop(
                     } else {
                         String::new()
                     };
-                    if link_sample.wifi_gen.is_empty() {
-                        if let Some((_, cached_gen)) = meta.filter(|(_, g)| !g.is_empty()) {
+                    if let Some((_, cached_gen)) = meta.filter(|(_, g)| !g.is_empty()) {
+                        if wifi_gen_rank(cached_gen) > wifi_gen_rank(&link_sample.wifi_gen) {
                             link_sample.wifi_gen = cached_gen.clone();
                         }
                     }
@@ -1324,9 +1544,7 @@ fn active_linux_scan(
     iw_active_permitted: &mut bool,
 ) -> Result<Vec<SignalSample>, String> {
     if let Some(iw_path) = iw_bin.filter(|_| *iw_active_permitted) {
-        let out = Command::new(iw_path)
-            .args(["dev", iface, "scan"])
-            .output()
+        let out = run_command_with_timeout(iw_path, &["dev", iface, "scan"], Duration::from_secs(4))
             .map_err(|e| format!("failed to run iw: {e}"))?;
         if out.status.success() {
             let samples = parse_iw_scan(&String::from_utf8_lossy(&out.stdout), "local");
@@ -1378,15 +1596,17 @@ fn active_linux_scan(
     }
 
     Err(format!(
-        "iw/nmcli scan returned no APs on {iface} (tip: run sudo setcap cap_net_admin,cap_net_raw+eip ./wavemap)"
+        "iw/nmcli scan returned no APs on {iface} (tip: run via systemd AmbientCapabilities or sudo for active iw scanning)"
     ))
 }
 
 fn scan_iw_dump(iw_path: &str, iface: &str) -> Result<Vec<SignalSample>, String> {
-    let out = Command::new(iw_path)
-        .args(["dev", iface, "scan", "dump"])
-        .output()
-        .map_err(|e| format!("failed to run iw scan dump: {e}"))?;
+    let out = run_command_with_timeout(
+        iw_path,
+        &["dev", iface, "scan", "dump"],
+        Duration::from_secs(2),
+    )
+    .map_err(|e| format!("failed to run iw scan dump: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("iw scan dump failed on {iface}: {stderr}"));
@@ -1395,9 +1615,7 @@ fn scan_iw_dump(iw_path: &str, iface: &str) -> Result<Vec<SignalSample>, String>
 }
 
 fn poll_iw_link_samples(iw_path: &str, iface: &str) -> Result<Vec<SignalSample>, String> {
-    let out = Command::new(iw_path)
-        .args(["dev", iface, "link"])
-        .output()
+    let out = run_command_with_timeout(iw_path, &["dev", iface, "link"], Duration::from_secs(1))
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err("iw link failed".into());
@@ -1406,9 +1624,14 @@ fn poll_iw_link_samples(iw_path: &str, iface: &str) -> Result<Vec<SignalSample>,
 }
 
 fn scan_with_nmcli(nmcli_path: &str, iface: &str, rescan: bool) -> Result<Vec<SignalSample>, String> {
-    let rescan_arg = if rescan { "yes" } else { "no" };
-    let out = Command::new(nmcli_path)
-        .args([
+    let (rescan_arg, timeout) = if rescan {
+        ("yes", Duration::from_secs(8))
+    } else {
+        ("no", Duration::from_secs(3))
+    };
+    let out = run_command_with_timeout(
+        nmcli_path,
+        &[
             "-t",
             "-e",
             "no",
@@ -1421,9 +1644,10 @@ fn scan_with_nmcli(nmcli_path: &str, iface: &str, rescan: bool) -> Result<Vec<Si
             iface,
             "--rescan",
             rescan_arg,
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+        ],
+        timeout,
+    )
+    .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err("nmcli failed".into());
     }
@@ -1437,10 +1661,11 @@ pub fn run_linux_proc_loop(
     health: Arc<RwLock<SourceHealth>>,
     tx: SyncSender<SignalFrame>,
 ) {
-    let display_iface = if iface.is_empty() {
+    let trimmed_iface = iface.trim().to_string();
+    let display_iface = if trimmed_iface.is_empty() {
         "auto".to_string()
     } else {
-        iface.clone()
+        trimmed_iface.clone()
     };
     if !cfg!(target_os = "linux") {
         set_health(
@@ -1458,36 +1683,39 @@ pub fn run_linux_proc_loop(
         return;
     }
 
-    if let Err(msg) = validate_linux_wifi_interface(&iface) {
-        set_health(&health, false, &display_iface, &msg);
-        while !stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(200));
+    let valid_iface = match validate_linux_wifi_interface(&trimmed_iface) {
+        Ok(v) => v,
+        Err(msg) => {
+            set_health(&health, false, &display_iface, &msg);
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(200));
+            }
+            return;
         }
-        return;
-    }
+    };
 
     while !stop.load(Ordering::Relaxed) {
         match fs::read_to_string("/proc/net/wireless") {
             Ok(raw) => {
-                let samples = parse_proc_wireless(&raw, &iface, "local");
+                let samples = parse_proc_wireless(&raw, &valid_iface, "local");
                 if samples.is_empty() {
                     set_health(
                         &health,
                         false,
-                        &display_iface,
+                        &valid_iface,
                         "no active wireless links in /proc/net/wireless",
                     );
                 } else {
                     set_health(
                         &health,
                         true,
-                        &display_iface,
+                        &valid_iface,
                         &format!("reading {} interface(s) from /proc/net/wireless", samples.len()),
                     );
                     let _ = tx.try_send(SignalFrame {
                         timestamp_ms: now_ms(),
                         source_mode: SourceMode::LinuxProc,
-                        interface: display_iface.clone(),
+                        interface: valid_iface.clone(),
                         samples,
                     });
                 }
@@ -1496,7 +1724,7 @@ pub fn run_linux_proc_loop(
                 set_health(
                     &health,
                     false,
-                    &display_iface,
+                    &valid_iface,
                     &format!("cannot read /proc/net/wireless: {e}"),
                 );
             }
@@ -1512,14 +1740,15 @@ pub fn run_udp_csi_loop(
     health: Arc<RwLock<SourceHealth>>,
     tx: SyncSender<SignalFrame>,
 ) {
-    let bind_addr = if udp_addr.starts_with(':') {
-        format!("0.0.0.0{udp_addr}")
-    } else if udp_addr.is_empty() {
+    let trimmed = udp_addr.trim();
+    let bind_addr = if trimmed.starts_with(':') {
+        format!("0.0.0.0{trimmed}")
+    } else if trimmed.is_empty() {
         "127.0.0.1:5500".to_string()
     } else {
-        udp_addr.clone()
+        trimmed.to_string()
     };
-    let iface_label = format!("udp:{udp_addr}");
+    let iface_label = format!("udp:{bind_addr}");
 
     let socket = match UdpSocket::bind(&bind_addr) {
         Ok(s) => s,
@@ -1550,10 +1779,21 @@ pub fn run_udp_csi_loop(
 
     let mut buf = [0u8; 65535];
     let mut packets: u64 = 0;
+    let mut rate_window = Instant::now();
+    let mut rate_count: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
             Ok((n, remote)) => {
+                let now = Instant::now();
+                if now.duration_since(rate_window) >= Duration::from_secs(1) {
+                    rate_window = now;
+                    rate_count = 0;
+                }
+                rate_count += 1;
+                if rate_count > MAX_UDP_PACKETS_PER_SEC {
+                    continue;
+                }
                 let Ok(text) = std::str::from_utf8(&buf[..n]) else {
                     continue;
                 };
@@ -1733,9 +1973,9 @@ impl SimulatorController {
 
     pub fn step_and_synthesize(&self, now_ms: i64, dt: f64, fp: &Floorplan) -> SignalFrame {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.phase += dt * 4.5;
 
         if !inner.paused {
+            inner.phase += dt * 4.5;
             let base_speed = 1.25 * inner.speed_scale;
             let auto_walk = inner.auto_walk;
             let mut pause_rolls: Vec<i64> = Vec::with_capacity(inner.walkers.len());
@@ -1788,6 +2028,11 @@ impl SimulatorController {
                 w.vy = (dy / d) * base_speed;
                 w.x = clamp(w.x + (dx / d) * step, 0.3, (fp.width_m - 0.3).max(1.0));
                 w.y = clamp(w.y + (dy / d) * step, 0.3, (fp.height_m - 0.3).max(1.0));
+            }
+        } else {
+            for w in &mut inner.walkers {
+                w.vx = 0.0;
+                w.vy = 0.0;
             }
         }
 
@@ -1879,7 +2124,7 @@ impl SimulatorController {
         };
         let channels = [36, 44, 149, 6, 11, 1];
         let freqs = [5180, 5220, 5745, 2437, 2462, 2412];
-        let gens = ["Wi-Fi 8", "Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 4", "Wi-Fi 3"];
+        let gens = ["Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 4", "Wi-Fi 4", "Wi-Fi 3"];
         let phase = inner.phase;
         let walkers_snap = inner.walkers.clone();
 

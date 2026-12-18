@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os/exec"
 	"runtime"
 	"sort"
@@ -101,9 +102,10 @@ func isMacOSWiFiPort(portName, device string) bool {
 		strings.Contains(low, "wifi") ||
 		strings.Contains(low, "airport") ||
 		strings.Contains(low, "802.11") ||
+		strings.Contains(low, "wireless lan") ||
 		hasASCIIWord(low, "wlan")
 	looksWiredOrVirtual := strings.Contains(low, "ethernet") ||
-		hasASCIIWord(low, "lan") ||
+		(hasASCIIWord(low, "lan") && !strings.Contains(low, "wireless lan")) ||
 		strings.Contains(low, "thunderbolt") ||
 		strings.Contains(low, "bridge") ||
 		strings.Contains(low, "bluetooth") ||
@@ -450,12 +452,12 @@ func (m *RedactedAPMatcher) Assign(raw []RawMacAP, connHint *model.SignalSample,
 		}
 	}
 
-	if connRedacted && connHint != nil {
+	if connRedacted && connHint != nil && connHint.Channel > 0 {
 		connBand := rfmath.BandFromFreqChannel(connHint.FreqMHz, connHint.Channel)
 		bestIdx := -1
 		bestDiff := 8.0
 		for i, ap := range redacted {
-			if connHint.Channel > 0 && ap.Channel != connHint.Channel {
+			if ap.Channel != connHint.Channel {
 				continue
 			}
 			if ap.Band != "" && ap.Band != connBand {
@@ -484,6 +486,7 @@ func (m *RedactedAPMatcher) Assign(raw []RawMacAP, connHint *model.SignalSample,
 		}
 		if len(kept) == 0 {
 			delete(m.slots, gkey)
+			delete(m.nextIdx, gkey)
 		} else {
 			m.slots[gkey] = kept
 		}
@@ -591,7 +594,7 @@ func parseSystemProfilerJSONWithMatcher(raw []byte, filterIface string, sourceNo
 			if iface.Name == "" || strings.HasPrefix(iface.Name, "awdl") || strings.HasPrefix(iface.Name, "llw") {
 				continue
 			}
-			if filterIface != "" && filterIface != "auto" && iface.Name != filterIface {
+			if filterIface != "" && !strings.EqualFold(filterIface, "auto") && iface.Name != filterIface {
 				continue
 			}
 			chosenIface = iface.Name
@@ -675,13 +678,13 @@ func parseSignalNoise(raw string) (float64, float64, bool) {
 		return 0, -95, false
 	}
 	rssi, err := strconv.ParseFloat(f1[0], 64)
-	if err != nil || rssi == 0 || rssi < -110 || rssi > -5 {
+	if err != nil || math.IsNaN(rssi) || math.IsInf(rssi, 0) || rssi == 0 || rssi < -110 || rssi > -5 {
 		return 0, -95, false
 	}
 	noise := -95.0
 	f2 := strings.Fields(parts[1])
 	if len(f2) > 0 {
-		if nv, err := strconv.ParseFloat(f2[0], 64); err == nil {
+		if nv, err := strconv.ParseFloat(f2[0], 64); err == nil && !math.IsNaN(nv) && !math.IsInf(nv, 0) && nv != 0 && nv >= -120 && nv <= -10 {
 			noise = nv
 		}
 	}

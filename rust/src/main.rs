@@ -9,9 +9,35 @@ mod server;
 mod store;
 
 use std::env;
-use std::net::{TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
 
 use crate::capture::{
     detect_wireless_interfaces, is_valid_udp_addr, validate_source_wifi_interface,
@@ -37,48 +63,48 @@ fn main() {
 
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
-            "--listen" | "-listen" => {
-                if let Some(v) = args.get(i + 1) {
-                    listen_addr = v.clone();
-                    i += 1;
-                }
+        let arg = args[i].as_str();
+        let (flag, eq_val) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg, None),
+        };
+        let mut take_val = |name: &str| -> String {
+            if let Some(v) = eq_val {
+                return v.to_string();
             }
-            "--data-dir" | "-data-dir" => {
-                if let Some(v) = args.get(i + 1) {
-                    data_dir = v.clone();
-                    i += 1;
-                }
+            if let Some(v) = args.get(i + 1) {
+                i += 1;
+                v.clone()
+            } else {
+                eprintln!("flag {name} requires a value");
+                std::process::exit(2);
             }
-            "--mode" | "-mode" => {
-                if let Some(v) = args.get(i + 1) {
-                    mode_str = v.clone();
-                    i += 1;
-                }
-            }
-            "--iface" | "-iface" => {
-                if let Some(v) = args.get(i + 1) {
-                    iface = v.clone();
-                    i += 1;
-                }
-            }
-            "--udp-addr" | "-udp-addr" => {
-                if let Some(v) = args.get(i + 1) {
-                    udp_addr = v.clone();
-                    i += 1;
-                }
-            }
+        };
+        match flag {
+            "--listen" | "-listen" => listen_addr = take_val(flag),
+            "--data-dir" | "-data-dir" => data_dir = take_val(flag),
+            "--mode" | "-mode" => mode_str = take_val(flag),
+            "--iface" | "-iface" => iface = take_val(flag),
+            "--udp-addr" | "-udp-addr" => udp_addr = take_val(flag),
             "--hz" | "-hz" => {
-                if let Some(v) = args.get(i + 1) {
-                    hz = v.parse::<u64>().unwrap_or(8);
-                    i += 1;
+                let raw = take_val(flag);
+                match raw.parse::<i64>() {
+                    Ok(v) => hz = v.clamp(1, 60) as u64,
+                    Err(_) => {
+                        eprintln!("invalid --hz value '{raw}': expected integer");
+                        std::process::exit(2);
+                    }
                 }
             }
             "--help" | "-h" => {
                 print_usage();
                 return;
             }
-            _ => {}
+            other => {
+                eprintln!("unknown flag '{other}'");
+                print_usage();
+                std::process::exit(2);
+            }
         }
         i += 1;
     }
@@ -146,7 +172,17 @@ fn main() {
         env::consts::ARCH
     );
 
+    install_signal_handlers();
+    let stop_srv = srv.clone();
+    thread::spawn(move || {
+        while !SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop_srv.stop();
+    });
+
     srv.serve_listener(listener);
+    srv.stop();
 }
 
 fn resolve_mode(flag_val: &str) -> SourceMode {
@@ -177,6 +213,21 @@ fn print_usage() {
     );
 }
 
+fn parse_duration_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(ms) = s.strip_suffix("ms") {
+        let v = ms.parse::<u64>().ok()?;
+        return Some((v.div_ceil(1000)).clamp(1, 3600));
+    }
+    if let Some(m) = s.strip_suffix('m') {
+        let v = m.parse::<u64>().ok()?;
+        return Some(v.saturating_mul(60).clamp(1, 3600));
+    }
+    let clean = s.strip_suffix('s').unwrap_or(s);
+    let v = clean.parse::<u64>().ok()?;
+    Some(v.clamp(1, 3600))
+}
+
 fn run_udp_emitter(args: &[String]) {
     let mut target = "127.0.0.1:5500".to_string();
     let mut node = "node-west".to_string();
@@ -185,38 +236,64 @@ fn run_udp_emitter(args: &[String]) {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--target" | "-target" => {
-                if let Some(v) = args.get(i + 1) {
-                    target = v.clone();
-                    i += 1;
-                }
+        let arg = args[i].as_str();
+        let (flag, eq_val) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg, None),
+        };
+        let mut take_val = |name: &str| -> String {
+            if let Some(v) = eq_val {
+                return v.to_string();
             }
-            "--node" | "-node" => {
-                if let Some(v) = args.get(i + 1) {
-                    node = v.clone();
-                    i += 1;
-                }
+            if let Some(v) = args.get(i + 1) {
+                i += 1;
+                v.clone()
+            } else {
+                eprintln!("flag {name} requires a value");
+                std::process::exit(2);
             }
-            "--bssid" | "-bssid" => {
-                if let Some(v) = args.get(i + 1) {
-                    bssid = v.clone();
-                    i += 1;
-                }
-            }
+        };
+        match flag {
+            "--target" | "-target" => target = take_val(flag),
+            "--node" | "-node" => node = take_val(flag),
+            "--bssid" | "-bssid" => bssid = take_val(flag),
             "--duration" | "-duration" => {
-                if let Some(v) = args.get(i + 1) {
-                    let clean = v.trim_end_matches('s');
-                    duration_secs = clean.parse::<u64>().unwrap_or(20).clamp(1, 3600);
-                    i += 1;
+                let raw = take_val(flag);
+                match parse_duration_secs(&raw) {
+                    Some(secs) => duration_secs = secs,
+                    None => {
+                        eprintln!("invalid --duration '{raw}' (example: 20s, 30s, 2m)");
+                        std::process::exit(2);
+                    }
                 }
             }
-            _ => {}
+            "--help" | "-h" => {
+                print_usage();
+                return;
+            }
+            other => {
+                eprintln!("unknown emit-udp flag '{other}'");
+                std::process::exit(2);
+            }
         }
         i += 1;
     }
 
-    let sock = UdpSocket::bind("0.0.0.0:0").expect("bind UDP client socket");
+    let resolved: SocketAddr = match target.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+        Some(a) => a,
+        None => {
+            eprintln!("failed to resolve UDP target '{target}'");
+            std::process::exit(1);
+        }
+    };
+    let bind_local = if resolved.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = match UdpSocket::bind(bind_local) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to bind UDP client socket ({bind_local}): {e}");
+            std::process::exit(1);
+        }
+    };
     eprintln!(
         "Emitting UDP CSI/RSSI telemetry to {target} (node={node}, bssid={bssid}) for {duration_secs}s..."
     );
@@ -246,7 +323,10 @@ fn run_udp_emitter(args: &[String]) {
         pkt.insert("rssi".into(), Json::Num(round2(rssi)));
         pkt.insert("csi".into(), Json::Arr(csi));
         let payload = Json::Obj(pkt).to_json_string();
-        let _ = sock.send_to(payload.as_bytes(), &target);
+        if let Err(e) = sock.send_to(payload.as_bytes(), resolved) {
+            eprintln!("UDP send error to {target}: {e}");
+            std::process::exit(1);
+        }
         thread::sleep(Duration::from_millis(125));
     }
     println!("UDP emission complete.");

@@ -231,10 +231,9 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.phase += dt * 4.5
-
-	// 1. Advance virtual walkers.
+	// 1. Advance virtual walkers (freeze phase & effective velocity when paused).
 	if !s.paused {
+		s.phase += dt * 4.5
 		baseSpeed := 1.25 * s.speedScale // meters per second (typical indoor walk)
 		for _, w := range s.walkers {
 			var target model.Point2D
@@ -322,7 +321,8 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 
 	channels := []int{36, 44, 149, 6, 11, 1}
 	freqs := []int{5180, 5220, 5745, 2437, 2462, 2412}
-	gens := []string{"Wi-Fi 8", "Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 4", "Wi-Fi 3"}
+	// Wi-Fi 5 (802.11ac) is strictly 5 GHz-only; pair 2.4 GHz channels with Wi-Fi 4 / Wi-Fi 3.
+	gens := []string{"Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 4", "Wi-Fi 4", "Wi-Fi 3"}
 
 	samples := make([]model.SignalSample, 0, len(aps)*len(sensors))
 	for ai, ap := range aps {
@@ -359,7 +359,10 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 			totalDoppler := 0.0
 			for wi, w := range s.walkers {
 				excess := rfmath.FresnelExcessPath(ap.X, ap.Y, sensor.X, sensor.Y, w.x, w.y)
-				speed := math.Hypot(w.vx, w.vy)
+				speed := 0.0
+				if !s.paused {
+					speed = math.Hypot(w.vx, w.vy)
+				}
 				// Tight Fresnel ellipse sensitivity so only links the walker crosses react strongly.
 				spatialWeight := math.Exp(-excess / 0.26)
 				nearEnd := math.Exp(-math.Min(rfmath.Dist(ap.X, ap.Y, w.x, w.y), rfmath.Dist(sensor.X, sensor.Y, w.x, w.y)) / 0.85)

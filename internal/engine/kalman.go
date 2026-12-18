@@ -1,5 +1,7 @@
 package engine
 
+import "math"
+
 // Kalman1D is a lightweight scalar Kalman filter for smoothing noisy RSSI measurements.
 type Kalman1D struct {
 	initialized bool
@@ -28,8 +30,13 @@ func (k *Kalman1D) Update(z float64) float64 {
 	}
 	// Predict
 	k.p += k.q
+	denom := k.p + k.r
+	if denom <= 0 || math.IsNaN(denom) || math.IsInf(denom, 0) {
+		k.x = z
+		return k.x
+	}
 	// Update
-	gain := k.p / (k.p + k.r)
+	gain := k.p / denom
 	k.x += gain * (z - k.x)
 	k.p *= (1.0 - gain)
 	return k.x
@@ -62,8 +69,10 @@ func NewTracker2D(x, y float64) *Tracker2D {
 
 // Update advances the tracker with a new observed position (mx, my) after dt seconds.
 func (t *Tracker2D) Update(mx, my, dt float64) {
-	if dt <= 0.01 {
-		dt = 0.1
+	if dt < 0.05 {
+		dt = 0.05
+	} else if dt > 1.0 {
+		dt = 1.0
 	}
 	if !t.init {
 		t.X = mx
@@ -83,7 +92,8 @@ func (t *Tracker2D) Update(mx, my, dt float64) {
 	t.VX = t.VX + (t.Beta/dt)*rx
 	t.VY = t.VY + (t.Beta/dt)*ry
 
-	// Damp velocity gently so stopped targets settle cleanly.
-	t.VX *= 0.88
-	t.VY *= 0.88
+	// Frame-rate-independent velocity damping so stopped targets settle cleanly across varying Hz.
+	damp := math.Exp(-dt / 0.95)
+	t.VX *= damp
+	t.VY *= damp
 }

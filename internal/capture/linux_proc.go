@@ -3,6 +3,7 @@ package capture
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -31,7 +32,7 @@ func NewLinuxProcSource(iface string, pollInterval time.Duration) *LinuxProcSour
 		pollInterval = 100 * time.Millisecond
 	}
 	return &LinuxProcSource{
-		iface:        iface,
+		iface:        strings.TrimSpace(iface),
 		procPath:     "/proc/net/wireless",
 		pollInterval: pollInterval,
 		msg:          "initializing /proc/net/wireless reader",
@@ -40,6 +41,8 @@ func NewLinuxProcSource(iface string, pollInterval time.Duration) *LinuxProcSour
 
 func (s *LinuxProcSource) Mode() model.SourceMode { return model.SourceLinuxProc }
 func (s *LinuxProcSource) InterfaceName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.iface != "" {
 		return s.iface
 	}
@@ -66,11 +69,15 @@ func (s *LinuxProcSource) Start(ctx context.Context, out chan<- model.SignalFram
 		return nil
 	}
 
-	if _, err := ValidateLinuxWiFiInterface(s.iface); err != nil {
+	validIface, err := ValidateLinuxWiFiInterface(s.iface)
+	if err != nil {
 		s.setStatus(false, err.Error())
 		<-ctx.Done()
 		return nil
 	}
+	s.mu.Lock()
+	s.iface = validIface
+	s.mu.Unlock()
 
 	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
@@ -130,7 +137,7 @@ func ParseProcWireless(raw string, filterIface string, sourceNode string) []mode
 		if iface == "" {
 			continue
 		}
-		if filterIface != "" && filterIface != "auto" && iface != filterIface {
+		if filterIface != "" && !strings.EqualFold(filterIface, "auto") && iface != filterIface {
 			continue
 		}
 		fields := strings.Fields(line[colonIdx+1:])
@@ -139,22 +146,31 @@ func ParseProcWireless(raw string, filterIface string, sourceNode string) []mode
 		}
 		// fields: status, link, level, noise, ...
 		linkVal, _ := strconv.ParseFloat(strings.TrimSuffix(fields[1], "."), 64)
+		if math.IsNaN(linkVal) || math.IsInf(linkVal, 0) {
+			linkVal = 0
+		}
 		levelVal, err := strconv.ParseFloat(strings.TrimSuffix(fields[2], "."), 64)
-		if err != nil {
+		if err != nil || math.IsNaN(levelVal) || math.IsInf(levelVal, 0) {
 			continue
 		}
 		noiseVal, err := strconv.ParseFloat(strings.TrimSuffix(fields[3], "."), 64)
-		if err != nil {
+		if err != nil || math.IsNaN(noiseVal) || math.IsInf(noiseVal, 0) {
 			noiseVal = -95
 		}
-		// Some drivers report level as unsigned 0..255 offset by -256.
-		if levelVal > 0 {
+		// Linux WEXT encodes unsigned 8-bit dBm offsets (> 64..255) as value - 256;
+		// relative 1..64 scales map onto -95..-35 dBm. Disconnected 0 or invalid -256 are skipped.
+		if levelVal > 64 && levelVal <= 255 {
 			levelVal -= 256.0
+		} else if levelVal > 0 && levelVal <= 64 {
+			levelVal = -95.0 + (levelVal/64.0)*60.0
 		}
-		if noiseVal > 0 {
+		if levelVal == 0 || levelVal < -120 || levelVal > -5 {
+			continue
+		}
+		if noiseVal > 64 && noiseVal <= 255 {
 			noiseVal -= 256.0
 		}
-		if noiseVal == 0 {
+		if noiseVal == 0 || noiseVal < -120 || noiseVal > -10 {
 			noiseVal = -95.0
 		}
 

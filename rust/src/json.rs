@@ -308,18 +308,24 @@ impl<'a> Parser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos..self.pos + 4)
-                            .ok_or_else(|| "short unicode escape".to_string())?;
-                        if !hex.iter().all(|b| b.is_ascii_hexdigit()) {
-                            return Err("invalid unicode escape".to_string());
-                        }
-                        let hex_str = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
-                        let code = u32::from_str_radix(hex_str, 16)
-                            .map_err(|_| "invalid unicode escape".to_string())?;
-                        self.pos += 4;
-                        if let Some(c) = char::from_u32(code) {
+                        let code = self.parse_u16_hex()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired high surrogate in unicode escape".to_string());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_u16_hex()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate in unicode escape".to_string());
+                            }
+                            let combined =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let c = char::from_u32(combined)
+                                .ok_or_else(|| "invalid unicode surrogate pair".to_string())?;
+                            out.push(c);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired low surrogate in unicode escape".to_string());
+                        } else if let Some(c) = char::from_u32(code as u32) {
                             out.push(c);
                         }
                     }
@@ -345,16 +351,61 @@ impl<'a> Parser<'a> {
         Err("unterminated string".to_string())
     }
 
+    fn parse_u16_hex(&mut self) -> Result<u16, String> {
+        let hex = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "short unicode escape".to_string())?;
+        if !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid unicode escape".to_string());
+        }
+        let hex_str = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
+        let code = u16::from_str_radix(hex_str, 16)
+            .map_err(|_| "invalid unicode escape".to_string())?;
+        self.pos += 4;
+        Ok(code)
+    }
+
     fn parse_number(&mut self) -> Result<Json, String> {
+        // Strict RFC 8259 section 6 number grammar: -? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while let Some(b) = self.peek() {
-            if matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+        match self.peek() {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("leading zero in JSON number at {start}"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid number at {start}")),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("expected digit after decimal point at {start}"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("expected exponent digit at {start}"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;

@@ -29,7 +29,7 @@ const (
 	maxRequestBodyBytes = 1024 * 1024
 	maxSSESubscribers   = 32
 	cspHeaderValue      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-	workerCSPBrowserLLM = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' blob: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co https://cdn-lfs.huggingface.co https://cdn-lfs-us-1.huggingface.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'"
+	workerCSPBrowserLLM = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src blob: data: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'"
 )
 
 //go:embed web/*
@@ -54,6 +54,7 @@ type Server struct {
 	sim          *capture.SimulatorSource
 	frameCh      chan model.SignalFrame
 
+	rootCtx      context.Context
 	mu           sync.RWMutex
 	activeMode   model.SourceMode
 	activeIface  string
@@ -61,6 +62,7 @@ type Server struct {
 	activeSource capture.Source
 	sourceCancel context.CancelFunc
 	replaying    bool
+	replayID     uint64
 	replayCancel context.CancelFunc
 
 	subMu       sync.Mutex
@@ -110,6 +112,7 @@ func New(cfg Config) (*Server, error) {
 		activeMode:   cfg.InitialMode,
 		activeIface:  cfg.Interface,
 		activeUDP:    cfg.UDPAddr,
+		rootCtx:      context.Background(),
 		subscribers:  make(map[chan []byte]struct{}),
 		mux:          http.NewServeMux(),
 	}
@@ -141,9 +144,27 @@ func isLoopbackHost(host string) bool {
 	}
 	bare := strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
 	if ip := net.ParseIP(bare); ip != nil && ip.IsLoopback() {
+		// Reject IPv4-mapped IPv6 addresses (e.g. [::ffff:127.0.0.1]) for parity with Rust IpAddr::is_loopback.
+		if strings.Contains(bare, ":") && ip.To4() != nil {
+			return false
+		}
 		return true
 	}
 	return false
+}
+
+func isValidPortStr(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+		n = n*10 + int(p[i]-'0')
+	}
+	return n >= 1 && n <= 65535
 }
 
 // IsLoopbackListenAddr reports whether addr targets only loopback interfaces.
@@ -165,10 +186,20 @@ func splitHostPortDefault(authority, defaultPort string) (string, string, bool) 
 		return "", "", false
 	}
 	if host, port, err := net.SplitHostPort(a); err == nil {
+		if host == "" || !isValidPortStr(port) {
+			return "", "", false
+		}
 		return strings.ToLower(host), port, true
 	}
 	if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
-		return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(a, "["), "]")), defaultPort, true
+		inner := strings.TrimSuffix(strings.TrimPrefix(a, "["), "]")
+		if inner == "" {
+			return "", "", false
+		}
+		return strings.ToLower(inner), defaultPort, true
+	}
+	if strings.Contains(a, ":") {
+		return "", "", false
 	}
 	return strings.ToLower(a), defaultPort, true
 }
@@ -207,24 +238,30 @@ func checkSameOrigin(r *http.Request) error {
 		return errors.New("duplicate Origin header")
 	}
 	if len(originVals) == 1 {
-		if origin := strings.TrimSpace(originVals[0]); origin != "" {
-			u, err := url.Parse(origin)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-				return errors.New("invalid Origin header")
-			}
-			defPort := "80"
-			if u.Scheme == "https" {
-				defPort = "443"
-			}
-			oHost, oPort, ok1 := splitHostPortDefault(u.Host, defPort)
-			hHost, hPort, ok2 := splitHostPortDefault(r.Host, defPort)
-			if !ok1 || !ok2 {
-				return errors.New("invalid Origin or Host header")
-			}
-			sameHost := oHost == hHost || (isLoopbackHost(oHost) && isLoopbackHost(hHost))
-			if !sameHost || oPort != hPort {
-				return errors.New("cross-origin request blocked")
-			}
+		origin := strings.TrimSpace(originVals[0])
+		if origin == "" {
+			return errors.New("invalid Origin header")
+		}
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("invalid Origin header")
+		}
+		defOriginPort := "80"
+		if u.Scheme == "https" {
+			defOriginPort = "443"
+		}
+		defHostPort := "80"
+		if r.TLS != nil {
+			defHostPort = "443"
+		}
+		oHost, oPort, ok1 := splitHostPortDefault(u.Host, defOriginPort)
+		hHost, hPort, ok2 := splitHostPortDefault(r.Host, defHostPort)
+		if !ok1 || !ok2 {
+			return errors.New("invalid Origin or Host header")
+		}
+		sameHost := oHost == hHost || (isLoopbackHost(oHost) && isLoopbackHost(hHost))
+		if !sameHost || oPort != hPort {
+			return errors.New("cross-origin request blocked")
 		}
 	}
 	return nil
@@ -299,6 +336,9 @@ func isValidSourceMode(m model.SourceMode) bool {
 
 // StartBackground loops frame ingestion, capture source execution, and SSE broadcasting.
 func (s *Server) StartBackground(ctx context.Context) {
+	s.mu.Lock()
+	s.rootCtx = ctx
+	s.mu.Unlock()
 	// Frame processing worker.
 	go func() {
 		for {
@@ -553,11 +593,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
 	ch := make(chan []byte, 4)
 	s.subMu.Lock()
 	if len(s.subscribers) >= maxSSESubscribers {
@@ -574,11 +609,22 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		s.subMu.Unlock()
 	}()
 
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
 	// Send initial snapshot immediately.
 	if initData, err := json.Marshal(s.currentSnapshot()); err == nil {
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", initData)
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", initData); err != nil {
+			return
+		}
 		flusher.Flush()
 	}
+
+	s.mu.RLock()
+	rootCtx := s.rootCtx
+	s.mu.RUnlock()
 
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()
@@ -587,11 +633,17 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-rootCtx.Done():
+			return
 		case payload := <-ch:
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+				return
+			}
 			flusher.Flush()
 		case <-keepalive.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -728,7 +780,10 @@ func (s *Server) handleSwitchSource(w http.ResponseWriter, r *http.Request) {
 			}
 			resolvedIface = valid
 		}
-		_ = s.SwitchSource(context.Background(), req.Mode, resolvedIface, udpAddr)
+		s.mu.RLock()
+		parentCtx := s.rootCtx
+		s.mu.RUnlock()
+		_ = s.SwitchSource(parentCtx, req.Mode, resolvedIface, udpAddr)
 	}
 
 	writeJSON(w, http.StatusOK, s.captureStatus())
@@ -859,8 +914,10 @@ func (s *Server) handleReplayRecording(w http.ResponseWriter, r *http.Request) {
 	if s.replayCancel != nil {
 		s.replayCancel()
 	}
-	replayCtx, cancel := context.WithCancel(context.Background())
+	replayCtx, cancel := context.WithCancel(s.rootCtx)
 	s.replayCancel = cancel
+	s.replayID++
+	myReplayID := s.replayID
 	s.replaying = true
 	s.mu.Unlock()
 
@@ -869,7 +926,9 @@ func (s *Server) handleReplayRecording(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer func() {
 			s.mu.Lock()
-			s.replaying = false
+			if s.replayID == myReplayID {
+				s.replaying = false
+			}
 			s.mu.Unlock()
 		}()
 		for i, fr := range frames {
@@ -957,10 +1016,19 @@ func (s *Server) handleClearLLMWalls(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleApplyRefinedWalls(w http.ResponseWriter, r *http.Request) {
+	type rawWall struct {
+		X1         *float64 `json:"x1"`
+		Y1         *float64 `json:"y1"`
+		X2         *float64 `json:"x2"`
+		Y2         *float64 `json:"y2"`
+		Kind       string   `json:"kind"`
+		Material   string   `json:"material"`
+		Confidence float64  `json:"confidence"`
+	}
 	var req struct {
-		Source string               `json:"source"`
-		Model  string               `json:"model"`
-		Walls  []model.ProposedWall `json:"walls"`
+		Source string    `json:"source"`
+		Model  string    `json:"model"`
+		Walls  []rawWall `json:"walls"`
 	}
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -969,11 +1037,29 @@ func (s *Server) handleApplyRefinedWalls(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `expected JSON object with "walls" array`})
 		return
 	}
+	walls := make([]model.ProposedWall, 0, len(req.Walls))
+	for _, rw := range req.Walls {
+		if len(walls) >= 64 {
+			break
+		}
+		if rw.X1 == nil || rw.Y1 == nil || rw.X2 == nil || rw.Y2 == nil {
+			continue
+		}
+		walls = append(walls, model.ProposedWall{
+			X1:         *rw.X1,
+			Y1:         *rw.Y1,
+			X2:         *rw.X2,
+			Y2:         *rw.Y2,
+			Kind:       rw.Kind,
+			Material:   rw.Material,
+			Confidence: rw.Confidence,
+		})
+	}
 	source := "browser_llm"
 	if req.Source == "local_llm" {
 		source = "local_llm"
 	}
-	accepted, rejected, status := s.mapper.ApplyLLMRefinedWalls(source, req.Walls, req.Model)
+	accepted, rejected, status := s.mapper.ApplyLLMRefinedWalls(source, walls, req.Model)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"source":   source,

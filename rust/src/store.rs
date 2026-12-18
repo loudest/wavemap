@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::{self, Json};
 use crate::model::{
@@ -43,12 +43,25 @@ const MAX_RECORDING_PREFIX_LEN: usize = 48;
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0x0100;
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const UNIX_O_NOFOLLOW: i32 = 0x0001_0000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0000_8000;
 
 #[cfg(all(
     target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "arm"))
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0x0002_0000;
 
@@ -152,13 +165,42 @@ fn create_exclusive_private_file(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!("data directory is not a real directory: {}", path.display()));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|err| format!("create data dir: {err}"))?;
+        }
+        Err(e) => return Err(format!("inspect data dir: {e}")),
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("inspect data dir: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!("data directory is not a real directory: {}", path.display()));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod data dir: {e}"))
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!("data directory is not a real directory: {}", path.display()));
+        }
+    } else {
+        fs::create_dir_all(path).map_err(|e| format!("create data dir: {e}"))?;
+    }
+    Ok(())
+}
 
 fn is_safe_recording_filename(name: &str) -> bool {
     if name.is_empty() || name.len() > 128 || !name.ends_with(".jsonl") {
@@ -193,9 +235,8 @@ impl Store {
             PathBuf::from(data_dir)
         };
         let record_dir = base.join("recordings");
-        fs::create_dir_all(&record_dir).map_err(|e| format!("create data dir: {e}"))?;
-        set_mode(&base, 0o700);
-        set_mode(&record_dir, 0o700);
+        ensure_private_dir(&base)?;
+        ensure_private_dir(&record_dir)?;
         Ok(Self {
             data_dir: base,
             record_dir,
@@ -239,6 +280,7 @@ impl Store {
         let parsed = json::parse(&raw)
             .ok()
             .and_then(|j| Floorplan::from_json(&j))
+            .filter(|fp| fp.width_m > 0.0 && fp.height_m > 0.0)
             .unwrap_or_else(|| preset_floorplan("room"));
         Ok(parsed)
     }
@@ -249,11 +291,15 @@ impl Store {
         copy.updated_at_ms = now_ms();
         let data = copy.to_json().to_json_pretty();
         let pid = std::process::id();
+        let ts_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let mut tmp_path = None;
         let mut tmp_file = None;
-        for _ in 0..16 {
+        for _ in 0..32 {
             let n = self.seq.fetch_add(1, Ordering::Relaxed);
-            let candidate = self.data_dir.join(format!("floorplan-{pid}-{n}.tmp"));
+            let candidate = self.data_dir.join(format!("floorplan-{pid}-{ts_ns}-{n}.tmp"));
             match create_exclusive_private_file(&candidate) {
                 Ok(f) => {
                     tmp_path = Some(candidate);
@@ -267,7 +313,11 @@ impl Store {
         let (Some(tmp), Some(mut f)) = (tmp_path, tmp_file) else {
             return Err("failed to create temporary floorplan file".to_string());
         };
-        if let Err(e) = f.write_all(data.as_bytes()).and_then(|_| f.flush()) {
+        if let Err(e) = f
+            .write_all(data.as_bytes())
+            .and_then(|_| f.flush())
+            .and_then(|_| f.sync_all())
+        {
             drop(f);
             let _ = fs::remove_file(&tmp);
             return Err(e.to_string());
@@ -345,6 +395,10 @@ impl Store {
         if let Some(ref mut f) = st.file {
             if writeln!(f, "{line}").is_ok() {
                 st.bytes_written = st.bytes_written.saturating_add(add_bytes);
+            } else {
+                st.file = None;
+                st.name.clear();
+                st.bytes_written = 0;
             }
         }
     }
@@ -419,7 +473,7 @@ impl Store {
                         }
                     }
                 }
-                Err(_) => break,
+                Err(_) => return Err("failed to read recording".to_string()),
             }
         }
         Ok(frames)

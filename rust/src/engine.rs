@@ -42,7 +42,12 @@ impl Kalman1D {
             return self.x;
         }
         self.p += self.q;
-        let gain = self.p / (self.p + self.r);
+        let denom = self.p + self.r;
+        if denom <= 0.0 || !denom.is_finite() {
+            self.x = z;
+            return self.x;
+        }
+        let gain = self.p / denom;
         self.x += gain * (z - self.x);
         self.p *= 1.0 - gain;
         self.x
@@ -70,18 +75,17 @@ impl Tracker2D {
         }
     }
 
-    fn update(&mut self, mx: f64, my: f64, mut dt: f64) {
-        if dt <= 0.01 {
-            dt = 0.1;
-        }
+    fn update(&mut self, mx: f64, my: f64, dt: f64) {
+        let dt = clamp(dt, 0.05, 1.0);
         let px = self.x + self.vx * dt;
         let py = self.y + self.vy * dt;
         let rx = mx - px;
         let ry = my - py;
         self.x = px + self.alpha * rx;
         self.y = py + self.alpha * ry;
-        self.vx = (self.vx + (self.beta / dt) * rx) * 0.88;
-        self.vy = (self.vy + (self.beta / dt) * ry) * 0.88;
+        let damp = (-dt / 0.95).exp();
+        self.vx = (self.vx + (self.beta / dt) * rx) * damp;
+        self.vy = (self.vy + (self.beta / dt) * ry) * damp;
     }
 }
 
@@ -238,10 +242,10 @@ fn sanitize_floorplan(fp: &mut Floorplan) {
         if r.name.is_empty() {
             r.name = "Room".to_string();
         }
-        r.x = clamp(r.x, 0.0, w_lim);
-        r.y = clamp(r.y, 0.0, h_lim);
-        r.w = clamp(r.w, 0.1, w_lim);
-        r.h = clamp(r.h, 0.1, h_lim);
+        r.x = clamp(r.x, 0.0, (w_lim - 0.1).max(0.0));
+        r.y = clamp(r.y, 0.0, (h_lim - 0.1).max(0.0));
+        r.w = clamp(r.w, 0.1, (w_lim - r.x).max(0.1));
+        r.h = clamp(r.h, 0.1, (h_lim - r.y).max(0.1));
         r.color = sanitize_hex_color(&r.color, "#06b6d4");
         true
     });
@@ -745,34 +749,46 @@ impl Mapper {
                 continue;
             }
 
-            // Anti-hallucination guardrail: reject segments slicing straight through heavily walked space.
+            // Anti-hallucination guardrail: reject segments slicing straight through walked space or doorways.
             if cols > 0 && rows > 0 && inner.walk_grid.values.len() == cols * rows {
                 let cell_w = width / cols as f64;
                 let cell_h = height / rows as f64;
-                let samples = ((seg_len * 0.70) / 0.25).ceil().max(5.0) as usize;
+                let samples = ((seg_len * 0.90) / 0.25).ceil().max(6.0) as usize;
                 let mut walked_hits = 0usize;
+                let mut consec_walked = 0usize;
+                let mut max_consec_walked = 0usize;
                 for s in 0..=samples {
-                    let t = 0.15 + 0.70 * (s as f64 / samples as f64);
+                    let t = 0.05 + 0.90 * (s as f64 / samples as f64);
                     let px = x1 + (x2 - x1) * t;
                     let py = y1 + (y2 - y1) * t;
                     let c = ((px / cell_w).floor() as isize).clamp(0, cols as isize - 1) as usize;
                     let r = ((py / cell_h).floor() as isize).clamp(0, rows as isize - 1) as usize;
-                    if inner.walk_grid.values[r * cols + c] >= 0.45 {
+                    let wv = inner.walk_grid.values[r * cols + c];
+                    if wv >= 0.45 {
                         walked_hits += 1;
                     }
+                    if wv >= 0.35 {
+                        consec_walked += 1;
+                        if consec_walked > max_consec_walked {
+                            max_consec_walked = consec_walked;
+                        }
+                    } else {
+                        consec_walked = 0;
+                    }
                 }
-                if walked_hits as f64 / (samples + 1) as f64 >= 0.35 {
+                if walked_hits as f64 / (samples + 1) as f64 >= 0.35 || max_consec_walked >= 3 {
                     rejected += 1;
                     continue;
                 }
             }
 
-            let kind = match pw.kind.as_str() {
-                "boundary" | "partition" | "attenuation" => pw.kind.clone(),
+            let kind_norm = pw.kind.trim().to_ascii_lowercase();
+            let kind = match kind_norm.as_str() {
+                "boundary" | "partition" | "attenuation" => kind_norm,
                 _ => "partition".to_string(),
             };
             let material = sanitize_wall_material(&pw.material);
-            let conf = if pw.confidence.is_finite() {
+            let conf = if pw.confidence.is_finite() && pw.confidence > 0.0 {
                 round2(clamp(pw.confidence, 0.25, 0.98))
             } else {
                 0.78
@@ -956,11 +972,13 @@ impl Mapper {
             signals.insert(bssid.clone(), avg);
             total += avg;
         }
+        let cx = clamp(x, 0.0, inner.floorplan.width_m);
+        let cy = clamp(y, 0.0, inner.floorplan.height_m);
         let fp = Fingerprint {
             id: format!("fp-{}", now_ms()),
             label: crate::capture::sanitize_untrusted_text(label, 64),
-            x: round2(clamp(x, 0.0, inner.floorplan.width_m)),
-            y: round2(clamp(y, 0.0, inner.floorplan.height_m)),
+            x: round2(cx),
+            y: round2(cy),
             mean_rssi: round1(total / signals.len() as f64),
             sample_size: signals.len(),
             signals,
@@ -973,7 +991,7 @@ impl Mapper {
         inner.floorplan.updated_at_ms = now;
         inner.rebuild_static_grids();
         inner.refine_locked_mesh_from_fingerprints();
-        let room_name = find_room(x, y, &inner.floorplan.rooms)
+        let room_name = find_room(cx, cy, &inner.floorplan.rooms)
             .map(|r| r.name.clone())
             .unwrap_or_else(|| "Floorplan".into());
         inner.push_event(
@@ -981,7 +999,7 @@ impl Mapper {
             &room_name,
             &format!(
                 "Recorded RF survey point at ({:.1}m, {:.1}m): {:.1} dBm across {} APs",
-                x, y, fp.mean_rssi, fp.sample_size
+                cx, cy, fp.mean_rssi, fp.sample_size
             ),
             0.0,
         );
@@ -991,6 +1009,8 @@ impl Mapper {
     pub fn capture_simulated_fingerprint_at(&self, x: f64, y: f64, label: &str) -> Fingerprint {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
+        let cx = clamp(x, 0.0, inner.floorplan.width_m);
+        let cy = clamp(y, 0.0, inner.floorplan.height_m);
         let mut signals = BTreeMap::new();
         let mut sum = 0.0;
         let path_loss = inner.floorplan.calibration.path_loss_exponent.max(1.5);
@@ -1003,8 +1023,8 @@ impl Mapper {
             } else {
                 inner.floorplan.calibration.default_tx_power_1m
             };
-            let d = dist(a.x, a.y, x, y);
-            let wall_loss = wall_attenuation_along_ray(a.x, a.y, x, y, &inner.floorplan.walls);
+            let d = dist(a.x, a.y, cx, cy);
+            let wall_loss = wall_attenuation_along_ray(a.x, a.y, cx, cy, &inner.floorplan.walls);
             let rssi = round1(predict_rssi(tx, path_loss, d, wall_loss));
             let key = if a.bssid.is_empty() {
                 a.id.clone()
@@ -1022,8 +1042,8 @@ impl Mapper {
         let fp = Fingerprint {
             id: format!("fp-{}", now_ms()),
             label: crate::capture::sanitize_untrusted_text(label, 64),
-            x: round2(clamp(x, 0.0, inner.floorplan.width_m)),
-            y: round2(clamp(y, 0.0, inner.floorplan.height_m)),
+            x: round2(cx),
+            y: round2(cy),
             mean_rssi,
             sample_size: signals.len(),
             signals,
@@ -1036,13 +1056,13 @@ impl Mapper {
         inner.floorplan.updated_at_ms = now;
         inner.rebuild_static_grids();
         inner.refine_locked_mesh_from_fingerprints();
-        let room_name = find_room(x, y, &inner.floorplan.rooms)
+        let room_name = find_room(cx, cy, &inner.floorplan.rooms)
             .map(|r| r.name.clone())
             .unwrap_or_else(|| "Floorplan".into());
         inner.push_event(
             "info",
             &room_name,
-            &format!("Surveyed ({:.1}m, {:.1}m): mean {:.1} dBm", x, y, mean_rssi),
+            &format!("Surveyed ({:.1}m, {:.1}m): mean {:.1} dBm", cx, cy, mean_rssi),
             0.0,
         );
         fp
@@ -1205,44 +1225,48 @@ impl Mapper {
             }
             st.std_dev = compute_std_dev(&st.window);
 
-            if !sm.csi.is_empty() {
-                if st.baseline_csi.len() != sm.csi.len() {
-                    st.baseline_csi = sm.csi.clone();
+            let clean_csi: Vec<f64> = sm
+                .csi
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .collect();
+            if !clean_csi.is_empty() {
+                if st.baseline_csi.len() != clean_csi.len() {
+                    st.baseline_csi = clean_csi.clone();
                 }
                 let mut sq_diff = 0.0;
                 let mut base_sq = 0.0;
                 let mut frame_diff = 0.0;
-                for (i, &amp) in sm.csi.iter().enumerate() {
+                for (i, &amp) in clean_csi.iter().enumerate() {
                     let d = amp - st.baseline_csi[i];
                     sq_diff += d * d;
                     base_sq += st.baseline_csi[i] * st.baseline_csi[i] + 1.0;
-                    if st.last_csi.len() == sm.csi.len() {
+                    if st.last_csi.len() == clean_csi.len() {
                         let fd = amp - st.last_csi[i];
                         frame_diff += fd * fd;
                     }
                 }
                 let rel_dev = (sq_diff / base_sq).sqrt();
                 let rel_step = (frame_diff / base_sq).sqrt();
-                let csi_e = clamp((rel_dev - 0.025) * 2.1 + (rel_step - 0.02) * 1.8, 0.0, 1.0);
-                st.last_csi = sm.csi.clone();
+                let csi_e = clamp(
+                    (rel_dev - 0.025).max(0.0) * 2.1 + (rel_step - 0.02).max(0.0) * 1.8,
+                    0.0,
+                    1.0,
+                );
+                st.last_csi = clean_csi.clone();
                 st.csi_energy = 0.55 * st.csi_energy + 0.45 * csi_e;
-
-                if !calibrating && st.motion_score < 0.16 {
-                    for (i, &amp) in sm.csi.iter().enumerate() {
-                        st.baseline_csi[i] = (1.0 - alpha) * st.baseline_csi[i] + alpha * amp;
-                    }
-                }
 
                 if st.csi_energy >= best_csi_energy {
                     best_csi_energy = st.csi_energy;
-                    best_csi_spectrum = sm.csi.clone();
+                    best_csi_spectrum = clean_csi.clone();
                 }
             } else {
                 st.csi_energy *= 0.85;
             }
 
             st.delta_db = (st.filtered_rssi - st.baseline_rssi).abs();
-            let raw_motion = if sm.csi.is_empty() && st.csi_energy < 0.01 {
+            let raw_motion = if clean_csi.is_empty() && st.csi_energy < 0.01 {
                 if is_macos_wifi {
                     // MacOS CoreWLAN (Apple Silicon M1+ / Intel) reports firmware-smoothed
                     // 1 dBm integer RSSI where walking often produces 1-3 dB shifts instead of
@@ -1302,13 +1326,26 @@ impl Mapper {
             };
             st.motion_score = 0.45 * st.motion_score + 0.55 * raw_motion;
 
-            // Asymmetric calm baseline recovery: recover upward when human body leaves beam.
+            // Update calm baselines AFTER computing current frame's motion_score.
+            // Also recover slowly on prolonged stationary RSSI shifts (std_dev < 0.15 across full window)
+            // so permanent environmental changes (e.g. closing a door) do not freeze the room active forever.
             let upward_std_max = if is_macos_wifi { 0.55 } else { 1.3 };
             if !calibrating {
                 if st.filtered_rssi > st.baseline_rssi + 0.6 && st.std_dev < upward_std_max {
-                    st.baseline_rssi = 0.88 * st.baseline_rssi + 0.12 * st.filtered_rssi;
+                    st.baseline_rssi = 0.94 * st.baseline_rssi + 0.06 * st.filtered_rssi;
                 } else if st.motion_score < baseline_freeze && st.std_dev < 0.9 {
                     st.baseline_rssi = (1.0 - alpha) * st.baseline_rssi + alpha * st.filtered_rssi;
+                } else if st.window.len() >= 16 && st.std_dev < 0.15 {
+                    let slow = alpha * 0.5;
+                    st.baseline_rssi = (1.0 - slow) * st.baseline_rssi + slow * st.filtered_rssi;
+                }
+                if !clean_csi.is_empty()
+                    && st.motion_score < baseline_freeze
+                    && st.baseline_csi.len() == clean_csi.len()
+                {
+                    for (i, &amp) in clean_csi.iter().enumerate() {
+                        st.baseline_csi[i] = (1.0 - alpha) * st.baseline_csi[i] + alpha * amp;
+                    }
                 }
             }
 
@@ -1318,21 +1355,29 @@ impl Mapper {
             {
                 *inner.cal_sums.entry(key.clone()).or_insert(0.0) += sm.rssi;
                 *inner.cal_counts.entry(key.clone()).or_insert(0) += 1;
-                if !sm.csi.is_empty()
+                if !clean_csi.is_empty()
                     && (inner.cal_csi_sums.contains_key(&key)
                         || inner.cal_csi_sums.len() < MAX_TRACKED_SIGNALS)
                 {
-                    let entry = inner
-                        .cal_csi_sums
-                        .entry(key.clone())
-                        .or_insert_with(|| vec![0.0; sm.csi.len()]);
-                    if entry.len() != sm.csi.len() {
-                        *entry = vec![0.0; sm.csi.len()];
+                    let mut reset_cnt = false;
+                    {
+                        let entry = inner
+                            .cal_csi_sums
+                            .entry(key.clone())
+                            .or_insert_with(|| vec![0.0; clean_csi.len()]);
+                        if entry.len() != clean_csi.len() {
+                            *entry = vec![0.0; clean_csi.len()];
+                            reset_cnt = true;
+                        }
+                        for (i, &amp) in clean_csi.iter().enumerate() {
+                            entry[i] += amp;
+                        }
                     }
-                    for (i, &amp) in sm.csi.iter().enumerate() {
-                        entry[i] += amp;
+                    if reset_cnt {
+                        inner.cal_csi_counts.insert(key, 1);
+                    } else {
+                        *inner.cal_csi_counts.entry(key).or_insert(0) += 1;
                     }
-                    *inner.cal_csi_counts.entry(key).or_insert(0) += 1;
                 }
             }
         }
@@ -2036,6 +2081,16 @@ impl MapperInner {
                 format!("Mesh-{}", cur_lk.slot_rank)
             };
 
+            let node_conf = if ap_anchors.contains_key(&cur_lk.bssid) {
+                0.95
+            } else if self.estimate_ap_from_fingerprints(&cur_lk.bssid).is_some() {
+                0.78
+            } else if cur_lk.is_primary {
+                0.28
+            } else {
+                0.22
+            };
+
             nodes.push(MeshNode {
                 id: cur_lk.id.clone(),
                 bssid: cur_lk.bssid.clone(),
@@ -2052,7 +2107,7 @@ impl MapperInner {
                 channel: st.channel,
                 band: band.to_string(),
                 wifi_gen: st.wifi_gen.clone(),
-                confidence: if cur_lk.is_primary { 0.96 } else { 0.84 },
+                confidence: node_conf,
             });
         }
 
@@ -2396,15 +2451,8 @@ impl MapperInner {
             let len_sq = dx * dx + dy * dy;
 
             // Shift focus gently along the beam using signed RSSI deviation when available.
-            let bssid_hint = active_lk
-                .key
-                .strip_prefix("mesh-sense|")
-                .or_else(|| active_lk.key.split_once('|').map(|(_, b)| b))
-                .unwrap_or("");
             let signed_delta = self
-                .signals
-                .values()
-                .find(|st| st.key == active_lk.key || (!bssid_hint.is_empty() && st.bssid == bssid_hint))
+                .find_signal_for_link(&active_lk.key)
                 .map(|st| st.filtered_rssi - st.baseline_rssi)
                 .unwrap_or(0.0);
             let t_focus = clamp(0.5 + signed_delta * 0.04, 0.24, 0.76);
@@ -2905,7 +2953,9 @@ impl MapperInner {
             for tg in &self.targets {
                 if point_in_room(tg.tracker.x, tg.tracker.y, r) {
                     t_count += 1;
-                    max_motion = max_motion.max(tg.confidence);
+                    if tg.method == "rti" && tg.missed == 0 {
+                        max_motion = max_motion.max(tg.confidence);
+                    }
                 }
             }
 
@@ -3301,8 +3351,10 @@ impl MapperInner {
             self.walk_samples += 1;
         }
 
-        // 4. Static excess RF link attenuation (baseline RSSI vs band-calibrated free-space loss).
+        // 4. Static excess RF link attenuation (calibrated/pinned anchors only, avoiding circular
+        //    artifacts from clamped synthetic golden-angle auto-mesh placements).
         let default_tx = self.floorplan.calibration.default_tx_power_1m;
+        let ap_anchors = self.index_ap_anchors();
         let mut frame_atten = vec![0.0_f64; cols * rows];
         for lk in links {
             if lk.kind == "backhaul" || (lk.z1 - lk.z2).abs() >= 1.8 {
@@ -3315,8 +3367,15 @@ impl MapperInner {
             let Some(st) = self.find_signal_for_link(&lk.key) else {
                 continue;
             };
-            let tx = band_tx_power_1m(default_tx, st.freq_mhz, st.channel);
-            let free_space = predict_rssi(tx, 2.2, d, 0.0);
+            let pinned_ap = ap_anchors.get(&st.bssid);
+            if pinned_ap.is_none() && self.estimate_ap_from_fingerprints(&st.bssid).is_none() {
+                continue;
+            }
+            let tx = match pinned_ap {
+                Some(ap) if ap.tx_power_1m != 0.0 => ap.tx_power_1m,
+                _ => band_tx_power_1m(default_tx, st.freq_mhz, st.channel),
+            };
+            let free_space = predict_rssi(tx, 2.0, d, 0.0);
             let excess = free_space - st.baseline_rssi;
             if excess <= 6.0 {
                 continue;
@@ -4112,27 +4171,38 @@ fn wall_walked_through(
 }
 
 fn wall_overlaps_any(w: &InferredWall, others: &[InferredWall], perp_tol: f64) -> bool {
-    let horiz = (w.y1 - w.y2).abs() <= (w.x1 - w.x2).abs();
-    let (wc, ws, we) = if horiz {
-        (w.y1, w.x1.min(w.x2), w.x1.max(w.x2))
-    } else {
-        (w.x1, w.y1.min(w.y2), w.y1.max(w.y2))
-    };
+    let wdx = w.x2 - w.x1;
+    let wdy = w.y2 - w.y1;
+    let wlen = wdx.hypot(wdy);
+    if wlen < 1e-6 {
+        return false;
+    }
+    let ux = wdx / wlen;
+    let uy = wdy / wlen;
     for o in others {
-        let oh = (o.y1 - o.y2).abs() <= (o.x1 - o.x2).abs();
-        if oh != horiz {
+        let odx = o.x2 - o.x1;
+        let ody = o.y2 - o.y1;
+        let olen = odx.hypot(ody);
+        if olen < 1e-6 {
             continue;
         }
-        let (oc, os, oe) = if oh {
-            (o.y1, o.x1.min(o.x2), o.x1.max(o.x2))
-        } else {
-            (o.x1, o.y1.min(o.y2), o.y1.max(o.y2))
-        };
-        if (wc - oc).abs() > perp_tol {
+        let cos_angle = ((ux * odx + uy * ody) / olen).abs();
+        if cos_angle < 0.92 {
             continue;
         }
-        let ov = we.min(oe) - ws.max(os);
-        let min_len = (we - ws).min(oe - os).max(0.1);
+        // Perpendicular distance of segment o endpoints to segment w's supporting line.
+        let perp1 = ((o.x1 - w.x1) * (-uy) + (o.y1 - w.y1) * ux).abs();
+        let perp2 = ((o.x2 - w.x1) * (-uy) + (o.y2 - w.y1) * ux).abs();
+        if perp1.max(perp2) > perp_tol {
+            continue;
+        }
+        // 1D overlap along segment w's unit direction.
+        let p1 = (o.x1 - w.x1) * ux + (o.y1 - w.y1) * uy;
+        let p2 = (o.x2 - w.x1) * ux + (o.y2 - w.y1) * uy;
+        let os = p1.min(p2);
+        let oe = p1.max(p2);
+        let ov = wlen.min(oe) - 0.0_f64.max(os);
+        let min_len = wlen.min(olen).max(0.1);
         if ov >= 0.45 * min_len {
             return true;
         }
@@ -4579,7 +4649,7 @@ mod tests {
                         channel: 6,
                         freq_mhz: 2437,
                         wifi_gen: "Wi-Fi 4".into(),
-                        rssi: -39.0 + jitter,
+                        rssi: -37.5 + jitter,
                         noise: -92.0,
                         link_quality: 0.9,
                         csi: Vec::new(),
@@ -4607,7 +4677,7 @@ mod tests {
         assert_eq!(calm.mesh_nodes[0].wifi_gen, "Wi-Fi 4");
         assert_eq!(calm.mesh_nodes[1].band, "5GHz");
         assert_eq!(calm.mesh_nodes[1].wifi_gen, "Wi-Fi 7");
-        // Band-aware Friis calibration: -39 dBm on 2.4 GHz (tx=-33) matches -44 dBm on 5 GHz (tx=-38).
+        // Band-aware Friis calibration: -37.5 dBm on 2.4 GHz (2437 MHz, +6.55 dB vs 5180 MHz) matches -44 dBm on 5 GHz.
         assert!(
             (calm.mesh_nodes[0].est_distance_m - calm.mesh_nodes[1].est_distance_m).abs() <= 0.2,
             "2.4GHz and 5GHz Friis-calibrated distances should match: {} vs {}",
@@ -4629,7 +4699,7 @@ mod tests {
                     channel: 6,
                     freq_mhz: 2437,
                     wifi_gen: "Wi-Fi 4".into(),
-                    rssi: -39.0 + dip,
+                    rssi: -37.5 + dip,
                     noise: -92.0,
                     link_quality: 0.85,
                     csi: Vec::new(),

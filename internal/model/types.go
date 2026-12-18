@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // SourceMode identifies the active Wi-Fi data capture backend.
 type SourceMode string
@@ -89,7 +92,7 @@ const (
 
 // IsAllowedBrowserLLMModel validates a Browser 3B WebLLM model ID against the supported allowlist.
 func IsAllowedBrowserLLMModel(m string) bool {
-	switch m {
+	switch strings.TrimSpace(m) {
 	case "Qwen2.5-3B-Instruct-q4f16_1-MLC",
 		"Llama-3.2-3B-Instruct-q4f16_1-MLC",
 		"Qwen2.5-1.5B-Instruct-q4f16_1-MLC":
@@ -271,8 +274,8 @@ type RoomStatus struct {
 	State         string    `json:"state"`        // "calm", "subtle", "active"
 	Occupied      bool      `json:"occupied"`
 	TargetCount   int       `json:"target_count"`
-	MeanSignalDBm float64   `json:"mean_signal_dbm"`
-	LastMotionAt  time.Time `json:"last_motion_at,omitempty"`
+	MeanSignalDBm float64    `json:"mean_signal_dbm"`
+	LastMotionAt  *time.Time `json:"last_motion_at,omitempty"`
 }
 
 // MotionEvent records a notable movement or zone transition event.

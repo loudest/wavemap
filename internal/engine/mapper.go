@@ -271,10 +271,10 @@ func sanitizeFloorplan(fp *model.Floorplan) {
 		if r.Name == "" {
 			r.Name = "Room"
 		}
-		r.X = rfmath.Clamp(r.X, 0, wLim)
-		r.Y = rfmath.Clamp(r.Y, 0, hLim)
-		r.W = rfmath.Clamp(r.W, 0.1, wLim)
-		r.H = rfmath.Clamp(r.H, 0.1, hLim)
+		r.X = rfmath.Clamp(r.X, 0, math.Max(0, wLim-0.1))
+		r.Y = rfmath.Clamp(r.Y, 0, math.Max(0, hLim-0.1))
+		r.W = rfmath.Clamp(r.W, 0.1, math.Max(0.1, wLim-r.X))
+		r.H = rfmath.Clamp(r.H, 0.1, math.Max(0.1, hLim-r.Y))
 		r.Color = sanitizeHexColor(r.Color, "#06b6d4")
 		cleanRooms = append(cleanRooms, r)
 	}
@@ -594,11 +594,11 @@ func (m *Mapper) UpdateWallInferenceConfig(
 	}
 	if localEndpoint != nil {
 		clean := strings.TrimSpace(*localEndpoint)
-		if clean == "" {
-			cfg.LocalEndpoint = model.DefaultLocalLLMEndpoint
-		} else {
-			cfg.LocalEndpoint = clean
+		normEP, ok := normalizeLoopbackHTTPURL(clean)
+		if !ok {
+			return model.WallInferenceStatus{}, fmt.Errorf("local LLM endpoint must strictly target loopback (127.0.0.1, localhost, or [::1])")
 		}
+		cfg.LocalEndpoint = normEP
 	}
 	if localModel != nil {
 		cfg.LocalModel = sanitizeMapperText(*localModel, 128)
@@ -793,17 +793,19 @@ func (m *Mapper) ApplyLLMRefinedWalls(source string, proposed []model.ProposedWa
 			continue
 		}
 
-		// Anti-hallucination guardrail: reject segments slicing straight through heavily walked space.
+		// Anti-hallucination guardrail: reject segments slicing straight through walked space or doorways.
 		if cols > 0 && rows > 0 && len(m.walkGrid.Values) == cols*rows {
 			cellW := width / float64(cols)
 			cellH := height / float64(rows)
-			samples := int(math.Ceil((segLen * 0.70) / 0.25))
-			if samples < 5 {
-				samples = 5
+			samples := int(math.Ceil((segLen * 0.90) / 0.25))
+			if samples < 6 {
+				samples = 6
 			}
 			walkedHits := 0
+			consecWalked := 0
+			maxConsecWalked := 0
 			for s := 0; s <= samples; s++ {
-				t := 0.15 + 0.70*(float64(s)/float64(samples))
+				t := 0.05 + 0.90*(float64(s)/float64(samples))
 				px := x1 + (x2-x1)*t
 				py := y1 + (y2-y1)*t
 				c := int(math.Floor(px / cellW))
@@ -818,11 +820,20 @@ func (m *Mapper) ApplyLLMRefinedWalls(source string, proposed []model.ProposedWa
 				} else if r >= rows {
 					r = rows - 1
 				}
-				if m.walkGrid.Values[r*cols+c] >= 0.45 {
+				wv := m.walkGrid.Values[r*cols+c]
+				if wv >= 0.45 {
 					walkedHits++
 				}
+				if wv >= 0.35 {
+					consecWalked++
+					if consecWalked > maxConsecWalked {
+						maxConsecWalked = consecWalked
+					}
+				} else {
+					consecWalked = 0
+				}
 			}
-			if float64(walkedHits)/float64(samples+1) >= 0.35 {
+			if float64(walkedHits)/float64(samples+1) >= 0.35 || maxConsecWalked >= 3 {
 				rejected++
 				continue
 			}
@@ -1068,6 +1079,7 @@ func (m *Mapper) CaptureFingerprint(x, y float64, label string) (model.Fingerpri
 	m.floorplan.UpdatedAt = time.Now()
 	m.coverageDirty = true
 	m.rebuildStaticGridsLocked()
+	m.refineLockedMeshFromFingerprintsLocked()
 
 	roomName := "Floorplan"
 	if r, ok := rfmath.FindRoom(x, y, m.floorplan.Rooms); ok {
@@ -1083,11 +1095,13 @@ func (m *Mapper) CaptureSimulatedFingerprintAt(x, y float64, label string) model
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	x = rfmath.Clamp(x, 0, m.floorplan.WidthM)
+	y = rfmath.Clamp(y, 0, m.floorplan.HeightM)
 	signals := make(map[string]float64)
 	sum := 0.0
 	pathLoss := m.floorplan.Calibration.PathLossExponent
-	if pathLoss <= 0 {
-		pathLoss = 2.65
+	if pathLoss < 1.5 {
+		pathLoss = 1.5
 	}
 	for _, a := range m.floorplan.Anchors {
 		if a.Role == "sensor" {
@@ -1100,7 +1114,7 @@ func (m *Mapper) CaptureSimulatedFingerprintAt(x, y float64, label string) model
 		dist := rfmath.Dist(a.X, a.Y, x, y)
 		wallLoss := rfmath.WallAttenuationAlongRay(a.X, a.Y, x, y, m.floorplan.Walls)
 		rssi := math.Round(rfmath.PredictRSSI(tx, pathLoss, dist, wallLoss)*10) / 10
-		bssid := a.BSSID
+		bssid := strings.ToLower(a.BSSID)
 		if bssid == "" {
 			bssid = a.ID
 		}
@@ -1113,8 +1127,6 @@ func (m *Mapper) CaptureSimulatedFingerprintAt(x, y float64, label string) model
 		meanRSSI = math.Round((sum/float64(len(signals)))*10) / 10
 	}
 
-	x = rfmath.Clamp(x, 0, m.floorplan.WidthM)
-	y = rfmath.Clamp(y, 0, m.floorplan.HeightM)
 	fp := model.Fingerprint{
 		ID:         fmt.Sprintf("fp-%d", time.Now().UnixNano()),
 		Label:      sanitizeMapperText(label, 64),
@@ -1133,6 +1145,7 @@ func (m *Mapper) CaptureSimulatedFingerprintAt(x, y float64, label string) model
 	m.floorplan.UpdatedAt = time.Now()
 	m.coverageDirty = true
 	m.rebuildStaticGridsLocked()
+	m.refineLockedMeshFromFingerprintsLocked()
 
 	roomName := "Floorplan"
 	if r, ok := rfmath.FindRoom(x, y, m.floorplan.Rooms); ok {
@@ -1311,47 +1324,50 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 		st.stdDev = computeStdDev(st.window)
 
-		// CSI subcarrier spectral energy calculation.
+		// CSI subcarrier spectral energy calculation (filtering non-finite/negative values).
+		cleanCSI := make([]float64, 0, len(sm.CSI))
+		for _, amp := range sm.CSI {
+			if isFinite(amp) && amp >= 0 {
+				cleanCSI = append(cleanCSI, amp)
+			}
+		}
 		csiEnergy := 0.0
-		if len(sm.CSI) > 0 {
-			if len(st.baselineCSI) != len(sm.CSI) {
-				st.baselineCSI = append([]float64(nil), sm.CSI...)
+		if len(cleanCSI) > 0 {
+			if len(st.baselineCSI) != len(cleanCSI) {
+				st.baselineCSI = append([]float64(nil), cleanCSI...)
 			}
 			var sqDiff, baseSq, frameDiff float64
-			for i, amp := range sm.CSI {
+			for i, amp := range cleanCSI {
 				d := amp - st.baselineCSI[i]
 				sqDiff += d * d
 				baseSq += st.baselineCSI[i]*st.baselineCSI[i] + 1.0
-				if len(st.lastCSI) == len(sm.CSI) {
+				if len(st.lastCSI) == len(cleanCSI) {
 					fd := amp - st.lastCSI[i]
 					frameDiff += fd * fd
 				}
 			}
 			relDev := math.Sqrt(sqDiff / baseSq)
 			relStep := math.Sqrt(frameDiff / baseSq)
-			csiEnergy = rfmath.Clamp((relDev-0.025)*2.1+(relStep-0.02)*1.8, 0, 1)
-			st.lastCSI = append(st.lastCSI[:0], sm.CSI...)
+			csiEnergy = rfmath.Clamp(math.Max(0, relDev-0.025)*2.1+math.Max(0, relStep-0.02)*1.8, 0, 1)
+			st.lastCSI = append(st.lastCSI[:0], cleanCSI...)
 			st.csiEnergy = 0.55*st.csiEnergy + 0.45*csiEnergy
 
 			if m.calibrating {
 				if _, exists := m.calCSISums[key]; exists || len(m.calCSISums) < maxTrackedSignals {
-					if len(m.calCSISums[key]) != len(sm.CSI) {
-						m.calCSISums[key] = make([]float64, len(sm.CSI))
+					if len(m.calCSISums[key]) != len(cleanCSI) {
+						m.calCSISums[key] = make([]float64, len(cleanCSI))
+						m.calCSICounts[key] = 0
 					}
-					for i, amp := range sm.CSI {
+					for i, amp := range cleanCSI {
 						m.calCSISums[key][i] += amp
 					}
 					m.calCSICounts[key]++
-				}
-			} else if st.motionScore < 0.16 {
-				for i, amp := range sm.CSI {
-					st.baselineCSI[i] = (1.0-alpha)*st.baselineCSI[i] + alpha*amp
 				}
 			}
 
 			if st.csiEnergy >= bestCSIEnergy {
 				bestCSIEnergy = st.csiEnergy
-				bestCSISpectrum = sm.CSI
+				bestCSISpectrum = cleanCSI
 			}
 		} else {
 			st.csiEnergy *= 0.85
@@ -1369,7 +1385,7 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 
 		// Combine body shadowing (deltaDB), multipath variance (stdDev), and CSI subcarrier energy.
 		var rawMotion float64
-		if len(sm.CSI) == 0 && st.csiEnergy < 0.01 {
+		if len(cleanCSI) == 0 && st.csiEnergy < 0.01 {
 			if isMacOSWifi {
 				// MacOS CoreWLAN (Apple Silicon M1+ / Intel) reports firmware-smoothed
 				// 1 dBm integer RSSI where walking often produces 1-3 dB shifts instead of
@@ -1425,16 +1441,25 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 		st.motionScore = 0.45*st.motionScore + 0.55*rawMotion
 
-		// Slowly adapt calm baseline; recover upward faster when signal strengthens after body leaves beam.
+		// Update calm baselines AFTER computing current frame's motionScore; also slowly recover
+		// on prolonged stationary shifts (stdDev < 0.15 across full window).
 		upwardStdMax := 1.3
 		if isMacOSWifi {
 			upwardStdMax = 0.55
 		}
 		if !m.calibrating {
 			if st.filteredRSSI > st.baselineRSSI+0.6 && st.stdDev < upwardStdMax {
-				st.baselineRSSI = 0.88*st.baselineRSSI + 0.12*st.filteredRSSI
+				st.baselineRSSI = 0.94*st.baselineRSSI + 0.06*st.filteredRSSI
 			} else if st.motionScore < baselineFreeze && st.stdDev < 0.9 {
 				st.baselineRSSI = (1.0-alpha)*st.baselineRSSI + alpha*st.filteredRSSI
+			} else if len(st.window) >= 16 && st.stdDev < 0.15 {
+				slow := alpha * 0.5
+				st.baselineRSSI = (1.0-slow)*st.baselineRSSI + slow*st.filteredRSSI
+			}
+			if len(cleanCSI) > 0 && st.motionScore < baselineFreeze && len(st.baselineCSI) == len(cleanCSI) {
+				for i, amp := range cleanCSI {
+					st.baselineCSI[i] = (1.0-alpha)*st.baselineCSI[i] + alpha*amp
+				}
 			}
 		}
 	}
@@ -1631,9 +1656,10 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 			rooms = append(rooms, *rs)
 		} else {
 			rooms = append(rooms, model.RoomStatus{
-				RoomID:   r.ID,
-				RoomName: r.Name,
-				State:    "calm",
+				RoomID:        r.ID,
+				RoomName:      r.Name,
+				State:         "calm",
+				MeanSignalDBm: -70.0,
 			})
 		}
 	}
@@ -1648,6 +1674,14 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 	}
 	inferredWalls := make([]model.InferredWall, len(srcWalls))
 	copy(inferredWalls, srcWalls)
+	meshNodes := make([]model.MeshNode, len(m.meshNodes))
+	copy(meshNodes, m.meshNodes)
+	csiSpectrum := make([]float64, len(m.latestCSI))
+	copy(csiSpectrum, m.latestCSI)
+	history := make([]model.HistoryPoint, len(m.history))
+	copy(history, m.history)
+	events := make([]model.MotionEvent, len(m.events))
+	copy(events, m.events)
 
 	return model.TelemetrySnapshot{
 		Timestamp:         now,
@@ -1659,21 +1693,21 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 		TrailRetentionMin: trailMin,
 		WallInference:     wallStatus,
 		Signals:           signals,
-		MeshNodes:        append([]model.MeshNode(nil), m.meshNodes...),
-		Layers:           layers,
-		Links:            links,
-		Targets:          targets,
-		Rooms:            rooms,
-		InferredWalls:    inferredWalls,
-		MotionGrid:       cloneGrid(m.motionGrid),
-		CoverageGrid:     cloneGrid(m.coverageGrid),
-		ObstructionGrid:  cloneGrid(m.obstructionGrid),
-		AboveGrid:        cloneGrid(m.aboveGrid),
-		BelowGrid:        cloneGrid(m.belowGrid),
-		CSISpectrum:      append([]float64(nil), m.latestCSI...),
-		History:          append([]model.HistoryPoint(nil), m.history...),
-		Events:           append([]model.MotionEvent(nil), m.events...),
-		FingerprintCount: len(m.floorplan.Fingerprints),
+		MeshNodes:         meshNodes,
+		Layers:            layers,
+		Links:             links,
+		Targets:           targets,
+		Rooms:             rooms,
+		InferredWalls:     inferredWalls,
+		MotionGrid:        cloneGrid(m.motionGrid),
+		CoverageGrid:      cloneGrid(m.coverageGrid),
+		ObstructionGrid:   cloneGrid(m.obstructionGrid),
+		AboveGrid:         cloneGrid(m.aboveGrid),
+		BelowGrid:         cloneGrid(m.belowGrid),
+		CSISpectrum:       csiSpectrum,
+		History:           history,
+		Events:            events,
+		FingerprintCount:  len(m.floorplan.Fingerprints),
 	}
 }
 
@@ -1865,7 +1899,7 @@ func (m *Mapper) hostSensorPosLocked() (float64, float64, float64) {
 func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 	pathLoss := m.floorplan.Calibration.PathLossExponent
 	if pathLoss < 1.8 {
-		pathLoss = 2.65
+		pathLoss = 1.8
 	}
 	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
 	hx, hy, _ := m.hostSensorPosLocked()
@@ -2118,9 +2152,13 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 			}
 		}
 
-		conf := 0.84
-		if lk.isPrimary {
-			conf = 0.96
+		conf := 0.22
+		if _, pinned := apAnchors[lk.bssid]; pinned {
+			conf = 0.95
+		} else if _, _, fpOK := m.estimateAPFromFingerprintsLocked(lk.bssid); fpOK {
+			conf = 0.78
+		} else if lk.isPrimary {
+			conf = 0.28
 		}
 		nodes = append(nodes, model.MeshNode{
 			ID:           lk.id,
@@ -2142,6 +2180,15 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 		})
 	}
 	m.meshNodes = nodes
+}
+
+func (m *Mapper) refineLockedMeshFromFingerprintsLocked() {
+	for bssid, lk := range m.lockedMesh {
+		if fx, fy, ok := m.estimateAPFromFingerprintsLocked(bssid); ok {
+			lk.x = math.Round(fx*100) / 100
+			lk.y = math.Round(fy*100) / 100
+		}
+	}
 }
 
 func goLayerElevationZ(layer string, isPrimary bool, bssid string) float64 {
@@ -2465,15 +2512,7 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 	gridFloor := rfmath.Clamp(thresh*0.12, 0.005, 0.025)
 
 	if len(links) == 0 {
-		hx, hy := m.floorplan.WidthM*0.5, m.floorplan.HeightM*0.5
-		for _, a := range m.floorplan.Anchors {
-			if a.Role == "sensor" {
-				hx, hy = a.X, a.Y
-				if a.NodeID == "local" || a.NodeID == "" {
-					break
-				}
-			}
-		}
+		hx, hy, _ := m.hostSensorPosLocked()
 		for r := 0; r < rows; r++ {
 			cy := (float64(r) + 0.5) * cellH
 			for c := 0; c < cols; c++ {
@@ -2509,18 +2548,9 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 		dy := activeLk.Y2 - activeLk.Y1
 		lenSq := dx*dx + dy*dy
 
-		bssidHint := ""
-		if strings.HasPrefix(activeLk.Key, "mesh-sense|") {
-			bssidHint = strings.TrimPrefix(activeLk.Key, "mesh-sense|")
-		} else if idx := strings.IndexByte(activeLk.Key, '|'); idx >= 0 {
-			bssidHint = activeLk.Key[idx+1:]
-		}
 		signedDelta := 0.0
-		for _, st := range m.signals {
-			if st.key == activeLk.Key || (bssidHint != "" && st.bssid == bssidHint) {
-				signedDelta = st.filteredRSSI - st.baselineRSSI
-				break
-			}
+		if st := m.findSignalForLinkLocked(activeLk.Key); st != nil {
+			signedDelta = st.filteredRSSI - st.baselineRSSI
 		}
 		tFocus := rfmath.Clamp(0.5+signedDelta*0.04, 0.24, 0.76)
 
@@ -3038,7 +3068,7 @@ func (m *Mapper) updateRoomsAndEventsLocked(now time.Time) {
 		activeIDs[r.ID] = true
 		rs, ok := m.roomStates[r.ID]
 		if !ok {
-			rs = &model.RoomStatus{RoomID: r.ID, RoomName: r.Name, State: "calm"}
+			rs = &model.RoomStatus{RoomID: r.ID, RoomName: r.Name, State: "calm", MeanSignalDBm: -70.0}
 			m.roomStates[r.ID] = rs
 		}
 		rs.RoomName = r.Name
@@ -3071,7 +3101,7 @@ func (m *Mapper) updateRoomsAndEventsLocked(now time.Time) {
 		for _, tg := range m.targets {
 			if rfmath.PointInRoom(tg.tracker.X, tg.tracker.Y, r) {
 				tCount++
-				if tg.confidence > maxMotion {
+				if tg.method == "rti" && tg.missed == 0 && tg.confidence > maxMotion {
 					maxMotion = tg.confidence
 				}
 			}
@@ -3091,7 +3121,8 @@ func (m *Mapper) updateRoomsAndEventsLocked(now time.Time) {
 		rs.State = newState
 		rs.Occupied = newState != "calm" || tCount > 0
 		if newState != "calm" {
-			rs.LastMotionAt = now
+			tNow := now
+			rs.LastMotionAt = &tNow
 		}
 
 		// Emit room transition events without spamming.
@@ -3524,8 +3555,10 @@ func (m *Mapper) updateWallInferenceLocked(dt float64, links []model.LinkState, 
 		m.walkSamples++
 	}
 
-	// 4. Static excess RF link attenuation (baseline RSSI vs band-calibrated free-space loss).
+	// 4. Static excess RF link attenuation (calibrated/pinned anchors only, avoiding circular
+	//    artifacts from clamped synthetic golden-angle auto-mesh placements).
 	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
+	apAnchors := m.indexAPAnchorsLocked()
 	frameAtten := make([]float64, cols*rows)
 	for _, lk := range links {
 		if lk.Kind == "backhaul" || math.Abs(lk.Z1-lk.Z2) >= 1.8 {
@@ -3539,8 +3572,16 @@ func (m *Mapper) updateWallInferenceLocked(dt float64, links []model.LinkState, 
 		if st == nil {
 			continue
 		}
+		pinnedAP, hasPinned := apAnchors[st.bssid]
+		_, _, hasFP := m.estimateAPFromFingerprintsLocked(st.bssid)
+		if !hasPinned && !hasFP {
+			continue
+		}
 		tx := rfmath.BandTxPower1m(defaultTx, st.freqMHz, st.channel)
-		freeSpace := rfmath.PredictRSSI(tx, 2.2, d, 0)
+		if hasPinned && pinnedAP.TxPower1m != 0 {
+			tx = pinnedAP.TxPower1m
+		}
+		freeSpace := rfmath.PredictRSSI(tx, 2.0, d, 0)
 		excess := freeSpace - st.baselineRSSI
 		if excess <= 6.0 {
 			continue
@@ -4307,25 +4348,34 @@ func wallWalkedThrough(w model.InferredWall, cols, rows int, cellW, cellH float6
 }
 
 func wallOverlapsAny(w model.InferredWall, others []model.InferredWall, perpTol float64) bool {
-	horiz := math.Abs(w.Y1-w.Y2) <= math.Abs(w.X1-w.X2)
-	wc, ws, we := w.X1, math.Min(w.Y1, w.Y2), math.Max(w.Y1, w.Y2)
-	if horiz {
-		wc, ws, we = w.Y1, math.Min(w.X1, w.X2), math.Max(w.X1, w.X2)
+	wdx := w.X2 - w.X1
+	wdy := w.Y2 - w.Y1
+	wlen := math.Hypot(wdx, wdy)
+	if wlen < 1e-6 {
+		return false
 	}
+	ux, uy := wdx/wlen, wdy/wlen
 	for _, o := range others {
-		oh := math.Abs(o.Y1-o.Y2) <= math.Abs(o.X1-o.X2)
-		if oh != horiz {
+		odx := o.X2 - o.X1
+		ody := o.Y2 - o.Y1
+		olen := math.Hypot(odx, ody)
+		if olen < 1e-6 {
 			continue
 		}
-		oc, os, oe := o.X1, math.Min(o.Y1, o.Y2), math.Max(o.Y1, o.Y2)
-		if oh {
-			oc, os, oe = o.Y1, math.Min(o.X1, o.X2), math.Max(o.X1, o.X2)
-		}
-		if math.Abs(wc-oc) > perpTol {
+		cosAngle := math.Abs((ux*odx + uy*ody) / olen)
+		if cosAngle < 0.92 {
 			continue
 		}
-		ov := math.Min(we, oe) - math.Max(ws, os)
-		minLen := math.Max(0.1, math.Min(we-ws, oe-os))
+		perp1 := math.Abs((o.X1-w.X1)*(-uy) + (o.Y1-w.Y1)*ux)
+		perp2 := math.Abs((o.X2-w.X1)*(-uy) + (o.Y2-w.Y1)*ux)
+		if math.Max(perp1, perp2) > perpTol {
+			continue
+		}
+		p1 := (o.X1-w.X1)*ux + (o.Y1-w.Y1)*uy
+		p2 := (o.X2-w.X1)*ux + (o.Y2-w.Y1)*uy
+		os, oe := math.Min(p1, p2), math.Max(p1, p2)
+		ov := math.Min(wlen, oe) - math.Max(0, os)
+		minLen := math.Max(0.1, math.Min(wlen, olen))
 		if ov >= 0.45*minLen {
 			return true
 		}

@@ -181,7 +181,20 @@ func DetectLinuxWirelessInterfacesIn(sysNetDir string) []string {
 			ifaces = append(ifaces, name)
 		}
 	}
-	sort.Strings(ifaces)
+	sort.Slice(ifaces, func(i, j int) bool {
+		rank := func(s string) int {
+			low := strings.ToLower(s)
+			if strings.HasPrefix(low, "p2p") || strings.HasPrefix(low, "mon") || strings.HasPrefix(low, "ap") {
+				return 1
+			}
+			return 0
+		}
+		ri, rj := rank(ifaces[i]), rank(ifaces[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return ifaces[i] < ifaces[j]
+	})
 	return ifaces
 }
 

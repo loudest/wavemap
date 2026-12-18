@@ -3,9 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::Json;
 
-/// Formats a UTC timestamp in RFC3339 format (e.g. "2026-12-18T09:05:14Z").
+/// Formats a UTC timestamp in RFC3339 format with millisecond precision (e.g. "2026-12-18T09:05:14.125Z").
 pub fn format_rfc3339(ts_ms: i64) -> String {
     let secs = ts_ms.div_euclid(1000);
+    let ms = ts_ms.rem_euclid(1000);
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3600;
@@ -24,7 +25,71 @@ pub fn format_rfc3339(ts_ms: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
 
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{ms:03}Z")
+}
+
+/// Parses an RFC3339 UTC/offset timestamp string into Unix milliseconds (for cross-backend JSONL replay).
+pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    let b = s.trim().as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let parse_num = |lo: usize, hi: usize| -> Option<i64> {
+        std::str::from_utf8(b.get(lo..hi)?).ok()?.parse::<i64>().ok()
+    };
+    let year = parse_num(0, 4)?;
+    let month = parse_num(5, 7)?;
+    let day = parse_num(8, 10)?;
+    let hour = parse_num(11, 13)?;
+    let min = parse_num(14, 16)?;
+    let sec = parse_num(17, 19)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut pos = 19;
+    let mut ms: i64 = 0;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let fstart = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac = std::str::from_utf8(&b[fstart..pos]).ok()?;
+        if !frac.is_empty() {
+            let mut scaled = String::with_capacity(3);
+            for ch in frac.chars().take(3) {
+                scaled.push(ch);
+            }
+            while scaled.len() < 3 {
+                scaled.push('0');
+            }
+            ms = scaled.parse::<i64>().ok()?;
+        }
+    }
+    let tz_offset_sec: i64 = match b.get(pos) {
+        Some(b'Z') | Some(b'z') => 0,
+        Some(&sign @ (b'+' | b'-')) => {
+            let tzh = parse_num(pos + 1, pos + 3)?;
+            let tzm = if b.get(pos + 3) == Some(&b':') {
+                parse_num(pos + 4, pos + 6)?
+            } else {
+                parse_num(pos + 3, pos + 5)?
+            };
+            let mag = tzh * 3600 + tzm * 60;
+            if sign == b'+' { mag } else { -mag }
+        }
+        _ => return None,
+    };
+    // Howard Hinnant days-from-civil algorithm
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = (month + if month > 2 { -3 } else { 9 }) as u64;
+    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_sec;
+    Some(total_secs * 1000 + ms)
 }
 
 pub fn now_ms() -> i64 {
@@ -109,7 +174,13 @@ impl SignalSample {
         let csi = j
             .get("csi")
             .and_then(|v| v.as_arr())
-            .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+            .map(|arr| {
+                arr.iter()
+                    .take(512)
+                    .filter_map(|x| x.as_f64())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .collect()
+            })
             .unwrap_or_default();
         Some(Self {
             bssid,
@@ -159,8 +230,12 @@ impl SignalFrame {
             .get_str("source_mode")
             .and_then(SourceMode::from_str)
             .unwrap_or(SourceMode::UdpCsi);
+        let ts_ms = j
+            .get_i64("timestamp_ms")
+            .or_else(|| j.get_str("timestamp").and_then(parse_rfc3339_ms))
+            .unwrap_or_else(now_ms);
         Some(Self {
-            timestamp_ms: j.get_i64("timestamp_ms").unwrap_or_else(now_ms),
+            timestamp_ms: ts_ms,
             source_mode: mode,
             interface: j.get_str("interface").unwrap_or("replay").to_string(),
             samples,
@@ -560,6 +635,9 @@ impl Floorplan {
     }
 
     pub fn from_json(j: &Json) -> Option<Self> {
+        if !matches!(j, Json::Obj(_)) {
+            return None;
+        }
         let width_m = j.get_f64("width_m").filter(|&v| v > 0.0).unwrap_or(14.0);
         let height_m = j.get_f64("height_m").filter(|&v| v > 0.0).unwrap_or(10.0);
         let rooms = j

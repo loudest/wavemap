@@ -26,20 +26,29 @@ var (
 
 // IsTrustedExecutablePath verifies that path is an absolute path to a regular,
 // executable file inside a non-group/world-writable directory and is not group- or world-writable itself.
+// It resolves symlinks and verifies Unix ownership (root or current euid).
 func IsTrustedExecutablePath(path string) bool {
 	if !filepath.IsAbs(path) {
 		return false
 	}
-	info, err := os.Stat(path)
+	origParent := filepath.Dir(path)
+	if opinfo, err := os.Stat(origParent); err != nil || (opinfo.Mode().Perm()&0o022) != 0 || !isTrustedOwner(opinfo) {
+		return false
+	}
+	canon, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(canon)
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
 	perm := info.Mode().Perm()
-	if (perm&0o111) == 0 || (perm&0o022) != 0 {
+	if (perm&0o111) == 0 || (perm&0o022) != 0 || !isTrustedOwner(info) {
 		return false
 	}
-	parent := filepath.Dir(path)
-	if pinfo, err := os.Stat(parent); err != nil || (pinfo.Mode().Perm()&0o022) != 0 {
+	parent := filepath.Dir(canon)
+	if pinfo, err := os.Stat(parent); err != nil || (pinfo.Mode().Perm()&0o022) != 0 || !isTrustedOwner(pinfo) {
 		return false
 	}
 	return true
@@ -63,8 +72,10 @@ var (
 	iwSSIDRe      = regexp.MustCompile(`^\s*SSID:\s*(.*)$`)
 	iwDSChanRe    = regexp.MustCompile(`^\s*DS Parameter set:\s*channel\s+(\d+)`)
 	iwPrimChanRe  = regexp.MustCompile(`^\s*\*\s*primary channel:\s*(\d+)`)
-	iwLinkConnRe  = regexp.MustCompile(`Connected to\s+([0-9a-fA-F:]{17})`)
-	iwLinkMLORe   = regexp.MustCompile(`^\s*Link\s+\d+.*BSSID[:\s]+([0-9a-fA-F:]{17})`)
+	iwLinkConnRe     = regexp.MustCompile(`Connected to\s+([0-9a-fA-F:]{17})`)
+	iwLinkMLORe      = regexp.MustCompile(`^\s*Link\s+\d+.*BSSID[:\s]+([0-9a-fA-F:]{17})`)
+	iwInlineFreqRe   = regexp.MustCompile(`\bfreq:\s+(\d+(?:\.\d+)?)`)
+	iwInlineSignalRe = regexp.MustCompile(`\bsignal:\s+(-?\d+(?:\.\d+)?)\s*dBm`)
 )
 
 // LinuxIWSource collects Wi-Fi AP RSSI measurements on Ubuntu/Linux using `iw` (with `nmcli` fallback).
@@ -240,10 +251,8 @@ func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame)
 						} else if cached, ok := cachedSSIDs[k]; ok {
 							cleanSSID = cached
 						}
-						if linkSamples[i].WiFiGen == "" {
-							if gen, ok := cachedGens[k]; ok {
-								linkSamples[i].WiFiGen = gen
-							}
+						if gen, ok := cachedGens[k]; ok && wifiGenRank(gen) > wifiGenRank(linkSamples[i].WiFiGen) {
+							linkSamples[i].WiFiGen = gen
 						}
 						if cleanSSID != "" {
 							if !strings.Contains(strings.ToLower(cleanSSID), "(connected)") {
@@ -369,7 +378,7 @@ func (s *LinuxIWSource) activeScan(ctx context.Context, iwPath string, hasIW boo
 		}
 	}
 
-	return nil, fmt.Errorf("iw/nmcli scan returned no APs on %s (tip: run sudo setcap cap_net_admin,cap_net_raw+eip ./wavemap)", s.iface)
+	return nil, fmt.Errorf("iw/nmcli scan returned no APs on %s (tip: run via systemd AmbientCapabilities or sudo for active iw scanning)", s.iface)
 }
 
 func (s *LinuxIWSource) scanIWDump(ctx context.Context, iwPath string) ([]model.SignalSample, error) {
@@ -415,7 +424,7 @@ func wifiGenFromRank(rank, freqMHz int) string {
 	case 7:
 		return "Wi-Fi 7"
 	case 6:
-		if freqMHz >= 5925 {
+		if freqMHz >= 5925 && freqMHz <= 7125 {
 			return "Wi-Fi 6E"
 		}
 		return "Wi-Fi 6"
@@ -427,6 +436,9 @@ func wifiGenFromRank(rank, freqMHz int) string {
 	case 4:
 		return "Wi-Fi 4"
 	case 3:
+		if freqMHz >= 5925 && freqMHz <= 7125 {
+			return "Wi-Fi 6E"
+		}
 		if freqMHz >= 5000 {
 			return "Wi-Fi 2"
 		}
@@ -516,7 +528,8 @@ func detectIWScanGenRank(trimmed string) int {
 		strings.HasPrefix(low, "uhr mac capabilities"),
 		strings.HasPrefix(low, "uhr phy capabilities"),
 		strings.HasPrefix(low, "elr capabilities"),
-		strings.HasPrefix(low, "npca"):
+		strings.HasPrefix(low, "npca:"),
+		strings.HasPrefix(low, "npca "):
 		return 8
 	case strings.HasPrefix(low, "eht capabilities"),
 		strings.HasPrefix(low, "eht operation"),
@@ -594,6 +607,9 @@ func resolveLegacyRank(genRank int, sawOFDM, sawDSSS bool, freqMHz int) int {
 	if genRank > 0 {
 		return genRank
 	}
+	if freqMHz >= 5925 && freqMHz <= 7125 {
+		return 6
+	}
 	if freqMHz >= 5000 && (sawOFDM || sawDSSS) {
 		return 2
 	}
@@ -604,6 +620,11 @@ func resolveLegacyRank(genRank int, sawOFDM, sawDSSS bool, freqMHz int) int {
 		return 1
 	}
 	return 0
+}
+
+func isHiddenIWSSID(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed == "" || strings.TrimSpace(strings.ReplaceAll(trimmed, `\x00`, "")) == ""
 }
 
 const maxScanSamples = 512
@@ -668,16 +689,21 @@ func ParseIWScan(raw string, sourceNode string) []model.SignalSample {
 			continue
 		}
 		if m := iwFreqRe.FindStringSubmatch(line); m != nil {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 2000 && v <= 10000 {
 				cur.FreqMHz = int(math.Round(v))
 			}
 		} else if m := iwSignalRe.FindStringSubmatch(line); m != nil {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= -120 && v <= 0 {
 				cur.RSSI = v
 				hasRSSI = true
 			}
 		} else if m := iwSSIDRe.FindStringSubmatch(line); m != nil {
-			cur.SSID = SanitizeUntrustedText(m[1], 64)
+			clean := SanitizeUntrustedText(m[1], 64)
+			if isHiddenIWSSID(clean) {
+				cur.SSID = ""
+			} else {
+				cur.SSID = clean
+			}
 		} else if m := iwDSChanRe.FindStringSubmatch(line); m != nil {
 			if v, err := strconv.Atoi(m[1]); err == nil {
 				cur.Channel = v
@@ -707,7 +733,7 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 	if sourceNode == "" {
 		sourceNode = "local"
 	}
-	if strings.Contains(raw, "Not connected.") {
+	if strings.HasPrefix(strings.TrimLeft(raw, " \t\r\n"), "Not connected.") {
 		return nil, errors.New("interface not connected to an AP")
 	}
 
@@ -728,6 +754,7 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 		single    linkAccum
 		mloLinks  []linkAccum
 		curMLO    *linkAccum
+		skipMLO   bool
 	)
 
 	for _, line := range strings.Split(raw, "\n") {
@@ -737,27 +764,49 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 		} else if strings.HasPrefix(trimmed, "MLD addr:") {
 			isMLD = true
 		} else if m := iwSSIDRe.FindStringSubmatch(line); m != nil {
-			rootSSID = SanitizeUntrustedText(m[1], 64)
+			clean := SanitizeUntrustedText(m[1], 64)
+			if isHiddenIWSSID(clean) {
+				rootSSID = ""
+			} else {
+				rootSSID = clean
+			}
 		} else if m := iwLinkMLORe.FindStringSubmatch(line); m != nil {
 			if curMLO != nil && len(mloLinks) < 16 {
 				mloLinks = append(mloLinks, *curMLO)
 			}
 			if len(mloLinks) < 16 {
-				curMLO = &linkAccum{bssid: strings.ToLower(m[1])}
+				acc := &linkAccum{bssid: strings.ToLower(m[1])}
+				if fm := iwInlineFreqRe.FindStringSubmatch(line); fm != nil {
+					if v, err := strconv.ParseFloat(fm[1], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 2000 && v <= 10000 {
+						acc.freqMHz = int(math.Round(v))
+					}
+				}
+				if sm := iwInlineSignalRe.FindStringSubmatch(line); sm != nil {
+					if v, err := strconv.ParseFloat(sm[1], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= -120 && v <= 0 {
+						acc.rssi = v
+						acc.hasRSSI = true
+					}
+				}
+				curMLO = acc
+				skipMLO = false
 			} else {
 				curMLO = nil
+				skipMLO = true
 			}
 		} else {
+			if skipMLO {
+				continue
+			}
 			target := &single
 			if curMLO != nil {
 				target = curMLO
 			}
 			if m := iwFreqRe.FindStringSubmatch(line); m != nil {
-				if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+				if v, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 2000 && v <= 10000 {
 					target.freqMHz = int(math.Round(v))
 				}
 			} else if m := iwSignalRe.FindStringSubmatch(line); m != nil {
-				if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+				if v, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= -120 && v <= 0 {
 					target.rssi = v
 					target.hasRSSI = true
 				}

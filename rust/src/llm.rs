@@ -141,14 +141,22 @@ pub fn probe_local_llm_models(endpoint_url: &str) -> Result<(String, Vec<String>
                 }
             }
         }
-    } else if let Some(arr) = parsed.get("models").and_then(|v| v.as_arr()) {
-        for item in arr.iter().take(128) {
-            if let Some(raw_id) = item.get_str("name").or_else(|| item.get_str("id")) {
-                let id = crate::capture::sanitize_untrusted_text(raw_id, 128);
-                if !id.is_empty() && seen.insert(id.clone()) {
-                    models.push(id);
-                    if models.len() >= 64 {
-                        break;
+    }
+    if models.is_empty() {
+        if let Some(arr) = parsed.get("models").and_then(|v| v.as_arr()) {
+            for item in arr.iter().take(128) {
+                let raw_id = item
+                    .get_str("name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| item.get_str("id"));
+                if let Some(raw_id) = raw_id {
+                    let id = crate::capture::sanitize_untrusted_text(raw_id, 128);
+                    if !id.is_empty() && seen.insert(id.clone()) {
+                        models.push(id);
+                        if models.len() >= 64 {
+                            break;
+                        }
                     }
                 }
             }
@@ -213,10 +221,9 @@ pub fn refine_walls_via_local_llm(
         .map_err(|_| "local LLM server returned invalid JSON on /v1/chat/completions".to_string())?;
     let used_model = parsed
         .get_str("model")
-        .map(str::trim)
+        .map(|s| crate::capture::sanitize_untrusted_text(s, 128))
         .filter(|s| !s.is_empty())
-        .unwrap_or(&model_name)
-        .to_string();
+        .unwrap_or_else(|| model_name.clone());
 
     let content = parsed
         .get("choices")
@@ -246,6 +253,7 @@ fn loopback_http_request(
         "{method} {path} HTTP/1.1\r\n\
          Host: {}\r\n\
          Accept: application/json\r\n\
+         Accept-Encoding: identity\r\n\
          Connection: close\r\n",
         ep.host_header
     );
@@ -269,10 +277,14 @@ fn loopback_http_request(
     let mut buf = [0u8; 4096];
     let max_wire = MAX_LLM_RESPONSE_BYTES + 16 * 1024;
     let deadline = Instant::now() + read_timeout;
+    let mut parsed_hdr: Option<(usize, u16, bool, Option<usize>)> = None;
+
     loop {
-        if Instant::now() > deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err("local LLM server timed out".into());
         }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -280,18 +292,68 @@ fn loopback_http_request(
                     return Err("local LLM server response exceeded 256 KiB cap".into());
                 }
                 raw.extend_from_slice(&buf[..n]);
+                if parsed_hdr.is_none() {
+                    if let Some(hdr_end) = find_crlf_crlf(&raw) {
+                        let (status, is_chunked, content_len) =
+                            parse_llm_response_headers(&raw[..hdr_end])?;
+                        parsed_hdr = Some((hdr_end, status, is_chunked, content_len));
+                    } else if raw.len() > 16 * 1024 {
+                        return Err("local LLM server response headers too large".into());
+                    }
+                }
+                if let Some((hdr_end, _, is_chunked, content_len)) = parsed_hdr {
+                    let body_so_far = &raw[hdr_end + 4..];
+                    if let Some(cl) = content_len {
+                        if body_so_far.len() >= cl {
+                            break;
+                        }
+                    } else if is_chunked && chunked_stream_complete(body_so_far) {
+                        break;
+                    }
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
                 return Err("local LLM server timed out".into());
             }
             Err(e) => return Err(format!("failed reading local LLM response: {e}")),
         }
     }
 
-    let Some(hdr_end) = find_crlf_crlf(&raw) else {
-        return Err("malformed HTTP response from local LLM server".into());
+    let (hdr_end, status, is_chunked, content_len) = match parsed_hdr {
+        Some(h) => h,
+        None => {
+            let Some(hdr_end) = find_crlf_crlf(&raw) else {
+                return Err("malformed HTTP response from local LLM server".into());
+            };
+            let (status, is_chunked, content_len) = parse_llm_response_headers(&raw[..hdr_end])?;
+            (hdr_end, status, is_chunked, content_len)
+        }
     };
-    let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+
+    let body_bytes = &raw[hdr_end + 4..];
+    let decoded = if is_chunked {
+        decode_chunked_body(body_bytes, MAX_LLM_RESPONSE_BYTES)?
+    } else if let Some(cl) = content_len {
+        if body_bytes.len() < cl {
+            return Err("truncated HTTP response body from local LLM server".into());
+        }
+        body_bytes[..cl].to_vec()
+    } else {
+        if body_bytes.len() > MAX_LLM_RESPONSE_BYTES {
+            return Err("local LLM server response body too large".into());
+        }
+        body_bytes.to_vec()
+    };
+
+    Ok((status, String::from_utf8_lossy(&decoded).to_string()))
+}
+
+fn parse_llm_response_headers(hdr_bytes: &[u8]) -> Result<(u16, bool, Option<usize>), String> {
+    let hdr_text = String::from_utf8_lossy(hdr_bytes);
     let mut lines = hdr_text.split("\r\n");
     let status_line = lines
         .next()
@@ -317,7 +379,7 @@ fn loopback_http_request(
     }
 
     let mut is_chunked = false;
-    let mut has_content_length = false;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
@@ -328,25 +390,64 @@ fn loopback_http_request(
                 }
                 is_chunked = true;
             } else if key.eq_ignore_ascii_case("content-length") {
-                has_content_length = true;
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid Content-Length from local LLM server".into());
+                }
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Content-Length from local LLM server".to_string())?;
+                if parsed > MAX_LLM_RESPONSE_BYTES {
+                    return Err("local LLM server response body too large".into());
+                }
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err("conflicting Content-Length from local LLM server".into());
+                    }
+                }
+                content_length = Some(parsed);
             }
         }
     }
-    if is_chunked && has_content_length {
+    if is_chunked && content_length.is_some() {
         return Err("ambiguous response framing from local LLM server".into());
     }
+    Ok((status, is_chunked, content_length))
+}
 
-    let body_bytes = &raw[hdr_end + 4..];
-    let decoded = if is_chunked {
-        decode_chunked_body(body_bytes, MAX_LLM_RESPONSE_BYTES)?
-    } else {
-        if body_bytes.len() > MAX_LLM_RESPONSE_BYTES {
-            return Err("local LLM server response body too large".into());
+fn chunked_stream_complete(input: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut chunks = 0usize;
+    while pos < input.len() {
+        let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_line = String::from_utf8_lossy(&input[pos..pos + rel_end]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty()
+            || hex_part.len() > 16
+            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return true; // Let decode_chunked_body surface the framing error immediately.
         }
-        body_bytes.to_vec()
-    };
-
-    Ok((status, String::from_utf8_lossy(&decoded).to_string()))
+        let Ok(sz) = usize::from_str_radix(hex_part, 16) else {
+            return true;
+        };
+        pos += rel_end + 2;
+        if sz == 0 {
+            // Require terminating blank line (\r\n) after zero-length chunk / trailers.
+            let rest = &input[pos..];
+            return rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        chunks += 1;
+        if chunks > MAX_LLM_CHUNKS {
+            return true;
+        }
+        if pos.saturating_add(sz).saturating_add(2) > input.len() {
+            return false;
+        }
+        pos += sz + 2;
+    }
+    false
 }
 
 fn find_crlf_crlf(data: &[u8]) -> Option<usize> {
@@ -357,9 +458,10 @@ fn decode_chunked_body(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut chunk_count = 0usize;
+    let mut saw_terminator = false;
     while pos < input.len() {
         let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            return Err("truncated chunk size line from local LLM server".into());
         };
         let size_line = String::from_utf8_lossy(&input[pos..pos + rel_end]);
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
@@ -373,6 +475,11 @@ fn decode_chunked_body(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String
             .map_err(|_| "invalid chunk size from local LLM server".to_string())?;
         pos += rel_end + 2;
         if sz == 0 {
+            let rest = &input[pos..];
+            if !(rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n")) {
+                return Err("unterminated final chunk from local LLM server".into());
+            }
+            saw_terminator = true;
             break;
         }
         chunk_count += 1;
@@ -382,14 +489,18 @@ fn decode_chunked_body(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String
         if out.len().saturating_add(sz) > max_bytes {
             return Err("chunked response from local LLM server exceeded cap".into());
         }
-        if pos + sz > input.len() {
+        if pos + sz + 2 > input.len() {
             return Err("truncated chunked response from local LLM server".into());
         }
         out.extend_from_slice(&input[pos..pos + sz]);
         pos += sz;
-        if input.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
+        if input.get(pos..pos + 2) != Some(b"\r\n") {
+            return Err("missing CRLF after chunk payload from local LLM server".into());
         }
+        pos += 2;
+    }
+    if !saw_terminator {
+        return Err("truncated chunked response missing terminating zero chunk".into());
     }
     Ok(out)
 }

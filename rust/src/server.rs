@@ -43,7 +43,7 @@ Cross-Origin-Opener-Policy: same-origin\r\n\
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n";
 
 const WORKER_CSP_BROWSER_LLM: &str = "\
-Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' blob: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co https://cdn-lfs.huggingface.co https://cdn-lfs-us-1.huggingface.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'\r\n\
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src blob: data: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'\r\n\
 X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
 Referrer-Policy: no-referrer\r\n\
@@ -68,6 +68,7 @@ struct ActiveSourceState {
     stop: Option<Arc<AtomicBool>>,
     health: Arc<RwLock<SourceHealth>>,
     replaying: bool,
+    replay_id: u64,
     replay_stop: Option<Arc<AtomicBool>>,
 }
 
@@ -130,6 +131,7 @@ impl AppServer {
                 stop: None,
                 health: Arc::new(RwLock::new(SourceHealth::default())),
                 replaying: false,
+                replay_id: 0,
                 replay_stop: None,
             }),
             cfg,
@@ -363,25 +365,29 @@ impl AppServer {
                     let prev = self.active_conns.fetch_add(1, Ordering::Relaxed);
                     if prev >= MAX_CONCURRENT_CONNS {
                         self.active_conns.fetch_sub(1, Ordering::Relaxed);
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let (code, ct, body) = json_err(503, "server busy");
+                        // Best-effort non-blocking 503 so slow clients cannot stall the accept loop.
                         let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
                         continue;
                     }
                     let guard = ConnGuard(self.active_conns.clone());
                     let srv = self.clone();
-                    thread::spawn(move || {
-                        let _guard = guard;
-                        let _ = stream.set_nonblocking(false);
-                        srv.handle_connection(stream);
-                    });
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = stream.set_nonblocking(false);
+                            srv.handle_connection(stream);
+                        })
+                        .is_err()
+                    {
+                        continue;
+                    }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => {
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(25));
                 }
             }
         }
@@ -415,6 +421,7 @@ impl AppServer {
 
         if let Err((status, content_type, body)) = self.check_request_guards(&req) {
             let _ = write_http_response(&mut stream, status, content_type, body.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             return;
         }
 
@@ -580,7 +587,7 @@ impl AppServer {
                 let Ok(j) = json::parse(&req.body) else {
                     return json_err(400, "invalid JSON");
                 };
-                let preset = j.get_str("preset").unwrap_or("apartment");
+                let preset = j.get_str("preset").unwrap_or("room");
                 let fp = preset_floorplan(preset);
                 self.mapper.set_floorplan(fp);
                 let saved = self.mapper.get_floorplan();
@@ -820,7 +827,7 @@ impl AppServer {
                 }
                 let frame_count = frames.len();
                 let replay_stop = Arc::new(AtomicBool::new(false));
-                {
+                let my_replay_id = {
                     let mut st = self.source_state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(s) = st.stop.take() {
                         s.store(true, Ordering::Relaxed);
@@ -828,26 +835,37 @@ impl AppServer {
                     if let Some(s) = st.replay_stop.take() {
                         s.store(true, Ordering::Relaxed);
                     }
+                    st.replay_id = st.replay_id.wrapping_add(1);
                     st.replaying = true;
                     st.replay_stop = Some(replay_stop.clone());
-                }
+                    st.replay_id
+                };
                 self.mapper.reset_signals();
 
                 let srv = self.clone();
                 thread::spawn(move || {
-                    for (i, mut fr) in frames.into_iter().enumerate() {
+                    for i in 0..frames.len() {
                         if replay_stop.load(Ordering::Relaxed)
                             || srv.shutdown.load(Ordering::Relaxed)
                         {
                             break;
                         }
+                        let mut delay_ms = 120u64;
+                        if i + 1 < frames.len() {
+                            let delta = frames[i + 1].timestamp_ms - frames[i].timestamp_ms;
+                            if delta > 20 && delta < 1500 {
+                                delay_ms = delta as u64;
+                            }
+                        }
+                        let mut fr = frames[i].clone();
                         fr.timestamp_ms = now_ms();
                         let _ = srv.frame_tx.try_send(fr);
-                        let _ = i;
-                        thread::sleep(Duration::from_millis(120));
+                        thread::sleep(Duration::from_millis(delay_ms));
                     }
                     if let Ok(mut st) = srv.source_state.lock() {
-                        st.replaying = false;
+                        if st.replay_id == my_replay_id {
+                            st.replaying = false;
+                        }
                     }
                 });
 
@@ -991,6 +1009,7 @@ impl AppServer {
                 let req_model = parsed_req
                     .as_ref()
                     .and_then(|j| j.get_str("local_model").map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or(cfg.local_model);
 
                 if let Err(msg) = crate::llm::parse_loopback_endpoint(&req_ep) {
@@ -1115,9 +1134,21 @@ fn split_host_port(authority: &str, default_port: &str) -> Option<(String, Strin
     if a.is_empty() || a.bytes().any(|b| b <= 0x20 || b == b'/' || b == b'@') {
         return None;
     }
+    let valid_port = |p: &str| -> bool {
+        !p.is_empty()
+            && p.len() <= 5
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().map(|n| n >= 1).unwrap_or(false)
+    };
     if let Some(rest) = a.strip_prefix('[') {
         let (ip, after) = rest.split_once(']')?;
+        if ip.is_empty() {
+            return None;
+        }
         let port = if let Some(p) = after.strip_prefix(':') {
+            if !valid_port(p) {
+                return None;
+            }
             p
         } else if after.is_empty() {
             default_port
@@ -1129,6 +1160,9 @@ fn split_host_port(authority: &str, default_port: &str) -> Option<(String, Strin
     if let Some((h, p)) = a.rsplit_once(':') {
         if h.contains(':') {
             return Some((a.to_ascii_lowercase(), default_port.to_string()));
+        }
+        if h.is_empty() || !valid_port(p) {
+            return None;
         }
         return Some((h.to_ascii_lowercase(), p.to_string()));
     }
@@ -1144,10 +1178,10 @@ fn check_same_origin(req: &HttpRequest) -> Result<(), (u16, &'static str, String
     }
     if let Some(origin) = req.headers.get("origin") {
         let o = origin.trim();
-        let (scheme_port, rest) = if let Some(r) = o.strip_prefix("http://") {
-            ("80", r)
-        } else if let Some(r) = o.strip_prefix("https://") {
-            ("443", r)
+        let (scheme_port, rest) = if o.len() > 7 && o[..7].eq_ignore_ascii_case("http://") {
+            ("80", &o[7..])
+        } else if o.len() > 8 && o[..8].eq_ignore_ascii_case("https://") {
+            ("443", &o[8..])
         } else {
             return Err(json_err(403, "invalid Origin header"));
         };
@@ -1160,7 +1194,8 @@ fn check_same_origin(req: &HttpRequest) -> Result<(), (u16, &'static str, String
         let Some(host_hdr) = req.headers.get("host") else {
             return Err(json_err(403, "missing Host header"));
         };
-        let Some((h_host, h_port)) = split_host_port(host_hdr, scheme_port) else {
+        // WaveMap's direct listener serves plain HTTP, so an omitted Host port defaults to 80 (never Origin's 443).
+        let Some((h_host, h_port)) = split_host_port(host_hdr, "80") else {
             return Err(json_err(403, "invalid Host header"));
         };
         let same_host = o_host == h_host || (is_loopback_host(&o_host) && is_loopback_host(&h_host));
@@ -1171,23 +1206,81 @@ fn check_same_origin(req: &HttpRequest) -> Result<(), (u16, &'static str, String
     Ok(())
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Option<String>, HttpReadError> {
+trait DeadlineRead: Read {
+    fn set_deadline_timeout(&mut self, _dur: Duration) {}
+    fn send_continue_100(&mut self) {}
+}
+
+impl DeadlineRead for &mut TcpStream {
+    fn set_deadline_timeout(&mut self, dur: Duration) {
+        let _ = self.set_read_timeout(Some(dur.max(Duration::from_millis(1))));
+    }
+    fn send_continue_100(&mut self) {
+        let _ = self.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = self.flush();
+    }
+}
+
+impl DeadlineRead for &[u8] {}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn read_bounded_line<R: DeadlineRead>(
+    reader: &mut BufReader<R>,
+    max_len: usize,
+    deadline: Instant,
+    too_large_err: HttpReadError,
+) -> Result<Option<String>, HttpReadError> {
     let mut buf = Vec::with_capacity(128);
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HttpReadError::RequestTimeout);
+        }
+        reader
+            .get_mut()
+            .set_deadline_timeout(deadline.saturating_duration_since(now));
         let available = match reader.fill_buf() {
             Ok(b) => b,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(HttpReadError::RequestTimeout);
+            }
             Err(_) => return Err(HttpReadError::Closed),
         };
         if available.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
             }
-            break;
+            // Reject truncated lines lacking a newline terminator.
+            return Err(HttpReadError::BadRequest);
         }
         if let Some(nl) = available.iter().position(|&b| b == b'\n') {
             let take = nl + 1;
             if buf.len() + take > max_len {
-                return Err(HttpReadError::HeaderTooLarge);
+                return Err(too_large_err);
             }
             buf.extend_from_slice(&available[..take]);
             reader.consume(take);
@@ -1195,7 +1288,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Optio
         } else {
             let take = available.len();
             if buf.len() + take > max_len {
-                return Err(HttpReadError::HeaderTooLarge);
+                return Err(too_large_err);
             }
             buf.extend_from_slice(available);
             reader.consume(take);
@@ -1206,28 +1299,66 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Optio
         .map_err(|_| HttpReadError::BadRequest)
 }
 
-fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
+fn read_exact_deadline<R: DeadlineRead>(
+    reader: &mut BufReader<R>,
+    dst: &mut [u8],
+    deadline: Instant,
+) -> Result<(), HttpReadError> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HttpReadError::RequestTimeout);
+        }
+        reader
+            .get_mut()
+            .set_deadline_timeout(deadline.saturating_duration_since(now));
+        match reader.read(&mut dst[filled..]) {
+            Ok(0) => return Err(HttpReadError::BadRequest),
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(HttpReadError::RequestTimeout);
+            }
+            Err(_) => return Err(HttpReadError::BadRequest),
+        }
+    }
+    Ok(())
+}
+
+fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpReadError> {
     let deadline = Instant::now() + REQUEST_READ_DEADLINE;
     let mut reader = BufReader::new(stream);
-    let Some(req_line) = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? else {
+    let Some(req_line) = read_bounded_line(
+        &mut reader,
+        MAX_REQUEST_LINE_BYTES,
+        deadline,
+        HttpReadError::HeaderTooLarge,
+    )? else {
         return Err(HttpReadError::Closed);
     };
-    if Instant::now() > deadline {
-        return Err(HttpReadError::RequestTimeout);
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() != 3 {
+    let clean_req = req_line
+        .strip_suffix("\r\n")
+        .or_else(|| req_line.strip_suffix('\n'))
+        .ok_or(HttpReadError::BadRequest)?;
+    let mut parts = clean_req.split(' ');
+    let (Some(method_raw), Some(raw_target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return Err(HttpReadError::BadRequest);
-    }
-    let method = parts[0].to_uppercase();
-    let raw_target = parts[1];
-    let version = parts[2];
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    };
+    if method_raw.is_empty()
+        || !method_raw.bytes().all(is_http_tchar)
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
         || !raw_target.starts_with('/')
         || raw_target.bytes().any(|b| b < 0x21 || b == 0x7f)
     {
         return Err(HttpReadError::BadRequest);
     }
+    let method = method_raw.to_string();
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), parse_query(q)),
         None => (raw_target.to_string(), HashMap::new()),
@@ -1236,26 +1367,44 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
     let mut headers = HashMap::new();
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut expect_continue = false;
     let mut header_count = 0;
     loop {
-        if Instant::now() > deadline {
-            return Err(HttpReadError::RequestTimeout);
-        }
-        let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? else {
-            break;
+        let Some(line) = read_bounded_line(
+            &mut reader,
+            MAX_HEADER_LINE_BYTES,
+            deadline,
+            HttpReadError::HeaderTooLarge,
+        )? else {
+            // EOF before terminating blank line must be rejected, never executed.
+            return Err(HttpReadError::BadRequest);
         };
         if line == "\r\n" || line == "\n" {
             break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(HttpReadError::BadRequest);
         }
         header_count += 1;
         if header_count > MAX_HEADERS {
             return Err(HttpReadError::HeaderTooLarge);
         }
-        let Some((k, v)) = line.split_once(':') else {
+        let clean_line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .ok_or(HttpReadError::BadRequest)?;
+        let Some((k, v)) = clean_line.split_once(':') else {
             return Err(HttpReadError::BadRequest);
         };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim();
+        // RFC 9112 section 5.1: reject whitespace or non-tchar in header field-name (no obs-fold / space before ':').
+        if k.is_empty() || !k.bytes().all(is_http_tchar) {
+            return Err(HttpReadError::BadRequest);
+        }
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(HttpReadError::BadRequest);
+        }
+        let key = k.to_ascii_lowercase();
+        let val = v.trim_matches(|c| c == ' ' || c == '\t');
         if key == "content-length" {
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(HttpReadError::BadRequest);
@@ -1275,6 +1424,10 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
                 return Err(HttpReadError::BadRequest);
             }
             is_chunked = true;
+        } else if key == "expect" {
+            if val.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            }
         } else if matches!(key.as_str(), "host" | "origin" | "sec-fetch-site" | "content-type") {
             if key != "content-type" && headers.contains_key(&key) {
                 return Err(HttpReadError::BadRequest);
@@ -1283,22 +1436,40 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
         }
     }
 
+    if version == "HTTP/1.1" && !headers.contains_key("host") {
+        return Err(HttpReadError::BadRequest);
+    }
+
     // Reject HTTP request smuggling attempts carrying both Transfer-Encoding and Content-Length.
     if is_chunked && content_length.is_some() {
         return Err(HttpReadError::BadRequest);
+    }
+
+    if expect_continue && version == "HTTP/1.1" && (is_chunked || content_length.unwrap_or(0) > 0) {
+        reader.get_mut().send_continue_100();
     }
 
     let body = if is_chunked {
         let mut buf = Vec::new();
         let mut chunk_count = 0usize;
         loop {
-            if Instant::now() > deadline {
-                return Err(HttpReadError::RequestTimeout);
-            }
-            let Some(size_line) = read_bounded_line(&mut reader, 128)? else {
+            let Some(size_line) = read_bounded_line(
+                &mut reader,
+                128,
+                deadline,
+                HttpReadError::BadRequest,
+            )? else {
                 return Err(HttpReadError::BadRequest);
             };
-            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let clean_size = size_line
+                .strip_suffix("\r\n")
+                .or_else(|| size_line.strip_suffix('\n'))
+                .ok_or(HttpReadError::BadRequest)?;
+            let size_hex = clean_size
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(|c| c == ' ' || c == '\t');
             if size_hex.is_empty()
                 || size_hex.len() > 16
                 || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1307,6 +1478,25 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
             }
             let size = usize::from_str_radix(size_hex, 16).map_err(|_| HttpReadError::BadRequest)?;
             if size == 0 {
+                // Consume optional trailer headers and mandatory terminating blank line.
+                let mut trailers = 0usize;
+                loop {
+                    let Some(tline) = read_bounded_line(
+                        &mut reader,
+                        MAX_HEADER_LINE_BYTES,
+                        deadline,
+                        HttpReadError::BadRequest,
+                    )? else {
+                        return Err(HttpReadError::BadRequest);
+                    };
+                    if tline == "\r\n" || tline == "\n" {
+                        break;
+                    }
+                    trailers += 1;
+                    if trailers > MAX_HEADERS {
+                        return Err(HttpReadError::HeaderTooLarge);
+                    }
+                }
                 break;
             }
             chunk_count += 1;
@@ -1318,10 +1508,13 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
             }
             let start = buf.len();
             buf.resize(start + size, 0);
-            reader
-                .read_exact(&mut buf[start..start + size])
-                .map_err(|_| HttpReadError::BadRequest)?;
-            let Some(crlf) = read_bounded_line(&mut reader, 16)? else {
+            read_exact_deadline(&mut reader, &mut buf[start..start + size], deadline)?;
+            let Some(crlf) = read_bounded_line(
+                &mut reader,
+                16,
+                deadline,
+                HttpReadError::BadRequest,
+            )? else {
                 return Err(HttpReadError::BadRequest);
             };
             if crlf != "\r\n" && crlf != "\n" {
@@ -1331,12 +1524,7 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
         String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)?
     } else if let Some(cl) = content_length.filter(|&n| n > 0) {
         let mut buf = vec![0u8; cl];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|_| HttpReadError::BadRequest)?;
-        if Instant::now() > deadline {
-            return Err(HttpReadError::RequestTimeout);
-        }
+        read_exact_deadline(&mut reader, &mut buf, deadline)?;
         String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)?
     } else {
         String::new()
@@ -1355,7 +1543,8 @@ fn parse_query(q: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in q.split('&').take(MAX_QUERY_PARAMS) {
         if let Some((k, v)) = pair.split_once('=') {
-            map.insert(percent_decode(k), percent_decode(v));
+            map.entry(percent_decode(k))
+                .or_insert_with(|| percent_decode(v));
         }
     }
     map
@@ -1366,7 +1555,11 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
             if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
                 if let Ok(b) = u8::from_str_radix(hex, 16) {
                     out.push(b);
@@ -1408,6 +1601,7 @@ fn write_http_response_with_headers<W: Write>(
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -1415,6 +1609,16 @@ fn write_http_response_with_headers<W: Write>(
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
+    if status == 204 {
+        write!(
+            stream,
+            "HTTP/1.1 204 {reason}\r\n\
+             Cache-Control: no-store\r\n\
+             {sec_headers}\
+             Connection: close\r\n\r\n"
+        )?;
+        return stream.flush();
+    }
     write!(
         stream,
         "HTTP/1.1 {status} {reason}\r\n\
