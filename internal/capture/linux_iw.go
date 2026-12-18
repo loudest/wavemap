@@ -44,15 +44,8 @@ func NewLinuxIWSource(iface string, pollInterval time.Duration) *LinuxIWSource {
 	if pollInterval <= 0 {
 		pollInterval = 250 * time.Millisecond
 	}
-	if iface == "" {
-		if detected := DetectLinuxWirelessInterfaces(); len(detected) > 0 {
-			iface = detected[0]
-		} else {
-			iface = "wlan0"
-		}
-	}
 	return &LinuxIWSource{
-		iface:        iface,
+		iface:        strings.TrimSpace(iface),
 		pollInterval: pollInterval,
 		scanInterval: 2500 * time.Millisecond,
 		msg:          "initializing Linux iw scanner",
@@ -60,7 +53,14 @@ func NewLinuxIWSource(iface string, pollInterval time.Duration) *LinuxIWSource {
 }
 
 func (s *LinuxIWSource) Mode() model.SourceMode { return model.SourceLinuxIW }
-func (s *LinuxIWSource) InterfaceName() string  { return s.iface }
+func (s *LinuxIWSource) InterfaceName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.iface != "" {
+		return s.iface
+	}
+	return "auto"
+}
 
 func (s *LinuxIWSource) Status() (bool, string) {
 	s.mu.RLock()
@@ -77,10 +77,20 @@ func (s *LinuxIWSource) setStatus(ok bool, msg string) {
 
 func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame) error {
 	if runtime.GOOS != "linux" {
-		s.setStatus(false, fmt.Sprintf("linux_iw requires Linux (current OS: %s); switch to Simulator or UDP CSI mode", runtime.GOOS))
+		s.setStatus(false, fmt.Sprintf("linux_iw requires Linux (current OS: %s); switch to MacOS CoreWLAN or Simulator mode", runtime.GOOS))
 		<-ctx.Done()
 		return nil
 	}
+
+	validIface, err := ValidateLinuxWiFiInterface(s.iface)
+	if err != nil {
+		s.setStatus(false, err.Error())
+		<-ctx.Done()
+		return nil
+	}
+	s.mu.Lock()
+	s.iface = validIface
+	s.mu.Unlock()
 
 	iwPath, iwErr := exec.LookPath("iw")
 	nmcliPath, nmcliErr := exec.LookPath("nmcli")

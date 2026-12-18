@@ -12,7 +12,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::capture::detect_wireless_interfaces;
+use crate::capture::{detect_wireless_interfaces, validate_source_wifi_interface};
 use crate::json::Json;
 use crate::model::SourceMode;
 use crate::rfmath::round2;
@@ -81,6 +81,11 @@ fn main() {
     }
 
     let mode = resolve_mode(&mode_str);
+    if !iface.trim().is_empty() && !iface.trim().eq_ignore_ascii_case("auto") {
+        if let Err(msg) = validate_source_wifi_interface(mode, &iface) {
+            eprintln!("WARNING: {msg}");
+        }
+    }
     let bind_addr = if listen_addr.starts_with(':') {
         format!("0.0.0.0{listen_addr}")
     } else {
@@ -132,7 +137,7 @@ fn resolve_mode(flag_val: &str) -> SourceMode {
         "macos_wifi" => SourceMode::MacOSWifi,
         "udp_csi" => SourceMode::UdpCsi,
         _ => {
-            if cfg!(target_os = "macos") {
+            if cfg!(target_os = "macos") && !detect_wireless_interfaces().is_empty() {
                 SourceMode::MacOSWifi
             } else if cfg!(target_os = "linux") && !detect_wireless_interfaces().is_empty() {
                 SourceMode::LinuxIW

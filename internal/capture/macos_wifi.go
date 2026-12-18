@@ -30,27 +30,27 @@ type MacOSWifiSource struct {
 	ssidRedacted  bool
 }
 
-// NewMacOSWifiSource creates a macOS Wi-Fi scanner.
+// NewMacOSWifiSource creates a MacOS Wi-Fi scanner.
 func NewMacOSWifiSource(iface string, pollInterval time.Duration) *MacOSWifiSource {
 	if pollInterval <= 0 {
 		pollInterval = 3 * time.Second
 	}
-	if iface == "" || iface == "auto" {
-		if detected := DetectMacOSWirelessInterfaces(); len(detected) > 0 {
-			iface = detected[0]
-		} else {
-			iface = "en0"
-		}
-	}
 	return &MacOSWifiSource{
-		iface:        iface,
+		iface:        strings.TrimSpace(iface),
 		pollInterval: pollInterval,
-		msg:          "initializing macOS Wi-Fi scanner",
+		msg:          "initializing MacOS Wi-Fi scanner",
 	}
 }
 
 func (s *MacOSWifiSource) Mode() model.SourceMode { return model.SourceMacOSWifi }
-func (s *MacOSWifiSource) InterfaceName() string  { return s.iface }
+func (s *MacOSWifiSource) InterfaceName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.iface != "" {
+		return s.iface
+	}
+	return "auto"
+}
 
 func (s *MacOSWifiSource) Status() (bool, string) {
 	s.mu.RLock()
@@ -65,36 +65,143 @@ func (s *MacOSWifiSource) setStatus(ok bool, msg string) {
 	s.mu.Unlock()
 }
 
-// DetectMacOSWirelessInterfaces returns Wi-Fi device names on macOS via `networksetup`.
-func DetectMacOSWirelessInterfaces() []string {
+// MacHardwarePort represents a hardware port reported by `networksetup -listallhardwareports`.
+type MacHardwarePort struct {
+	PortName string
+	Device   string
+	IsWiFi   bool
+}
+
+func hasASCIIWord(lower, word string) bool {
+	parts := strings.FieldsFunc(lower, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, p := range parts {
+		if p == word {
+			return true
+		}
+	}
+	return false
+}
+
+func isMacOSWiFiPort(portName, device string) bool {
+	dev := strings.ToLower(strings.TrimSpace(device))
+	if dev == "" ||
+		strings.HasPrefix(dev, "awdl") ||
+		strings.HasPrefix(dev, "llw") ||
+		strings.HasPrefix(dev, "bridge") ||
+		strings.HasPrefix(dev, "utun") ||
+		strings.HasPrefix(dev, "lo") ||
+		strings.HasPrefix(dev, "anpi") ||
+		strings.HasPrefix(dev, "ap") {
+		return false
+	}
+	low := strings.ToLower(portName)
+	looksWiFi := strings.Contains(low, "wi-fi") ||
+		strings.Contains(low, "wifi") ||
+		strings.Contains(low, "airport") ||
+		strings.Contains(low, "802.11") ||
+		hasASCIIWord(low, "wlan")
+	looksWiredOrVirtual := strings.Contains(low, "ethernet") ||
+		hasASCIIWord(low, "lan") ||
+		strings.Contains(low, "thunderbolt") ||
+		strings.Contains(low, "bridge") ||
+		strings.Contains(low, "bluetooth") ||
+		strings.Contains(low, "firewire") ||
+		strings.Contains(low, "modem") ||
+		hasASCIIWord(low, "vpn")
+	return looksWiFi && !looksWiredOrVirtual
+}
+
+// ParseMacOSHardwarePorts parses `networksetup -listallhardwareports` into structured ports.
+func ParseMacOSHardwarePorts(raw string) []MacHardwarePort {
+	var ports []MacHardwarePort
+	curPort := ""
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "Hardware Port:") {
+			curPort = strings.TrimSpace(strings.TrimPrefix(t, "Hardware Port:"))
+		} else if curPort != "" && strings.HasPrefix(t, "Device:") {
+			dev := strings.TrimSpace(strings.TrimPrefix(t, "Device:"))
+			if dev != "" {
+				ports = append(ports, MacHardwarePort{
+					PortName: curPort,
+					Device:   dev,
+					IsWiFi:   isMacOSWiFiPort(curPort, dev),
+				})
+			}
+			curPort = ""
+		}
+	}
+	return ports
+}
+
+// ValidateMacOSWiFiInterfaceWith verifies that the requested (or auto-selected) MacOS interface is Wi-Fi, not Ethernet.
+func ValidateMacOSWiFiInterfaceWith(requested string, ports []MacHardwarePort) (string, error) {
+	req := strings.TrimSpace(requested)
+	var wifiIfaces []string
+	for _, p := range ports {
+		if p.IsWiFi {
+			wifiIfaces = append(wifiIfaces, p.Device)
+		}
+	}
+	availHint := "none detected"
+	if len(wifiIfaces) > 0 {
+		availHint = strings.Join(wifiIfaces, ", ")
+	}
+	if req == "" || strings.EqualFold(req, "auto") {
+		if len(wifiIfaces) > 0 {
+			return wifiIfaces[0], nil
+		}
+		return "", fmt.Errorf("no Wi-Fi interface detected on MacOS (Ethernet interfaces are not supported for Wi-Fi scanning)")
+	}
+	for _, w := range wifiIfaces {
+		if w == req {
+			return req, nil
+		}
+	}
+	for _, p := range ports {
+		if p.Device == req {
+			return "", fmt.Errorf("interface '%s' is not Wi-Fi (%s); select a Wi-Fi interface instead (detected Wi-Fi: %s)", req, p.PortName, availHint)
+		}
+	}
+	return "", fmt.Errorf("interface '%s' is not a MacOS Wi-Fi interface (detected Wi-Fi: %s)", req, availHint)
+}
+
+func listMacOSHardwarePorts() []MacHardwarePort {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
 	out, err := exec.Command("networksetup", "-listallhardwareports").CombinedOutput()
-	if err == nil {
-		var ifaces []string
-		sawWifi := false
-		for _, line := range strings.Split(string(out), "\n") {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "Hardware Port:") {
-				low := strings.ToLower(t)
-				sawWifi = strings.Contains(low, "wi-fi") || strings.Contains(low, "airport")
-			} else if sawWifi && strings.HasPrefix(t, "Device:") {
-				dev := strings.TrimSpace(strings.TrimPrefix(t, "Device:"))
-				if dev != "" {
-					ifaces = append(ifaces, dev)
-				}
-				sawWifi = false
-			}
-		}
-		if len(ifaces) > 0 {
-			return ifaces
-		}
+	if err != nil {
+		return nil
 	}
-	return []string{"en0"}
+	return ParseMacOSHardwarePorts(string(out))
 }
 
-// SSIDMetadata exposes known/connected SSIDs and redaction status on macOS.
+// DetectMacOSWirelessInterfaces returns verified Wi-Fi device names on MacOS (excluding Ethernet/Thunderbolt/bridges).
+func DetectMacOSWirelessInterfaces() []string {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	var ifaces []string
+	for _, p := range listMacOSHardwarePorts() {
+		if p.IsWiFi {
+			ifaces = append(ifaces, p.Device)
+		}
+	}
+	return ifaces
+}
+
+// ValidateMacOSWiFiInterface ensures the requested (or auto-selected) MacOS interface is Wi-Fi and not Ethernet.
+func ValidateMacOSWiFiInterface(requested string) (string, error) {
+	if runtime.GOOS != "darwin" {
+		return "", fmt.Errorf("macos_wifi requires MacOS (current OS: %s)", runtime.GOOS)
+	}
+	return ValidateMacOSWiFiInterfaceWith(requested, listMacOSHardwarePorts())
+}
+
+// SSIDMetadata exposes known/connected SSIDs and redaction status on MacOS.
 func (s *MacOSWifiSource) SSIDMetadata() (connected string, known []string, redacted bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -107,7 +214,11 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 		return nil
 	}
 	if iface == "" || iface == "auto" {
-		iface = "en0"
+		detected := DetectMacOSWirelessInterfaces()
+		if len(detected) == 0 {
+			return nil
+		}
+		iface = detected[0]
 	}
 	out, err := exec.Command("networksetup", "-listpreferredwirelessnetworks", iface).Output()
 	if err != nil {
@@ -133,12 +244,22 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 
 func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFrame) error {
 	if runtime.GOOS != "darwin" {
-		s.setStatus(false, fmt.Sprintf("macos_wifi requires macOS (current OS: %s); switch to Linux iw or Simulator mode", runtime.GOOS))
+		s.setStatus(false, fmt.Sprintf("macos_wifi requires MacOS (current OS: %s); switch to Linux iw or Simulator mode", runtime.GOOS))
 		<-ctx.Done()
 		return nil
 	}
 
-	known := ListMacOSPreferredSSIDs(s.iface)
+	validIface, err := ValidateMacOSWiFiInterface(s.iface)
+	if err != nil {
+		s.setStatus(false, err.Error())
+		<-ctx.Done()
+		return nil
+	}
+	s.mu.Lock()
+	s.iface = validIface
+	s.mu.Unlock()
+
+	known := ListMacOSPreferredSSIDs(validIface)
 	s.mu.Lock()
 	s.knownSSIDs = known
 	if len(known) > 0 {
@@ -146,7 +267,7 @@ func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFram
 	}
 	s.mu.Unlock()
 
-	s.setStatus(true, fmt.Sprintf("scanning macOS Wi-Fi on %s via system_profiler", s.iface))
+	s.setStatus(true, fmt.Sprintf("scanning MacOS Wi-Fi on %s via system_profiler", validIface))
 
 	matcher := NewRedactedAPMatcher()
 	runScan := func() {
@@ -157,13 +278,14 @@ func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFram
 			s.setStatus(false, fmt.Sprintf("system_profiler scan failed: %v", err))
 			return
 		}
-		ifaceName, samples := parseSystemProfilerJSONWithMatcher(raw, s.iface, "local", matcher, time.Now())
+		curIface := s.InterfaceName()
+		ifaceName, samples := parseSystemProfilerJSONWithMatcher(raw, curIface, "local", matcher, time.Now())
 		if len(samples) == 0 {
-			s.setStatus(false, fmt.Sprintf("macOS Wi-Fi scan returned 0 APs on %s (ensure Wi-Fi is enabled)", s.iface))
+			s.setStatus(false, fmt.Sprintf("MacOS Wi-Fi scan returned 0 APs on %s (ensure Wi-Fi is enabled)", curIface))
 			return
 		}
 		if ifaceName != "" {
-			s.iface = ifaceName
+			curIface = ifaceName
 		}
 
 		anyRedacted := false
@@ -186,6 +308,7 @@ func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFram
 		}
 
 		s.mu.Lock()
+		s.iface = curIface
 		s.healthy = true
 		s.connectedSSID = connName
 		s.ssidRedacted = anyRedacted
@@ -193,7 +316,7 @@ func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFram
 		if connName != "" {
 			note = " | Wi-Fi: " + connName
 		}
-		s.msg = fmt.Sprintf("macOS AirPort: %d APs on %s%s", len(samples), s.iface, note)
+		s.msg = fmt.Sprintf("MacOS AirPort: %d APs on %s%s", len(samples), curIface, note)
 		s.mu.Unlock()
 
 		frame := model.SignalFrame{

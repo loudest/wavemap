@@ -61,7 +61,13 @@ func (s *LinuxProcSource) setStatus(ok bool, msg string) {
 
 func (s *LinuxProcSource) Start(ctx context.Context, out chan<- model.SignalFrame) error {
 	if runtime.GOOS != "linux" {
-		s.setStatus(false, fmt.Sprintf("/proc/net/wireless is Linux-only (current OS: %s); use Simulator or UDP CSI mode", runtime.GOOS))
+		s.setStatus(false, fmt.Sprintf("/proc/net/wireless is Linux-only (current OS: %s); use MacOS CoreWLAN or Simulator mode", runtime.GOOS))
+		<-ctx.Done()
+		return nil
+	}
+
+	if _, err := ValidateLinuxWiFiInterface(s.iface); err != nil {
+		s.setStatus(false, err.Error())
 		<-ctx.Done()
 		return nil
 	}

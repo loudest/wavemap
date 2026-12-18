@@ -8,25 +8,25 @@
     floorplan: null,
     telemetry: null,
     tool: "orbit",
-    camPreset: "side",
+    camPreset: "top",
     last3DCamPreset: "side",
-    auto2DFromLayers: false,
+    auto2DFromLayers: true,
     reliefMode: "fused", // "fused" | "motion" | "signal"
     autoMesh: true,
     meshMaxNodes: 7,
     layers: {
-      above: true,
+      above: false,
       room: true,
-      below: true,
+      below: false,
       wireframe: true,
       heatmap: true,
       links: true,
       sweep: true,
     },
     cam: {
-      yaw: -0.18,
-      pitch: 0.19,
-      zoom: 1.15,
+      yaw: 0.0,
+      pitch: Math.PI / 2,
+      zoom: 1.16,
     },
     orbitDrag: null,
     hoverWorld: null,
@@ -1405,7 +1405,10 @@
     const backendName = snap.capture.backend ? `${snap.capture.backend} | ` : "";
     const osName = snap.capture.os || "linux";
     el.osBadge.textContent = `${backendName}${osName}`;
-    el.sourceIface.placeholder = (osName === "macos" || osName === "darwin") ? "en0 (auto)" : "wlan0 (auto)";
+    const firstWifi = snap.capture.available_ifaces?.[0];
+    el.sourceIface.placeholder = firstWifi
+      ? `${firstWifi} (auto Wi-Fi)`
+      : (osName === "macos" || osName === "darwin") ? "auto (Wi-Fi)" : "auto (Wi-Fi)";
     const surveyTotal = String(snap.fingerprint_count || 0);
     el.surveyCount.textContent = surveyTotal;
     if (el.surveyCount2d) el.surveyCount2d.textContent = surveyTotal;
@@ -1801,7 +1804,7 @@
       covStr = snap.coverage_grid.values[idx].toFixed(1);
       motStr = snap.motion_grid.values[idx].toFixed(2);
     }
-    el.cursorReadout.textContent = `3D Floor: (${w.x.toFixed(2)}m, ${w.y.toFixed(2)}m) | Signal: ${covStr} dBm | Motion: ${motStr}`;
+    el.cursorReadout.textContent = `${is2DMode() ? "2D" : "3D"} Floor: (${w.x.toFixed(2)}m, ${w.y.toFixed(2)}m) | Signal: ${covStr} dBm | Motion: ${motStr}`;
   });
 
   floorCanvas.addEventListener("pointerup", async (e) => {
@@ -2155,6 +2158,8 @@
 
   async function init() {
     applyUdpCsiUiState();
+    syncLayerButtons();
+    syncLegendMode();
     try {
       const data = await api("GET", "/api/state");
       state.floorplan = data.floorplan;

@@ -26,7 +26,7 @@ This repository is structured as an agentic codebase with an executable verifica
 3. **Dual-Backend Parity**:
    - Any change to REST endpoints, SSE payload fields, floorplan schema, RF math, Mesh locking, or trail retention MUST be implemented identically in both `rust/` and `internal/`.
 4. **Core Product Behavior**:
-   - Single-room 3D topography by default (`Side Z-Slice` default camera), scanning Above (+Z), Current Room (0m), and Below (-Z) with wireframes and heatmaps.
+   - Default `Top 2D` single-room view on initial load with `Above (+Z)` and `Below (-Z)` disabled; enabling either vertical layer (or selecting `Side Z-Slice` / `3D Orbit`) activates 3D topography scanning Above (+Z), Current Room (0m), and Below (-Z) with wireframes and heatmaps.
    - Static Mesh and Wi-Fi node placement: lock discovered coordinates so nodes never jiggle on live RSSI fluctuation.
    - When Mesh Auto-Mapper is OFF (`auto_mesh: false`), retain the single primary connected router and identify its location prominently in the UI (`ROUTER LOCATION (FROM YOU)`, `ROUTER:` canvas badge, `[ROUTER]` sidebar card).
    - Distinct 3D vs 2D markers: 3D uses dark red Pyramid (`YOU`), shaded Cubes (Wi-Fi/Mesh), and multi-color Orbs (Targets); 2D (`Top 2D`) uses dark red Triangle (`YOU`), Squares (Wi-Fi/Mesh), and multi-color Circles (Targets).

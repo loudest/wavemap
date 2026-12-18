@@ -2,10 +2,12 @@ package capture
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 
 	"wavemap/internal/model"
 )
@@ -18,7 +20,7 @@ type Source interface {
 	Start(ctx context.Context, out chan<- model.SignalFrame) error
 }
 
-// DetectWirelessInterfaces discovers wireless interfaces on either Linux or macOS.
+// DetectWirelessInterfaces discovers verified Wi-Fi interfaces on either Linux or MacOS (excluding Ethernet).
 func DetectWirelessInterfaces() []string {
 	if runtime.GOOS == "darwin" {
 		return DetectMacOSWirelessInterfaces()
@@ -26,28 +28,144 @@ func DetectWirelessInterfaces() []string {
 	return DetectLinuxWirelessInterfaces()
 }
 
-// DetectLinuxWirelessInterfaces discovers wireless network interfaces via /sys/class/net/*/wireless.
-func DetectLinuxWirelessInterfaces() []string {
-	if runtime.GOOS != "linux" {
-		return nil
+// IsLinuxSysfsWiFi checks whether an interface under sysNetDir (usually /sys/class/net)
+// is a real IEEE 802.11 Wi-Fi device and NOT Ethernet, loopback, bridge, or virtual.
+func IsLinuxSysfsWiFi(sysNetDir, iface string) bool {
+	name := strings.TrimSpace(iface)
+	if name == "" || name == "lo" || strings.Contains(name, "/") || strings.Contains(name, "..") {
+		return false
 	}
-	entries, err := os.ReadDir("/sys/class/net")
+	base := filepath.Join(sysNetDir, name)
+	if _, err := os.Stat(base); err != nil {
+		return false
+	}
+	if raw, err := os.ReadFile(filepath.Join(base, "uevent")); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "DEVTYPE=") {
+				dt := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(t, "DEVTYPE=")))
+				if dt == "wlan" {
+					return true
+				}
+				switch dt {
+				case "bridge", "vlan", "bond", "wwan", "dsa", "veth", "tun", "tap", "dummy", "wireguard":
+					return false
+				}
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(base, "wireless")); err == nil {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(base, "phy80211")); err == nil {
+		return true
+	}
+	return false
+}
+
+func classifyLinuxNonWiFi(sysNetDir, iface string) string {
+	base := filepath.Join(sysNetDir, iface)
+	if _, err := os.Stat(base); err == nil {
+		if raw, err := os.ReadFile(filepath.Join(base, "uevent")); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				t := strings.TrimSpace(line)
+				if strings.HasPrefix(t, "DEVTYPE=") {
+					if dt := strings.TrimSpace(strings.TrimPrefix(t, "DEVTYPE=")); dt != "" {
+						return fmt.Sprintf("non-wireless (%s)", dt)
+					}
+				}
+			}
+		}
+		if raw, err := os.ReadFile(filepath.Join(base, "type")); err == nil {
+			switch strings.TrimSpace(string(raw)) {
+			case "772":
+				return "loopback"
+			case "1":
+				return "Ethernet"
+			}
+		}
+		return "non-wireless"
+	}
+	low := strings.ToLower(iface)
+	switch {
+	case strings.HasPrefix(low, "eth"), strings.HasPrefix(low, "enp"), strings.HasPrefix(low, "eno"), strings.HasPrefix(low, "ens"):
+		return "Ethernet"
+	case low == "lo":
+		return "loopback"
+	default:
+		return "not a Wi-Fi interface"
+	}
+}
+
+// DetectLinuxWirelessInterfacesIn discovers verified Wi-Fi interfaces inside a sysfs net directory.
+func DetectLinuxWirelessInterfacesIn(sysNetDir string) []string {
+	entries, err := os.ReadDir(sysNetDir)
 	if err != nil {
 		return nil
 	}
 	var ifaces []string
 	for _, entry := range entries {
 		name := entry.Name()
-		wirelessPath := filepath.Join("/sys/class/net", name, "wireless")
-		if _, err := os.Stat(wirelessPath); err == nil {
-			ifaces = append(ifaces, name)
-			continue
-		}
-		phyPath := filepath.Join("/sys/class/net", name, "phy80211")
-		if _, err := os.Stat(phyPath); err == nil {
+		if IsLinuxSysfsWiFi(sysNetDir, name) {
 			ifaces = append(ifaces, name)
 		}
 	}
 	sort.Strings(ifaces)
 	return ifaces
+}
+
+// ValidateLinuxWiFiInterfaceIn ensures the requested (or auto-selected) Linux interface is Wi-Fi, not Ethernet.
+func ValidateLinuxWiFiInterfaceIn(sysNetDir, requested string) (string, error) {
+	req := strings.TrimSpace(requested)
+	wifiIfaces := DetectLinuxWirelessInterfacesIn(sysNetDir)
+	availHint := "none detected"
+	if len(wifiIfaces) > 0 {
+		availHint = strings.Join(wifiIfaces, ", ")
+	}
+	if req == "" || strings.EqualFold(req, "auto") {
+		if len(wifiIfaces) > 0 {
+			return wifiIfaces[0], nil
+		}
+		return "", fmt.Errorf("no Wi-Fi interface detected on Linux (Ethernet interfaces cannot scan Wi-Fi RF)")
+	}
+	if IsLinuxSysfsWiFi(sysNetDir, req) {
+		return req, nil
+	}
+	kind := classifyLinuxNonWiFi(sysNetDir, req)
+	if kind == "not a Wi-Fi interface" {
+		return "", fmt.Errorf("interface '%s' is not a Linux Wi-Fi interface (detected Wi-Fi: %s)", req, availHint)
+	}
+	return "", fmt.Errorf("interface '%s' is %s, not Wi-Fi; select a Wi-Fi interface instead (detected Wi-Fi: %s)", req, kind, availHint)
+}
+
+// DetectLinuxWirelessInterfaces discovers wireless network interfaces via /sys/class/net/*/{wireless,phy80211,uevent}.
+func DetectLinuxWirelessInterfaces() []string {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	return DetectLinuxWirelessInterfacesIn("/sys/class/net")
+}
+
+// ValidateLinuxWiFiInterface ensures the requested (or auto-selected) Linux interface is Wi-Fi and not Ethernet.
+func ValidateLinuxWiFiInterface(requested string) (string, error) {
+	if runtime.GOOS != "linux" {
+		return "", fmt.Errorf("Linux Wi-Fi capture requires Linux (current OS: %s)", runtime.GOOS)
+	}
+	return ValidateLinuxWiFiInterfaceIn("/sys/class/net", requested)
+}
+
+// ValidateSourceWiFiInterface rejects Ethernet or non-wireless interfaces for Wi-Fi capture modes on the current OS.
+func ValidateSourceWiFiInterface(mode model.SourceMode, iface string) (string, error) {
+	trimmed := strings.TrimSpace(iface)
+	switch mode {
+	case model.SourceMacOSWifi:
+		if runtime.GOOS == "darwin" {
+			return ValidateMacOSWiFiInterface(trimmed)
+		}
+	case model.SourceLinuxIW, model.SourceLinuxProc:
+		if runtime.GOOS == "linux" {
+			return ValidateLinuxWiFiInterface(trimmed)
+		}
+	}
+	return trimmed, nil
 }

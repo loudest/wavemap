@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap 3D - Wi-Fi Mesh Topography &amp; Volumetric Movement Scanner</title>
-  <link rel="stylesheet" href="/styles.css?v=3d10" />
+  <link rel="stylesheet" href="/styles.css?v=3d12" />
 </head>
 <body>
   <div class="app-shell">
@@ -94,7 +94,7 @@
             <div class="field-row" id="iface-row">
               <label class="field">
                 <span>Interface</span>
-                <input id="source-iface" type="text" placeholder="en0 (auto)" list="iface-list" />
+                <input id="source-iface" type="text" placeholder="auto (Wi-Fi)" list="iface-list" />
                 <datalist id="iface-list"></datalist>
               </label>
               <label id="udp-addr-field" class="field hidden">
@@ -216,9 +216,9 @@
       <section class="stage">
         <div class="stage-toolbar">
           <div class="tool-group" id="camera-group" role="toolbar" aria-label="3D Camera presets">
-            <button class="cam-btn active" data-cam="side" title="Default side elevation profile showing Above / Room / Below">Side Z-Slice</button>
+            <button class="cam-btn" data-cam="side" title="Side elevation 3D profile showing Above / Room / Below">Side Z-Slice</button>
             <button class="cam-btn" data-cam="iso" title="Isometric 3D topography view (drag to orbit, scroll to zoom)">3D Orbit</button>
-            <button class="cam-btn" data-cam="top" title="Top-down plan view">Top 2D</button>
+            <button class="cam-btn active" data-cam="top" title="Default top-down 2D plan view">Top 2D</button>
             <button class="cam-btn" id="btn-zoom-in" title="Zoom in">+</button>
             <button class="cam-btn" id="btn-zoom-out" title="Zoom out">-</button>
           </div>
@@ -231,9 +231,9 @@
           </div>
 
           <div class="layer-group" id="layer-group">
-            <button class="layer-btn active" data-layer="above" title="Toggle upper stratum (disabling both Above and Below switches to 2D mode)">Above (+Z)</button>
+            <button class="layer-btn" data-layer="above" title="Toggle upper stratum (enabling Above or Below switches to 3D mode)">Above (+Z)</button>
             <button class="layer-btn active" data-layer="room">Room (0m)</button>
-            <button class="layer-btn active" data-layer="below" title="Toggle lower stratum (disabling both Above and Below switches to 2D mode)">Below (-Z)</button>
+            <button class="layer-btn" data-layer="below" title="Toggle lower stratum (enabling Above or Below switches to 3D mode)">Below (-Z)</button>
             <button class="layer-btn active" data-layer="wireframe">Wireframe</button>
             <button class="layer-btn active" data-layer="heatmap">Heatmap</button>
             <button class="layer-btn active" data-layer="links">Mesh Links</button>
@@ -288,8 +288,8 @@
         </div>
 
         <footer class="stage-footer">
-          <div id="cursor-readout" class="mono">3D Floor: -- | Signal: -- dBm | Motion: -- | Drag to orbit</div>
-          <div id="legend-3d" class="legend">
+          <div id="cursor-readout" class="mono">2D Floor: -- | Signal: -- dBm | Motion: --</div>
+          <div id="legend-3d" class="legend hidden">
             <span class="legend-item">
               <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
                 <polygon points="7,1 1,11 7,13" fill="#7f1d1d" stroke="#fca5a5" stroke-width="0.9" />
@@ -335,7 +335,7 @@
             </span>
             <span class="legend-item"><i class="swatch swatch-survey"></i>Survey (<span id="survey-count">0</span>)</span>
           </div>
-          <div id="legend-2d" class="legend hidden">
+          <div id="legend-2d" class="legend">
             <span class="legend-item"><i class="swatch-tri"></i>YOU (Triangle)</span>
             <span class="legend-item"><i class="swatch swatch-primary"></i>Wi-Fi (Square)</span>
             <span class="legend-item"><i class="swatch swatch-above"></i>Mesh Above</span>
@@ -399,6 +399,6 @@
     </main>
   </div>
 
-  <script src="/app.js?v=3d10"></script>
+  <script src="/app.js?v=3d12"></script>
 </body>
 </html>

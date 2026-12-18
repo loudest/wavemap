@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,6 +36,11 @@ func main() {
 	flag.Parse()
 
 	mode := resolveMode(*modeStr)
+	if trimmed := strings.TrimSpace(*iface); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
+		if _, err := capture.ValidateSourceWiFiInterface(mode, trimmed); err != nil {
+			log.Printf("WARNING: %v", err)
+		}
+	}
 
 	srv, err := server.New(server.Config{
 		ListenAddr:  *listenAddr,
@@ -90,7 +96,7 @@ func resolveMode(flagVal string) model.SourceMode {
 	case "udp_csi":
 		return model.SourceUDPCSI
 	default:
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" && len(capture.DetectMacOSWirelessInterfaces()) > 0 {
 			return model.SourceMacOSWifi
 		}
 		if runtime.GOOS == "linux" && len(capture.DetectLinuxWirelessInterfaces()) > 0 {

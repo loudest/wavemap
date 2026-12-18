@@ -25,24 +25,153 @@ pub fn detect_wireless_interfaces() -> Vec<String> {
     detect_linux_wireless_interfaces()
 }
 
-/// Discovers wireless network interfaces on Linux via /sys/class/net/*/{wireless,phy80211}.
-pub fn detect_linux_wireless_interfaces() -> Vec<String> {
-    if !cfg!(target_os = "linux") {
-        return Vec::new();
+/// Checks whether a Linux interface under `sys_net_dir` (normally `/sys/class/net`)
+/// is a real IEEE 802.11 Wi-Fi interface and NOT Ethernet, loopback, bridge, or virtual.
+pub fn is_linux_sysfs_wifi(sys_net_dir: &Path, iface: &str) -> bool {
+    let name = iface.trim();
+    if name.is_empty() || name == "lo" || name.contains('/') || name.contains("..") {
+        return false;
     }
-    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+    let base = sys_net_dir.join(name);
+    if !base.exists() {
+        return false;
+    }
+    if let Ok(uevent) = fs::read_to_string(base.join("uevent")) {
+        for line in uevent.lines() {
+            if let Some(devtype) = line.trim().strip_prefix("DEVTYPE=") {
+                let dt = devtype.trim().to_ascii_lowercase();
+                if dt == "wlan" {
+                    return true;
+                }
+                if matches!(
+                    dt.as_str(),
+                    "bridge" | "vlan" | "bond" | "wwan" | "dsa" | "veth" | "tun" | "tap" | "dummy" | "wireguard"
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    base.join("wireless").exists() || base.join("phy80211").exists()
+}
+
+fn classify_linux_non_wifi(sys_net_dir: &Path, iface: &str) -> String {
+    let base = sys_net_dir.join(iface);
+    if base.exists() {
+        if let Ok(uevent) = fs::read_to_string(base.join("uevent")) {
+            for line in uevent.lines() {
+                if let Some(devtype) = line.trim().strip_prefix("DEVTYPE=") {
+                    let dt = devtype.trim();
+                    if !dt.is_empty() {
+                        return format!("non-wireless ({dt})");
+                    }
+                }
+            }
+        }
+        if let Ok(t) = fs::read_to_string(base.join("type")) {
+            match t.trim() {
+                "772" => return "loopback".to_string(),
+                "1" => return "Ethernet".to_string(),
+                _ => {}
+            }
+        }
+        return "non-wireless".to_string();
+    }
+    let low = iface.to_ascii_lowercase();
+    if low.starts_with("eth") || low.starts_with("enp") || low.starts_with("eno") || low.starts_with("ens") {
+        "Ethernet".to_string()
+    } else if low == "lo" {
+        "loopback".to_string()
+    } else {
+        "not a Wi-Fi interface".to_string()
+    }
+}
+
+/// Discovers verified Wi-Fi interfaces under a sysfs net directory (excluding Ethernet).
+pub fn detect_linux_wireless_interfaces_in(sys_net_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(sys_net_dir) else {
         return Vec::new();
     };
     let mut ifaces = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let base = Path::new("/sys/class/net").join(&name);
-        if base.join("wireless").exists() || base.join("phy80211").exists() {
+        if is_linux_sysfs_wifi(sys_net_dir, &name) {
             ifaces.push(name);
         }
     }
     ifaces.sort();
     ifaces
+}
+
+/// Validates that a requested (or auto-selected) Linux interface under `sys_net_dir`
+/// is a Wi-Fi interface and NOT Ethernet or another wired/virtual device.
+pub fn validate_linux_wifi_interface_in(sys_net_dir: &Path, requested: &str) -> Result<String, String> {
+    let req = requested.trim();
+    let wifi_ifaces = detect_linux_wireless_interfaces_in(sys_net_dir);
+    let avail_hint = if wifi_ifaces.is_empty() {
+        "none detected".to_string()
+    } else {
+        wifi_ifaces.join(", ")
+    };
+
+    if req.is_empty() || req.eq_ignore_ascii_case("auto") {
+        if let Some(first) = wifi_ifaces.into_iter().next() {
+            return Ok(first);
+        }
+        return Err(
+            "no Wi-Fi interface detected on Linux (Ethernet interfaces cannot scan Wi-Fi RF)"
+                .to_string(),
+        );
+    }
+
+    if is_linux_sysfs_wifi(sys_net_dir, req) {
+        return Ok(req.to_string());
+    }
+
+    let kind = classify_linux_non_wifi(sys_net_dir, req);
+    if kind == "not a Wi-Fi interface" {
+        Err(format!(
+            "interface '{req}' is not a Linux Wi-Fi interface (detected Wi-Fi: {avail_hint})"
+        ))
+    } else {
+        Err(format!(
+            "interface '{req}' is {kind}, not Wi-Fi; select a Wi-Fi interface instead (detected Wi-Fi: {avail_hint})"
+        ))
+    }
+}
+
+/// Discovers wireless network interfaces on Linux via /sys/class/net/*/{wireless,phy80211,uevent}.
+pub fn detect_linux_wireless_interfaces() -> Vec<String> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    detect_linux_wireless_interfaces_in(Path::new("/sys/class/net"))
+}
+
+/// Validates that the requested (or auto-selected) Linux interface is Wi-Fi and NOT Ethernet.
+pub fn validate_linux_wifi_interface(requested: &str) -> Result<String, String> {
+    if !cfg!(target_os = "linux") {
+        return Err(format!(
+            "Linux Wi-Fi capture requires Linux (current OS: {})",
+            std::env::consts::OS
+        ));
+    }
+    validate_linux_wifi_interface_in(Path::new("/sys/class/net"), requested)
+}
+
+/// Validates a user-requested interface for a capture mode on the current OS so Ethernet
+/// interfaces are rejected cleanly before switching capture sources.
+pub fn validate_source_wifi_interface(mode: SourceMode, iface: &str) -> Result<String, String> {
+    let trimmed = iface.trim();
+    match mode {
+        SourceMode::MacOSWifi if cfg!(target_os = "macos") => {
+            crate::macos_wifi::validate_macos_wifi_interface(trimmed)
+        }
+        SourceMode::LinuxIW | SourceMode::LinuxProc if cfg!(target_os = "linux") => {
+            validate_linux_wifi_interface(trimmed)
+        }
+        _ => Ok(trimmed.to_string()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -652,23 +781,20 @@ pub fn run_linux_iw_loop(
     health: Arc<RwLock<SourceHealth>>,
     tx: SyncSender<SignalFrame>,
 ) {
-    let iface = if !iface_in.is_empty() {
-        iface_in
+    let requested_display = if iface_in.is_empty() {
+        "auto".to_string()
     } else {
-        detect_linux_wireless_interfaces()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "wlan0".to_string())
+        iface_in.clone()
     };
-    set_health(&health, false, &iface, "initializing Linux iw scanner");
+    set_health(&health, false, &requested_display, "initializing Linux iw scanner");
 
     if !cfg!(target_os = "linux") {
         set_health(
             &health,
             false,
-            &iface,
+            &requested_display,
             &format!(
-                "linux_iw requires Linux (current OS: {}); switch to Simulator or UDP CSI mode",
+                "linux_iw requires Linux (current OS: {}); switch to MacOS CoreWLAN or Simulator mode",
                 std::env::consts::OS
             ),
         );
@@ -677,6 +803,18 @@ pub fn run_linux_iw_loop(
         }
         return;
     }
+
+    let iface = match validate_linux_wifi_interface(&iface_in) {
+        Ok(valid) => valid,
+        Err(msg) => {
+            set_health(&health, false, &requested_display, &msg);
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(200));
+            }
+            return;
+        }
+    };
+    set_health(&health, false, &iface, &format!("initializing Linux Wi-Fi on {iface}"));
 
     let has_iw = Command::new("iw").arg("--version").output().is_ok();
     let has_nmcli = Command::new("nmcli").arg("--version").output().is_ok();
@@ -995,10 +1133,18 @@ pub fn run_linux_proc_loop(
             false,
             &display_iface,
             &format!(
-                "/proc/net/wireless is Linux-only (current OS: {}); use Simulator or UDP CSI mode",
+                "/proc/net/wireless is Linux-only (current OS: {}); use MacOS CoreWLAN or Simulator mode",
                 std::env::consts::OS
             ),
         );
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(200));
+        }
+        return;
+    }
+
+    if let Err(msg) = validate_linux_wifi_interface(&iface) {
+        set_health(&health, false, &display_iface, &msg);
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(200));
         }
@@ -1732,5 +1878,59 @@ mod tests {
         let f2 = parse_udp_packet(batch, "10.0.0.5:5500").expect("batch UDP parse");
         assert_eq!(f2.samples.len(), 2);
         assert_eq!(f2.samples[1].source_node, "rpi-office");
+    }
+
+    #[test]
+    fn test_linux_wifi_only_rejects_ethernet() {
+        let base = std::env::temp_dir().join(format!("wavemap-sysnet-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Loopback
+        fs::create_dir_all(base.join("lo")).unwrap();
+        fs::write(base.join("lo/type"), "772\n").unwrap();
+
+        // Wired Ethernet interfaces (type 1, no wireless/phy80211)
+        fs::create_dir_all(base.join("eth0")).unwrap();
+        fs::write(base.join("eth0/type"), "1\n").unwrap();
+        fs::create_dir_all(base.join("enp3s0")).unwrap();
+        fs::write(base.join("enp3s0/type"), "1\n").unwrap();
+
+        // Bridge interface
+        fs::create_dir_all(base.join("br0")).unwrap();
+        fs::write(base.join("br0/type"), "1\n").unwrap();
+        fs::write(base.join("br0/uevent"), "DEVTYPE=bridge\nINTERFACE=br0\n").unwrap();
+
+        // Real Wi-Fi interfaces (wireless + DEVTYPE=wlan, and phy80211)
+        fs::create_dir_all(base.join("wlp0s20f3/wireless")).unwrap();
+        fs::write(base.join("wlp0s20f3/type"), "1\n").unwrap();
+        fs::write(base.join("wlp0s20f3/uevent"), "DEVTYPE=wlan\nINTERFACE=wlp0s20f3\n").unwrap();
+        fs::create_dir_all(base.join("wlan1/phy80211")).unwrap();
+        fs::write(base.join("wlan1/type"), "1\n").unwrap();
+
+        let detected = detect_linux_wireless_interfaces_in(&base);
+        assert_eq!(detected, vec!["wlan1".to_string(), "wlp0s20f3".to_string()]);
+
+        assert_eq!(validate_linux_wifi_interface_in(&base, "").unwrap(), "wlan1");
+        assert_eq!(validate_linux_wifi_interface_in(&base, "auto").unwrap(), "wlan1");
+        assert_eq!(validate_linux_wifi_interface_in(&base, "wlp0s20f3").unwrap(), "wlp0s20f3");
+
+        let err_eth = validate_linux_wifi_interface_in(&base, "eth0").unwrap_err();
+        assert!(err_eth.contains("Ethernet") && err_eth.contains("not Wi-Fi"), "unexpected err: {err_eth}");
+        let err_enp = validate_linux_wifi_interface_in(&base, "enp3s0").unwrap_err();
+        assert!(err_enp.contains("Ethernet") && err_enp.contains("not Wi-Fi"), "unexpected err: {err_enp}");
+        let err_br = validate_linux_wifi_interface_in(&base, "br0").unwrap_err();
+        assert!(err_br.contains("bridge") && err_br.contains("not Wi-Fi"), "unexpected err: {err_br}");
+        assert!(validate_linux_wifi_interface_in(&base, "lo").is_err());
+
+        // Ethernet-only host MUST NOT fall back to fake wlan0.
+        let eth_only = std::env::temp_dir().join(format!("wavemap-sysnet-ethonly-{}", now_ms()));
+        let _ = fs::remove_dir_all(&eth_only);
+        fs::create_dir_all(eth_only.join("eth0")).unwrap();
+        fs::write(eth_only.join("eth0/type"), "1\n").unwrap();
+        assert!(detect_linux_wireless_interfaces_in(&eth_only).is_empty());
+        assert!(validate_linux_wifi_interface_in(&eth_only, "").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&eth_only);
     }
 }

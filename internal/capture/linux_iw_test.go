@@ -1,6 +1,11 @@
 package capture
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestParseIWScan(t *testing.T) {
 	sampleOut := `BSS 24:a4:3c:10:22:33(on wlan0) -- associated
@@ -173,5 +178,64 @@ BSS 00:11:22:33:44:07(on wlan0)
 	}
 	if mlo[1].BSSID != "24:a4:3c:10:22:02" || mlo[1].Channel != 36 || mlo[1].WiFiGen != "Wi-Fi 7" {
 		t.Fatalf("unexpected MLO link 1: %+v", mlo[1])
+	}
+}
+
+func TestLinuxWiFiOnlyRejectsEthernet(t *testing.T) {
+	base := t.TempDir()
+	mustMkdir := func(rel string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(base, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(base, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustMkdir("lo")
+	mustWrite("lo/type", "772\n")
+	mustMkdir("eth0")
+	mustWrite("eth0/type", "1\n")
+	mustMkdir("enp3s0")
+	mustWrite("enp3s0/type", "1\n")
+	mustMkdir("br0")
+	mustWrite("br0/type", "1\n")
+	mustWrite("br0/uevent", "DEVTYPE=bridge\nINTERFACE=br0\n")
+	mustMkdir("wlp0s20f3/wireless")
+	mustWrite("wlp0s20f3/type", "1\n")
+	mustWrite("wlp0s20f3/uevent", "DEVTYPE=wlan\nINTERFACE=wlp0s20f3\n")
+	mustMkdir("wlan1/phy80211")
+	mustWrite("wlan1/type", "1\n")
+
+	detected := DetectLinuxWirelessInterfacesIn(base)
+	if len(detected) != 2 || detected[0] != "wlan1" || detected[1] != "wlp0s20f3" {
+		t.Fatalf("expected only [wlan1 wlp0s20f3], got %+v", detected)
+	}
+	if got, err := ValidateLinuxWiFiInterfaceIn(base, ""); err != nil || got != "wlan1" {
+		t.Fatalf("expected auto to pick wlan1, got %q err=%v", got, err)
+	}
+	if got, err := ValidateLinuxWiFiInterfaceIn(base, "wlp0s20f3"); err != nil || got != "wlp0s20f3" {
+		t.Fatalf("expected wlp0s20f3 accepted, got %q err=%v", got, err)
+	}
+	for _, bad := range []string{"eth0", "enp3s0", "br0", "lo"} {
+		_, err := ValidateLinuxWiFiInterfaceIn(base, bad)
+		if err == nil || !strings.Contains(err.Error(), "not Wi-Fi") {
+			t.Fatalf("expected non-Wi-Fi error for %q, got %v", bad, err)
+		}
+	}
+
+	ethOnly := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ethOnly, "eth0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ethOnly, "eth0/type"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateLinuxWiFiInterfaceIn(ethOnly, ""); err == nil {
+		t.Fatal("expected Ethernet-only Linux host to return error instead of falling back to wlan0")
 	}
 }

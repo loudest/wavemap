@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::capture::{
     SimulatorController, SourceHealth, detect_wireless_interfaces, parse_udp_packet,
-    run_linux_iw_loop, run_linux_proc_loop, run_udp_csi_loop,
+    run_linux_iw_loop, run_linux_proc_loop, run_udp_csi_loop, validate_source_wifi_interface,
 };
 use crate::macos_wifi::run_macos_wifi_loop;
 use crate::engine::Mapper;
@@ -147,8 +147,11 @@ impl AppServer {
             prev_rep.store(true, Ordering::Relaxed);
             st.replaying = false;
         }
-        if !iface.is_empty() {
-            st.iface = iface;
+        let trimmed_iface = iface.trim();
+        if trimmed_iface.is_empty() || trimmed_iface.eq_ignore_ascii_case("auto") {
+            st.iface.clear();
+        } else {
+            st.iface = trimmed_iface.to_string();
         }
         if !udp_addr.is_empty() {
             st.udp_addr = udp_addr;
@@ -477,9 +480,20 @@ impl AppServer {
                 }
                 if let Some(mode_str) = j.get_str("mode").filter(|s| !s.is_empty()) {
                     let mode = SourceMode::from_str(mode_str).unwrap_or(SourceMode::Simulator);
-                    let iface = j.get_str("interface").unwrap_or("").to_string();
+                    let raw_iface = j.get_str("interface").unwrap_or("").trim().to_string();
                     let udp = j.get_str("udp_addr").unwrap_or("").to_string();
-                    self.switch_source(mode, iface, udp);
+                    // Reject non-Wi-Fi (e.g. Ethernet) interfaces immediately with HTTP 400.
+                    let resolved_iface = if !raw_iface.is_empty()
+                        && !raw_iface.eq_ignore_ascii_case("auto")
+                    {
+                        match validate_source_wifi_interface(mode, &raw_iface) {
+                            Ok(valid) => valid,
+                            Err(msg) => return json_err(400, &msg),
+                        }
+                    } else {
+                        raw_iface
+                    };
+                    self.switch_source(mode, resolved_iface, udp);
                 }
                 (
                     200,

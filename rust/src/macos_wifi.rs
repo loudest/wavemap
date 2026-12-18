@@ -71,19 +71,22 @@ pub fn parse_phy_mode_str(raw: &str, band: &str) -> String {
     }
 }
 
-/// Reads the user's preferred/saved Wi-Fi SSIDs on macOS via `networksetup -listpreferredwirelessnetworks`.
-/// Ordered most-recently-joined first by macOS.
+/// Reads the user's preferred/saved Wi-Fi SSIDs on MacOS via `networksetup -listpreferredwirelessnetworks`.
+/// Ordered most-recently-joined first by MacOS.
 pub fn list_macos_preferred_ssids(iface: &str) -> Vec<String> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    let dev = if iface.is_empty() || iface == "auto" {
-        "en0"
+    let resolved = if iface.is_empty() || iface == "auto" {
+        match detect_macos_wireless_interfaces().into_iter().next() {
+            Some(d) => d,
+            None => return Vec::new(),
+        }
     } else {
-        iface
+        iface.to_string()
     };
     let Ok(out) = Command::new("networksetup")
-        .args(["-listpreferredwirelessnetworks", dev])
+        .args(["-listpreferredwirelessnetworks", &resolved])
         .output()
     else {
         return Vec::new();
@@ -120,13 +123,13 @@ pub fn detect_macos_active_ssid(iface: &str) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let dev = if iface.is_empty() || iface == "auto" {
-        "en0"
+    let resolved = if iface.is_empty() || iface == "auto" {
+        detect_macos_wireless_interfaces().into_iter().next()?
     } else {
-        iface
+        iface.to_string()
     };
     if let Ok(out) = Command::new("networksetup")
-        .args(["-getairportnetwork", dev])
+        .args(["-getairportnetwork", &resolved])
         .output()
     {
         if out.status.success() {
@@ -139,7 +142,7 @@ pub fn detect_macos_active_ssid(iface: &str) -> Option<String> {
             }
         }
     }
-    if let Ok(out) = Command::new("ipconfig").args(["getsummary", dev]).output() {
+    if let Ok(out) = Command::new("ipconfig").args(["getsummary", &resolved]).output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
@@ -156,27 +159,139 @@ pub fn detect_macos_active_ssid(iface: &str) -> Option<String> {
     None
 }
 
-/// Discovers macOS wireless interface names (CoreWLAN on macOS, empty on other OSes).
-pub fn detect_macos_wireless_interfaces() -> Vec<String> {
-    #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacHardwarePort {
+    pub port_name: String,
+    pub device: String,
+    pub is_wifi: bool,
+}
+
+fn has_ascii_word(lower: &str, word: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == word)
+}
+
+fn is_macos_wifi_port(port_name: &str, device: &str) -> bool {
+    let dev = device.trim().to_ascii_lowercase();
+    if dev.is_empty()
+        || dev.starts_with("awdl")
+        || dev.starts_with("llw")
+        || dev.starts_with("bridge")
+        || dev.starts_with("utun")
+        || dev.starts_with("lo")
+        || dev.starts_with("anpi")
+        || dev.starts_with("ap")
     {
-        let mut names = corewlan::list_interfaces();
-        if names.is_empty() {
-            names = detect_macos_interfaces_networksetup();
-        }
-        if names.is_empty() {
-            names.push("en0".to_string());
-        }
-        return names;
+        return false;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Vec::new()
+    let low = port_name.to_ascii_lowercase();
+    let looks_wifi = low.contains("wi-fi")
+        || low.contains("wifi")
+        || low.contains("airport")
+        || low.contains("802.11")
+        || has_ascii_word(&low, "wlan");
+    let looks_wired_or_virtual = low.contains("ethernet")
+        || has_ascii_word(&low, "lan")
+        || low.contains("thunderbolt")
+        || low.contains("bridge")
+        || low.contains("bluetooth")
+        || low.contains("firewire")
+        || low.contains("modem")
+        || has_ascii_word(&low, "vpn");
+    looks_wifi && !looks_wired_or_virtual
+}
+
+/// Parses `networksetup -listallhardwareports` into structured ports distinguishing Wi-Fi from Ethernet.
+pub fn parse_macos_hardware_ports(raw: &str) -> Vec<MacHardwarePort> {
+    let mut ports = Vec::new();
+    let mut cur_port: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix("Hardware Port:") {
+            cur_port = Some(name.trim().to_string());
+        } else if let Some(dev) = trimmed.strip_prefix("Device:") {
+            let device = dev.trim().to_string();
+            if let Some(port_name) = cur_port.take() {
+                if !device.is_empty() {
+                    let is_wifi = is_macos_wifi_port(&port_name, &device);
+                    ports.push(MacHardwarePort {
+                        port_name,
+                        device,
+                        is_wifi,
+                    });
+                }
+            }
+        }
     }
+    ports
+}
+
+fn collect_macos_wifi_ifaces(corewlan_ifaces: &[String], ports: &[MacHardwarePort]) -> Vec<String> {
+    let mut out = Vec::new();
+    for dev in corewlan_ifaces {
+        let d = dev.trim();
+        if d.is_empty() || d.starts_with("awdl") || d.starts_with("llw") {
+            continue;
+        }
+        // If networksetup explicitly classifies this device as non-Wi-Fi (e.g. Ethernet), skip it.
+        if ports.iter().any(|p| p.device == d && !p.is_wifi) {
+            continue;
+        }
+        if !out.iter().any(|x| x == d) {
+            out.push(d.to_string());
+        }
+    }
+    for p in ports {
+        if p.is_wifi && !out.iter().any(|x| x == &p.device) {
+            out.push(p.device.clone());
+        }
+    }
+    out
+}
+
+/// Pure testable validator ensuring a MacOS capture interface is Wi-Fi and NOT Ethernet.
+pub fn validate_macos_wifi_interface_with(
+    requested: &str,
+    corewlan_ifaces: &[String],
+    ports: &[MacHardwarePort],
+) -> Result<String, String> {
+    let req = requested.trim();
+    let wifi_ifaces = collect_macos_wifi_ifaces(corewlan_ifaces, ports);
+    let avail_hint = if wifi_ifaces.is_empty() {
+        "none detected".to_string()
+    } else {
+        wifi_ifaces.join(", ")
+    };
+
+    if req.is_empty() || req.eq_ignore_ascii_case("auto") {
+        if let Some(first) = wifi_ifaces.into_iter().next() {
+            return Ok(first);
+        }
+        return Err(
+            "no Wi-Fi interface detected on MacOS (Ethernet interfaces are not supported for Wi-Fi scanning)"
+                .to_string(),
+        );
+    }
+
+    if wifi_ifaces.iter().any(|w| w == req) {
+        return Ok(req.to_string());
+    }
+
+    if let Some(port) = ports.iter().find(|p| p.device == req) {
+        return Err(format!(
+            "interface '{req}' is not Wi-Fi ({}); select a Wi-Fi interface instead (detected Wi-Fi: {avail_hint})",
+            port.port_name
+        ));
+    }
+
+    Err(format!(
+        "interface '{req}' is not a MacOS Wi-Fi interface (detected Wi-Fi: {avail_hint})"
+    ))
 }
 
 #[cfg(target_os = "macos")]
-fn detect_macos_interfaces_networksetup() -> Vec<String> {
+fn list_macos_hardware_ports() -> Vec<MacHardwarePort> {
     let Ok(out) = Command::new("networksetup")
         .arg("-listallhardwareports")
         .output()
@@ -186,25 +301,40 @@ fn detect_macos_interfaces_networksetup() -> Vec<String> {
     if !out.status.success() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut ifaces = Vec::new();
-    let mut saw_wifi = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("Hardware Port:") {
-            let lower = trimmed.to_ascii_lowercase();
-            saw_wifi = lower.contains("wi-fi") || lower.contains("airport");
-        } else if saw_wifi {
-            if let Some(dev) = trimmed.strip_prefix("Device:") {
-                let d = dev.trim();
-                if !d.is_empty() {
-                    ifaces.push(d.to_string());
-                }
-                saw_wifi = false;
-            }
-        }
+    parse_macos_hardware_ports(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Discovers verified MacOS Wi-Fi interface names (excluding Ethernet/Thunderbolt/bridges).
+pub fn detect_macos_wireless_interfaces() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let cw = corewlan::list_interfaces();
+        let ports = list_macos_hardware_ports();
+        return collect_macos_wifi_ifaces(&cw, &ports);
     }
-    ifaces
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Validates that the requested (or auto-selected) MacOS interface is a real Wi-Fi interface,
+/// never Ethernet or a non-wireless adapter.
+pub fn validate_macos_wifi_interface(requested: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let cw = corewlan::list_interfaces();
+        let ports = list_macos_hardware_ports();
+        return validate_macos_wifi_interface_with(requested, &cw, &ports);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = requested;
+        Err(format!(
+            "macos_wifi requires MacOS (current OS: {})",
+            std::env::consts::OS
+        ))
+    }
 }
 
 /// Parses `system_profiler SPAirPortDataType -json` output into SignalSample records.
@@ -632,23 +762,20 @@ pub fn run_macos_wifi_loop(
     health: Arc<RwLock<SourceHealth>>,
     tx: SyncSender<SignalFrame>,
 ) {
-    let iface = if !iface_in.is_empty() && iface_in != "auto" {
-        iface_in
+    let requested_display = if iface_in.is_empty() {
+        "auto".to_string()
     } else {
-        detect_macos_wireless_interfaces()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "en0".to_string())
+        iface_in.clone()
     };
-    set_health(&health, false, &iface, "initializing macOS CoreWLAN driver");
+    set_health(&health, false, &requested_display, "initializing MacOS CoreWLAN driver");
 
     if !cfg!(target_os = "macos") {
         set_health(
             &health,
             false,
-            &iface,
+            &requested_display,
             &format!(
-                "macos_wifi requires macOS (current OS: {}); switch to Linux iw or Simulator mode",
+                "macos_wifi requires MacOS (current OS: {}); switch to Linux iw or Simulator mode",
                 std::env::consts::OS
             ),
         );
@@ -657,6 +784,18 @@ pub fn run_macos_wifi_loop(
         }
         return;
     }
+
+    let iface = match validate_macos_wifi_interface(&iface_in) {
+        Ok(valid) => valid,
+        Err(msg) => {
+            set_health(&health, false, &requested_display, &msg);
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(200));
+            }
+            return;
+        }
+    };
+    set_health(&health, false, &iface, &format!("initializing MacOS Wi-Fi on {iface}"));
 
     #[cfg(target_os = "macos")]
     {
@@ -969,10 +1108,9 @@ mod corewlan {
         }
         if !iface_name.is_empty() && iface_name != "auto" {
             let ns_name = unsafe { nsstring_from_str(iface_name) };
-            let iface = unsafe { msg1_ptr(client, "interfaceWithName:", ns_name) };
-            if !iface.is_null() {
-                return iface;
-            }
+            // Strict lookup: if caller requested a specific interface (e.g. Ethernet en4),
+            // do NOT silently substitute the default Wi-Fi interface.
+            return unsafe { msg1_ptr(client, "interfaceWithName:", ns_name) };
         }
         unsafe { msg0_ptr(client, "interface") }
     }
@@ -1337,5 +1475,67 @@ mod tests {
         assert_eq!(parse_phy_mode_str("802.11a/n/ac", "5GHz"), "Wi-Fi 5");
         assert_eq!(parse_phy_mode_str("802.11ax", "6GHz"), "Wi-Fi 6E");
         assert_eq!(channel_to_freq_mhz(2, "6GHz"), 5935);
+    }
+
+    #[test]
+    fn test_macos_wifi_only_rejects_ethernet() {
+        let raw = "\
+Hardware Port: USB 10/100/1G/2.5G LAN
+Device: en8
+Ethernet Address: 00:e0:4c:68:00:0f
+
+Hardware Port: Ethernet Adapter (en4)
+Device: en4
+Ethernet Address: f6:19:13:d6:51:6c
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: 36:4f:1f:d5:e9:40
+
+Hardware Port: Ethernet
+Device: en0
+Ethernet Address: aa:bb:cc:dd:ee:00
+
+Hardware Port: Wi-Fi
+Device: en1
+Ethernet Address: bc:d0:74:27:28:74
+
+Hardware Port: 802.11ac USB WLAN
+Device: en9
+Ethernet Address: bc:d0:74:27:28:99
+";
+        let ports = parse_macos_hardware_ports(raw);
+        assert_eq!(ports.len(), 6);
+        assert!(!ports.iter().find(|p| p.device == "en0").unwrap().is_wifi);
+        assert!(!ports.iter().find(|p| p.device == "en8").unwrap().is_wifi);
+        assert!(!ports.iter().find(|p| p.device == "en4").unwrap().is_wifi);
+        assert!(!ports.iter().find(|p| p.device == "bridge0").unwrap().is_wifi);
+        assert!(ports.iter().find(|p| p.device == "en1").unwrap().is_wifi);
+        assert!(ports.iter().find(|p| p.device == "en9").unwrap().is_wifi);
+
+        // Auto picks Wi-Fi en1, NOT Ethernet en0!
+        let auto = validate_macos_wifi_interface_with("", &[], &ports).expect("auto should pick en1");
+        assert_eq!(auto, "en1");
+
+        // Explicit Wi-Fi en1 and USB WLAN en9 are accepted.
+        assert_eq!(
+            validate_macos_wifi_interface_with("en1", &["en1".into()], &ports).unwrap(),
+            "en1"
+        );
+        assert_eq!(
+            validate_macos_wifi_interface_with("en9", &[], &ports).unwrap(),
+            "en9"
+        );
+
+        // Explicit Ethernet / LAN / Thunderbolt Bridge interfaces MUST be rejected.
+        let err_en0 = validate_macos_wifi_interface_with("en0", &["en1".into()], &ports).unwrap_err();
+        assert!(err_en0.contains("not Wi-Fi") && err_en0.contains("Ethernet"), "unexpected err: {err_en0}");
+        let err_en8 = validate_macos_wifi_interface_with("en8", &["en1".into()], &ports).unwrap_err();
+        assert!(err_en8.contains("not Wi-Fi") && err_en8.contains("LAN"), "unexpected err: {err_en8}");
+        assert!(validate_macos_wifi_interface_with("bridge0", &["en1".into()], &ports).is_err());
+
+        // Ethernet-only Mac MUST NOT blindly fall back to en0.
+        let eth_only = parse_macos_hardware_ports("Hardware Port: Ethernet\nDevice: en0\n");
+        assert!(validate_macos_wifi_interface_with("", &[], &eth_only).is_err());
     }
 }

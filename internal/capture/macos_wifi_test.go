@@ -142,3 +142,52 @@ func TestMacOSWiFi4To7AndBandIsolation(t *testing.T) {
 		t.Fatalf("expected 6GHz Ch1 Wi-Fi 7 AP preserved when connected to 2.4GHz Ch1, got %+v", res)
 	}
 }
+
+func TestMacOSWiFiOnlyRejectsEthernet(t *testing.T) {
+	raw := `
+Hardware Port: USB 10/100/1G/2.5G LAN
+Device: en8
+Ethernet Address: 00:e0:4c:68:00:0f
+
+Hardware Port: Ethernet Adapter (en4)
+Device: en4
+Ethernet Address: f6:19:13:d6:51:6c
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: 36:4f:1f:d5:e9:40
+
+Hardware Port: Ethernet
+Device: en0
+Ethernet Address: aa:bb:cc:dd:ee:00
+
+Hardware Port: Wi-Fi
+Device: en1
+Ethernet Address: bc:d0:74:27:28:74
+
+Hardware Port: 802.11ac USB WLAN
+Device: en9
+Ethernet Address: bc:d0:74:27:28:99
+`
+	ports := ParseMacOSHardwarePorts(raw)
+	if len(ports) != 6 {
+		t.Fatalf("expected 6 hardware ports, got %d", len(ports))
+	}
+
+	got, err := ValidateMacOSWiFiInterfaceWith("", ports)
+	if err != nil || got != "en1" {
+		t.Fatalf("expected auto to pick Wi-Fi en1 (not Ethernet en0), got %q err=%v", got, err)
+	}
+	if got, err := ValidateMacOSWiFiInterfaceWith("en9", ports); err != nil || got != "en9" {
+		t.Fatalf("expected USB WLAN en9 to be accepted as Wi-Fi, got %q err=%v", got, err)
+	}
+	for _, wired := range []string{"en0", "en4", "en8", "bridge0"} {
+		if _, err := ValidateMacOSWiFiInterfaceWith(wired, ports); err == nil {
+			t.Fatalf("expected wired/non-Wi-Fi interface %q to be rejected", wired)
+		}
+	}
+	ethOnly := ParseMacOSHardwarePorts("Hardware Port: Ethernet\nDevice: en0\n")
+	if _, err := ValidateMacOSWiFiInterfaceWith("", ethOnly); err == nil {
+		t.Fatal("expected Ethernet-only MacOS host to return error instead of falling back to en0")
+	}
+}

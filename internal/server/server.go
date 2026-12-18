@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -157,8 +158,11 @@ func (s *Server) SwitchSource(parentCtx context.Context, mode model.SourceMode, 
 		s.replaying = false
 	}
 
-	if iface != "" {
-		s.activeIface = iface
+	trimmedIface := strings.TrimSpace(iface)
+	if trimmedIface == "" || strings.EqualFold(trimmedIface, "auto") {
+		s.activeIface = ""
+	} else {
+		s.activeIface = trimmedIface
 	}
 	if udpAddr != "" {
 		s.activeUDP = udpAddr
@@ -477,7 +481,17 @@ func (s *Server) handleSwitchSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Mode != "" {
-		_ = s.SwitchSource(context.Background(), req.Mode, req.Interface, req.UDPAddr)
+		rawIface := strings.TrimSpace(req.Interface)
+		resolvedIface := rawIface
+		if rawIface != "" && !strings.EqualFold(rawIface, "auto") {
+			valid, err := capture.ValidateSourceWiFiInterface(req.Mode, rawIface)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			resolvedIface = valid
+		}
+		_ = s.SwitchSource(context.Background(), req.Mode, resolvedIface, req.UDPAddr)
 	}
 
 	writeJSON(w, http.StatusOK, s.captureStatus())
