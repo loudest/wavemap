@@ -122,7 +122,7 @@ func sanitizeFloorplan(fp *model.Floorplan) {
 	if !isFinite(fp.Calibration.MotionThreshold) || fp.Calibration.MotionThreshold <= 0 {
 		fp.Calibration.MotionThreshold = 0.26
 	} else {
-		fp.Calibration.MotionThreshold = rfmath.Clamp(fp.Calibration.MotionThreshold, 0.05, 0.95)
+		fp.Calibration.MotionThreshold = rfmath.Clamp(fp.Calibration.MotionThreshold, 0.03, 0.95)
 	}
 	if !isFinite(fp.Calibration.BaselineAlpha) || fp.Calibration.BaselineAlpha <= 0 {
 		fp.Calibration.BaselineAlpha = 0.008
@@ -420,7 +420,7 @@ func (m *Mapper) UpdateCalibration(motionThreshold, pathLossExp *float64, trailR
 	defer m.mu.Unlock()
 	rebuildStatic := false
 	if motionThreshold != nil && isFinite(*motionThreshold) {
-		m.floorplan.Calibration.MotionThreshold = rfmath.Clamp(*motionThreshold, 0.05, 0.95)
+		m.floorplan.Calibration.MotionThreshold = rfmath.Clamp(*motionThreshold, 0.03, 0.95)
 	}
 	if pathLossExp != nil && isFinite(*pathLossExp) {
 		m.floorplan.Calibration.PathLossExponent = rfmath.Clamp(*pathLossExp, 1.2, 6.0)
@@ -769,6 +769,12 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	if alpha <= 0 {
 		alpha = 0.008
 	}
+	motionThresh := m.floorplan.Calibration.MotionThreshold
+	if motionThresh < 0.03 {
+		motionThresh = 0.03
+	}
+	baselineFreeze := math.Min(motionThresh*0.60, 0.16)
+	isMacOSWifi := frame.SourceMode == model.SourceMacOSWifi
 
 	var (
 		bestCSIEnergy  float64
@@ -814,11 +820,17 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 					}
 				}
 			}
+			kf := NewKalman1D(0.22, 1.1)
+			if isMacOSWifi {
+				// CoreWLAN rssiValue on Apple Silicon (e.g. M1) is already firmware-averaged
+				// and 1 dB integer-quantized; use lower R so 1-2 dB human shifts are preserved.
+				kf = NewKalman1D(0.35, 0.55)
+			}
 			st = &signalTracker{
 				key:          key,
 				sourceNode:   node,
 				bssid:        bssid,
-				kf:           NewKalman1D(0.22, 1.1),
+				kf:           kf,
 				baselineRSSI: sm.RSSI,
 				baselineInit: true,
 			}
@@ -903,18 +915,54 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		// Combine body shadowing (deltaDB), multipath variance (stdDev), and CSI subcarrier energy.
 		var rawMotion float64
 		if len(sm.CSI) == 0 && st.csiEnergy < 0.01 {
-			// RSSI-only capture (Linux iw/proc, macOS Wi-Fi): band-aware scaling.
-			// 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
-			// than 5/6 GHz, producing smaller (2-4 dB) dips while staying calm under idle jitter.
-			var deltaTerm, varTerm float64
-			if rfmath.Is24GHzBand(st.freqMHz, st.channel) {
-				deltaTerm = rfmath.Clamp((st.deltaDB-0.75)/3.1, 0, 1)
-				varTerm = rfmath.Clamp((st.stdDev-0.55)/1.45, 0, 1)
+			if isMacOSWifi {
+				// MacOS CoreWLAN (Apple Silicon M1+ / Intel) reports firmware-smoothed
+				// 1 dBm integer RSSI where walking often produces 1-3 dB shifts instead of
+				// 4-6 dB raw packet swings. Combine delta, stdDev, and short-window span
+				// while rejecting +/-1 dB idle quantization flicker.
+				recentStart := len(st.window) - 8
+				if recentStart < 0 {
+					recentStart = 0
+				}
+				rMin := math.Inf(1)
+				rMax := math.Inf(-1)
+				for _, v := range st.window[recentStart:] {
+					if v < rMin {
+						rMin = v
+					}
+					if v > rMax {
+						rMax = v
+					}
+				}
+				recentSpan := 0.0
+				if rMax >= rMin {
+					recentSpan = rMax - rMin
+				}
+				var deltaTerm, varTerm, spanTerm float64
+				if rfmath.Is24GHzBand(st.freqMHz, st.channel) {
+					deltaTerm = rfmath.Clamp((st.deltaDB-0.42)/1.9, 0, 1)
+					varTerm = rfmath.Clamp((st.stdDev-0.36)/0.85, 0, 1)
+					spanTerm = rfmath.Clamp((recentSpan-1.0)/2.2, 0, 1)
+				} else {
+					deltaTerm = rfmath.Clamp((st.deltaDB-0.48)/2.3, 0, 1)
+					varTerm = rfmath.Clamp((st.stdDev-0.40)/1.0, 0, 1)
+					spanTerm = rfmath.Clamp((recentSpan-1.0)/2.5, 0, 1)
+				}
+				rawMotion = rfmath.Clamp(deltaTerm*0.50+varTerm*0.30+spanTerm*0.25, 0, 1)
 			} else {
-				deltaTerm = rfmath.Clamp((st.deltaDB-0.9)/4.2, 0, 1)
-				varTerm = rfmath.Clamp((st.stdDev-0.65)/1.85, 0, 1)
+				// RSSI-only capture (Linux iw/proc): band-aware scaling.
+				// 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
+				// than 5/6 GHz, producing smaller (2-4 dB) dips while staying calm under idle jitter.
+				var deltaTerm, varTerm float64
+				if rfmath.Is24GHzBand(st.freqMHz, st.channel) {
+					deltaTerm = rfmath.Clamp((st.deltaDB-0.75)/3.1, 0, 1)
+					varTerm = rfmath.Clamp((st.stdDev-0.55)/1.45, 0, 1)
+				} else {
+					deltaTerm = rfmath.Clamp((st.deltaDB-0.9)/4.2, 0, 1)
+					varTerm = rfmath.Clamp((st.stdDev-0.65)/1.85, 0, 1)
+				}
+				rawMotion = rfmath.Clamp(deltaTerm*0.62+varTerm*0.38, 0, 1)
 			}
-			rawMotion = rfmath.Clamp(deltaTerm*0.62+varTerm*0.38, 0, 1)
 		} else {
 			deltaTerm := rfmath.Clamp((st.deltaDB-0.85)/6.2, 0, 1)
 			varTerm := rfmath.Clamp((st.stdDev-0.55)/2.4, 0, 1)
@@ -923,10 +971,14 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		st.motionScore = 0.45*st.motionScore + 0.55*rawMotion
 
 		// Slowly adapt calm baseline; recover upward faster when signal strengthens after body leaves beam.
+		upwardStdMax := 1.3
+		if isMacOSWifi {
+			upwardStdMax = 0.55
+		}
 		if !m.calibrating {
-			if st.filteredRSSI > st.baselineRSSI+0.6 && st.stdDev < 1.3 {
+			if st.filteredRSSI > st.baselineRSSI+0.6 && st.stdDev < upwardStdMax {
 				st.baselineRSSI = 0.88*st.baselineRSSI + 0.12*st.filteredRSSI
-			} else if st.motionScore < 0.16 && st.stdDev < 0.9 {
+			} else if st.motionScore < baselineFreeze && st.stdDev < 0.9 {
 				st.baselineRSSI = (1.0-alpha)*st.baselineRSSI + alpha*st.filteredRSSI
 			}
 		}
@@ -1805,13 +1857,18 @@ func (m *Mapper) computeLayerSummariesLocked() []model.LayerSummary {
 }
 
 func (m *Mapper) estimateTargetElevationLocked(x, y float64) (float64, string) {
+	thresh := m.floorplan.Calibration.MotionThreshold
+	if thresh < 0.03 {
+		thresh = 0.03
+	}
+	elevGate := rfmath.Clamp(thresh*0.85, 0.04, 0.22)
 	bestLayer := "room"
 	bestZ := 1.2
 	bestScore := 0.0
 	for _, mn := range m.meshNodes {
 		d := rfmath.Dist(mn.X, mn.Y, x, y)
 		sc := mn.MotionScore / (d + 1.0)
-		if sc > bestScore && mn.MotionScore >= 0.22 {
+		if sc > bestScore && mn.MotionScore >= elevGate {
 			bestScore = sc
 			bestLayer = mn.Layer
 			switch bestLayer {
@@ -1936,6 +1993,15 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 	}
 	cellW := m.floorplan.WidthM / float64(cols)
 	cellH := m.floorplan.HeightM / float64(rows)
+	thresh := m.floorplan.Calibration.MotionThreshold
+	if thresh < 0.03 {
+		thresh = 0.03
+	}
+	hostFallbackGate := rfmath.Clamp(thresh*0.30, 0.015, 0.06)
+	singleLinkGate := rfmath.Clamp(thresh*0.55, 0.02, 0.14)
+	multiLinkGate := rfmath.Clamp(thresh*0.35, 0.015, 0.08)
+	strongHitGate := rfmath.Clamp(thresh*0.70, 0.03, 0.18)
+	gridFloor := rfmath.Clamp(thresh*0.12, 0.005, 0.025)
 
 	if len(links) == 0 {
 		hx, hy := m.floorplan.WidthM*0.5, m.floorplan.HeightM*0.5
@@ -1954,11 +2020,11 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 				idx := r*cols + c
 				d := rfmath.Dist(hx, hy, cx, cy)
 				val := 0.0
-				if globalMotion >= 0.06 && d < 3.6 {
+				if globalMotion >= hostFallbackGate && d < 3.6 {
 					val = rfmath.Clamp(globalMotion*math.Exp(-(d*d)/4.2), 0, 1)
 				}
 				blended := 0.48*m.motionGrid.Values[idx] + 0.52*val
-				if blended < 0.025 {
+				if blended < gridFloor {
 					blended = 0
 				}
 				m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
@@ -1971,7 +2037,7 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 	// single-link motion (e.g. Single-Router mode or fast connected-link perturbation).
 	var disturbedSensing []model.LinkState
 	for _, lk := range links {
-		if lk.Kind != "backhaul" && lk.MotionScore >= 0.14 {
+		if lk.Kind != "backhaul" && lk.MotionScore >= singleLinkGate {
 			disturbedSensing = append(disturbedSensing, lk)
 		}
 	}
@@ -2028,7 +2094,7 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 					val = rfmath.Clamp(activeLk.MotionScore*w*alongFocus*calmFactor, 0, 1)
 				}
 				blended := 0.48*m.motionGrid.Values[idx] + 0.52*val
-				if blended < 0.025 {
+				if blended < gridFloor {
 					blended = 0
 				}
 				m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
@@ -2057,9 +2123,9 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 				// Include BOTH calm and disturbed links in the denominator so calm links
 				// suppress single-beam streaks across empty rooms (true RTI back-projection).
 				den += w
-				if lk.MotionScore >= 0.08 {
+				if lk.MotionScore >= multiLinkGate {
 					num += w * lk.MotionScore
-					if w > 0.25 && lk.MotionScore >= 0.18 {
+					if w > 0.25 && lk.MotionScore >= strongHitGate {
 						activeHits++
 					}
 				}
@@ -2078,7 +2144,7 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 			}
 			// Smooth temporal blend.
 			blended := 0.48*m.motionGrid.Values[idx] + 0.52*val
-			if blended < 0.025 {
+			if blended < gridFloor {
 				blended = 0
 			}
 			m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
@@ -2095,7 +2161,9 @@ type peakCandidate struct {
 func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.LinkState) {
 	thresh := m.floorplan.Calibration.MotionThreshold
 	if thresh <= 0 {
-		thresh = 0.28
+		thresh = 0.26
+	} else if thresh < 0.03 {
+		thresh = 0.03
 	}
 
 	var peaks []peakCandidate
@@ -2583,7 +2651,9 @@ func (m *Mapper) updateRoomsAndEventsLocked(now time.Time) {
 func (m *Mapper) classifyMotionLocked(level float64) string {
 	thresh := m.floorplan.Calibration.MotionThreshold
 	if thresh <= 0 {
-		thresh = 0.28
+		thresh = 0.26
+	} else if thresh < 0.03 {
+		thresh = 0.03
 	}
 	if level >= thresh {
 		return "active"
@@ -2628,10 +2698,15 @@ func (m *Mapper) computeGlobalMetricsLocked(now time.Time, links []model.LinkSta
 	}
 	sort.Slice(topScores, func(i, j int) bool { return topScores[i] > topScores[j] })
 	// Average up to top 3 disturbed links so one moving link is not diluted by idle neighbor APs.
+	thresh := m.floorplan.Calibration.MotionThreshold
+	if thresh < 0.03 {
+		thresh = 0.03
+	}
+	activeGate := rfmath.Clamp(thresh*0.35, 0.015, 0.08)
 	var activeSum float64
 	activeN := 0
 	for _, s := range topScores {
-		if s >= 0.08 && activeN < 3 {
+		if s >= activeGate && activeN < 3 {
 			activeSum += s
 			activeN++
 		}
@@ -2806,8 +2881,8 @@ func (m *Mapper) updateWallInferenceLocked(dt float64, links []model.LinkState, 
 	cellW := width / float64(cols)
 	cellH := height / float64(rows)
 	thresh := m.floorplan.Calibration.MotionThreshold
-	if thresh < 0.1 {
-		thresh = 0.1
+	if thresh < 0.03 {
+		thresh = 0.03
 	}
 
 	// 1. Gentle long-term decay (~7 minute constant) so recent walking shapes the room.

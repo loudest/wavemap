@@ -170,7 +170,7 @@ fn sanitize_floorplan(fp: &mut Floorplan) {
     if !fp.calibration.motion_threshold.is_finite() || fp.calibration.motion_threshold <= 0.0 {
         fp.calibration.motion_threshold = 0.26;
     } else {
-        fp.calibration.motion_threshold = clamp(fp.calibration.motion_threshold, 0.05, 0.95);
+        fp.calibration.motion_threshold = clamp(fp.calibration.motion_threshold, 0.03, 0.95);
     }
     if !fp.calibration.baseline_alpha.is_finite() || fp.calibration.baseline_alpha <= 0.0 {
         fp.calibration.baseline_alpha = 0.008;
@@ -483,7 +483,7 @@ impl Mapper {
         let mut rebuild_static = false;
         if let Some(t) = motion_threshold {
             if t.is_finite() {
-                inner.floorplan.calibration.motion_threshold = clamp(t, 0.05, 0.95);
+                inner.floorplan.calibration.motion_threshold = clamp(t, 0.03, 0.95);
             }
         }
         if let Some(pl) = path_loss_exponent {
@@ -782,6 +782,9 @@ impl Mapper {
         }
 
         let alpha = inner.floorplan.calibration.baseline_alpha.max(0.001);
+        let motion_thresh = inner.floorplan.calibration.motion_threshold.max(0.03);
+        let baseline_freeze = (motion_thresh * 0.60).min(0.16);
+        let is_macos_wifi = frame.source_mode == crate::model::SourceMode::MacOSWifi;
         let calibrating = inner.calibrating;
         let mut best_csi_energy = 0.0;
         let mut best_csi_spectrum: Vec<f64> = Vec::new();
@@ -828,7 +831,13 @@ impl Mapper {
                 channel: 0,
                 freq_mhz: 0,
                 wifi_gen: String::new(),
-                kf: Kalman1D::new(0.22, 1.1),
+                // CoreWLAN rssiValue on Apple Silicon (e.g. M1) is already firmware-averaged
+                // and 1 dB integer-quantized; use lower R so 1-2 dB human shifts are preserved.
+                kf: if is_macos_wifi {
+                    Kalman1D::new(0.35, 0.55)
+                } else {
+                    Kalman1D::new(0.22, 1.1)
+                },
                 window: Vec::with_capacity(20),
                 raw_rssi: sm.rssi,
                 filtered_rssi: sm.rssi,
@@ -902,21 +911,54 @@ impl Mapper {
 
             st.delta_db = (st.filtered_rssi - st.baseline_rssi).abs();
             let raw_motion = if sm.csi.is_empty() && st.csi_energy < 0.01 {
-                // RSSI-only capture (Linux iw/proc, macOS Wi-Fi): band-aware scaling.
-                // 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
-                // than 5/6 GHz, producing smaller (2-4 dB) dips while staying calm under idle jitter.
-                let (delta_term, var_term) = if is_24ghz_band(st.freq_mhz, st.channel) {
-                    (
-                        clamp((st.delta_db - 0.75) / 3.1, 0.0, 1.0),
-                        clamp((st.std_dev - 0.55) / 1.45, 0.0, 1.0),
-                    )
+                if is_macos_wifi {
+                    // MacOS CoreWLAN (Apple Silicon M1+ / Intel) reports firmware-smoothed
+                    // 1 dBm integer RSSI where walking often produces 1-3 dB shifts instead of
+                    // 4-6 dB raw packet swings. Combine delta, std_dev, and short-window span
+                    // while rejecting +/-1 dB idle quantization flicker.
+                    let recent_start = st.window.len().saturating_sub(8);
+                    let mut r_min = f64::INFINITY;
+                    let mut r_max = f64::NEG_INFINITY;
+                    for &v in &st.window[recent_start..] {
+                        if v < r_min {
+                            r_min = v;
+                        }
+                        if v > r_max {
+                            r_max = v;
+                        }
+                    }
+                    let recent_span = if r_max >= r_min { r_max - r_min } else { 0.0 };
+                    let (delta_term, var_term, span_term) = if is_24ghz_band(st.freq_mhz, st.channel) {
+                        (
+                            clamp((st.delta_db - 0.42) / 1.9, 0.0, 1.0),
+                            clamp((st.std_dev - 0.36) / 0.85, 0.0, 1.0),
+                            clamp((recent_span - 1.0) / 2.2, 0.0, 1.0),
+                        )
+                    } else {
+                        (
+                            clamp((st.delta_db - 0.48) / 2.3, 0.0, 1.0),
+                            clamp((st.std_dev - 0.40) / 1.0, 0.0, 1.0),
+                            clamp((recent_span - 1.0) / 2.5, 0.0, 1.0),
+                        )
+                    };
+                    clamp(delta_term * 0.50 + var_term * 0.30 + span_term * 0.25, 0.0, 1.0)
                 } else {
-                    (
-                        clamp((st.delta_db - 0.9) / 4.2, 0.0, 1.0),
-                        clamp((st.std_dev - 0.65) / 1.85, 0.0, 1.0),
-                    )
-                };
-                clamp(delta_term * 0.62 + var_term * 0.38, 0.0, 1.0)
+                    // RSSI-only capture (Linux iw/proc): band-aware scaling.
+                    // 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
+                    // than 5/6 GHz, producing smaller (2-4 dB) dips while staying calm under idle jitter.
+                    let (delta_term, var_term) = if is_24ghz_band(st.freq_mhz, st.channel) {
+                        (
+                            clamp((st.delta_db - 0.75) / 3.1, 0.0, 1.0),
+                            clamp((st.std_dev - 0.55) / 1.45, 0.0, 1.0),
+                        )
+                    } else {
+                        (
+                            clamp((st.delta_db - 0.9) / 4.2, 0.0, 1.0),
+                            clamp((st.std_dev - 0.65) / 1.85, 0.0, 1.0),
+                        )
+                    };
+                    clamp(delta_term * 0.62 + var_term * 0.38, 0.0, 1.0)
+                }
             } else {
                 let delta_term = clamp((st.delta_db - 0.85) / 6.2, 0.0, 1.0);
                 let var_term = clamp((st.std_dev - 0.55) / 2.4, 0.0, 1.0);
@@ -929,10 +971,11 @@ impl Mapper {
             st.motion_score = 0.45 * st.motion_score + 0.55 * raw_motion;
 
             // Asymmetric calm baseline recovery: recover upward when human body leaves beam.
+            let upward_std_max = if is_macos_wifi { 0.55 } else { 1.3 };
             if !calibrating {
-                if st.filtered_rssi > st.baseline_rssi + 0.6 && st.std_dev < 1.3 {
+                if st.filtered_rssi > st.baseline_rssi + 0.6 && st.std_dev < upward_std_max {
                     st.baseline_rssi = 0.88 * st.baseline_rssi + 0.12 * st.filtered_rssi;
-                } else if st.motion_score < 0.16 && st.std_dev < 0.9 {
+                } else if st.motion_score < baseline_freeze && st.std_dev < 0.9 {
                     st.baseline_rssi = (1.0 - alpha) * st.baseline_rssi + alpha * st.filtered_rssi;
                 }
             }
@@ -1824,13 +1867,15 @@ impl MapperInner {
 
     fn estimate_target_elevation(&self, x: f64, y: f64) -> (f64, String) {
         // Check nearest high-motion mesh node to determine whether target motion is above/room/below.
+        let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
+        let elev_gate = clamp(thresh * 0.85, 0.04, 0.22);
         let mut best_layer = "room";
         let mut best_z = 1.2;
         let mut best_score = 0.0;
         for mn in &self.mesh_nodes {
             let d = dist(mn.x, mn.y, x, y);
             let sc = mn.motion_score / (d + 1.0);
-            if sc > best_score && mn.motion_score >= 0.22 {
+            if sc > best_score && mn.motion_score >= elev_gate {
                 best_score = sc;
                 best_layer = mn.layer.as_str();
                 best_z = match best_layer {
@@ -1950,6 +1995,12 @@ impl MapperInner {
         }
         let cell_w = self.floorplan.width_m / cols as f64;
         let cell_h = self.floorplan.height_m / rows as f64;
+        let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
+        let host_fallback_gate = clamp(thresh * 0.30, 0.015, 0.06);
+        let single_link_gate = clamp(thresh * 0.55, 0.02, 0.14);
+        let multi_link_gate = clamp(thresh * 0.35, 0.015, 0.08);
+        let strong_hit_gate = clamp(thresh * 0.70, 0.03, 0.18);
+        let grid_floor = clamp(thresh * 0.12, 0.005, 0.025);
 
         // Single-host fallback (e.g. Mac/Ubuntu laptop before AP anchors are pinned to the map):
         // project live global signal perturbation around the local host sensor node.
@@ -1969,13 +2020,13 @@ impl MapperInner {
                     let cx = (c as f64 + 0.5) * cell_w;
                     let idx = r * cols + c;
                     let d = dist(hx, hy, cx, cy);
-                    let val = if global_motion >= 0.06 && d < 3.6 {
+                    let val = if global_motion >= host_fallback_gate && d < 3.6 {
                         clamp(global_motion * (-(d * d) / 4.2).exp(), 0.0, 1.0)
                     } else {
                         0.0
                     };
                     let mut blended = 0.48 * self.motion_grid.values[idx] + 0.52 * val;
-                    if blended < 0.025 {
+                    if blended < grid_floor {
                         blended = 0.0;
                     }
                     self.motion_grid.values[idx] = round3(blended);
@@ -1988,7 +2039,7 @@ impl MapperInner {
         // single-link motion (e.g. Single-Router mode or fast connected-link perturbation).
         let mut disturbed_sensing: Vec<&LinkState> = Vec::new();
         for lk in links {
-            if lk.kind != "backhaul" && lk.motion_score >= 0.14 {
+            if lk.kind != "backhaul" && lk.motion_score >= single_link_gate {
                 disturbed_sensing.push(lk);
             }
         }
@@ -2046,7 +2097,7 @@ impl MapperInner {
                     }
 
                     let mut blended = 0.48 * self.motion_grid.values[idx] + 0.52 * val;
-                    if blended < 0.025 {
+                    if blended < grid_floor {
                         blended = 0.0;
                     }
                     self.motion_grid.values[idx] = round3(blended);
@@ -2075,9 +2126,9 @@ impl MapperInner {
                     let w = (-excess / 0.28).exp();
                     // Include BOTH calm and disturbed links so calm beams suppress empty-room streaks.
                     den += w;
-                    if lk.motion_score >= 0.08 {
+                    if lk.motion_score >= multi_link_gate {
                         num += w * lk.motion_score;
-                        if w > 0.25 && lk.motion_score >= 0.18 {
+                        if w > 0.25 && lk.motion_score >= strong_hit_gate {
                             active_hits += 1;
                         }
                     }
@@ -2095,7 +2146,7 @@ impl MapperInner {
                 }
 
                 let mut blended = 0.48 * self.motion_grid.values[idx] + 0.52 * val;
-                if blended < 0.025 {
+                if blended < grid_floor {
                     blended = 0.0;
                 }
                 self.motion_grid.values[idx] = round3(blended);
@@ -2117,7 +2168,7 @@ impl MapperInner {
     }
 
     fn update_targets(&mut self, now_ms: i64, dt: f64, links: &[LinkState]) {
-        let thresh = self.floorplan.calibration.motion_threshold.max(0.1);
+        let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
         let mut peaks: Vec<(f64, f64, f64, &'static str)> = Vec::new();
 
         if !links.is_empty() {
@@ -2565,7 +2616,7 @@ impl MapperInner {
     }
 
     fn classify_motion(&self, level: f64) -> &'static str {
-        let thresh = self.floorplan.calibration.motion_threshold.max(0.1);
+        let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
         if level >= thresh {
             "active"
         } else if level >= thresh * 0.52 {
@@ -2609,10 +2660,12 @@ impl MapperInner {
             sig_scores
         };
 
+        let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
+        let active_gate = clamp(thresh * 0.35, 0.015, 0.08);
         let active_scores: Vec<f64> = top_scores
             .iter()
             .copied()
-            .filter(|&s| s >= 0.08)
+            .filter(|&s| s >= active_gate)
             .take(3)
             .collect();
         let motion_index = if active_scores.is_empty() {
@@ -2704,7 +2757,7 @@ impl MapperInner {
         let height = self.floorplan.height_m;
         let cell_w = width / cols as f64;
         let cell_h = height / rows as f64;
-        let thresh = self.floorplan.calibration.motion_threshold.max(0.1);
+        let thresh = self.floorplan.calibration.motion_threshold.max(0.03);
 
         // 1. Gentle long-term decay (~7 minute constant) so recent walking shapes the room.
         let walk_decay = (-dt / 420.0).exp();
@@ -4724,5 +4777,137 @@ mod tests {
         assert!(pts.len() <= MAX_TRAIL_POINTS, "thinned len {} exceeded cap", pts.len());
         assert_eq!(pts[0].ts_ms, 1_000_000, "start point should be preserved");
         assert_eq!(pts.last().unwrap().ts_ms, 1_000_000 + 1499 * 1000, "latest point should be preserved");
+    }
+
+    #[test]
+    fn test_macos_m1_quantized_rssi_movement_and_low_threshold() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // 1. Calm MacBook Pro M1 CoreWLAN 5 GHz (Ch161, -37 dBm) with occasional +/-1 dB quantization flicker.
+        let calm_seq = [-37.0, -37.0, -37.0, -38.0, -37.0, -37.0, -37.0, -37.0];
+        for (i, &rssi) in calm_seq.iter().enumerate() {
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + (i as i64) * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![
+                    SignalSample {
+                        source_node: "local".into(),
+                        bssid: "mac:en0:connected:5g:ch161".into(),
+                        ssid: "loudest (connected)".into(),
+                        channel: 161,
+                        freq_mhz: 5805,
+                        wifi_gen: "Wi-Fi 6".into(),
+                        rssi,
+                        noise: -90.0,
+                        link_quality: 0.95,
+                        csi: Vec::new(),
+                    },
+                    SignalSample {
+                        source_node: "local".into(),
+                        bssid: "mac:5g:ch161:1".into(),
+                        ssid: "loudest (Mesh Ch161)".into(),
+                        channel: 161,
+                        freq_mhz: 5805,
+                        wifi_gen: "Wi-Fi 6".into(),
+                        rssi: -46.0,
+                        noise: -90.0,
+                        link_quality: 0.85,
+                        csi: Vec::new(),
+                    },
+                ],
+            });
+        }
+        let calm = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(calm.motion_state, "calm", "idle +/-1 dB M1 flicker must stay calm: {}", calm.motion_index);
+        assert!(calm.targets.is_empty());
+
+        // 2. Realistic MacBook Pro M1 2 dBm human movement (-37 -> -39) must trigger active movement + target at default 0.26 threshold.
+        let walk_seq = [-38.0, -39.0, -39.0, -38.0, -39.0, -39.0];
+        for (i, &rssi) in walk_seq.iter().enumerate() {
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + 2000 + (i as i64) * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:en0:connected:5g:ch161".into(),
+                    ssid: "loudest (connected)".into(),
+                    channel: 161,
+                    freq_mhz: 5805,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi,
+                    noise: -90.0,
+                    link_quality: 0.92,
+                    csi: Vec::new(),
+                }],
+            });
+        }
+        let walk = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(
+            walk.motion_state, "active",
+            "expected active movement on M1 2 dBm shift, got {} (index={})",
+            walk.motion_state, walk.motion_index
+        );
+        assert!(
+            walk.targets.iter().any(|t| t.active),
+            "expected active target on M1 2 dBm shift, got {:?}",
+            walk.targets
+        );
+
+        // 3. Ultra-subtle 1 dBm sustained shift at low threshold (0.06, below legacy 0.10 floor) must also trigger active + target.
+        let m2 = Mapper::new(crate::store::preset_floorplan("room"));
+        m2.update_calibration(Some(0.06), None, None);
+        for i in 0..6 {
+            m2.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:en0:connected:5g:ch161".into(),
+                    ssid: "loudest (connected)".into(),
+                    channel: 161,
+                    freq_mhz: 5805,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: -37.0,
+                    noise: -90.0,
+                    link_quality: 0.95,
+                    csi: Vec::new(),
+                }],
+            });
+        }
+        for i in 6..12 {
+            m2.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:en0:connected:5g:ch161".into(),
+                    ssid: "loudest (connected)".into(),
+                    channel: 161,
+                    freq_mhz: 5805,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: -38.0,
+                    noise: -90.0,
+                    link_quality: 0.94,
+                    csi: Vec::new(),
+                }],
+            });
+        }
+        let subtle = m2.snapshot(cs, ss);
+        assert_eq!(
+            subtle.motion_state, "active",
+            "expected active movement at 0.06 threshold on 1 dBm shift, got {} (index={})",
+            subtle.motion_state, subtle.motion_index
+        );
+        assert!(
+            subtle.targets.iter().any(|t| t.active),
+            "expected active target at 0.06 threshold on 1 dBm shift, got {:?}",
+            subtle.targets
+        );
     }
 }

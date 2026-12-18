@@ -910,3 +910,82 @@ func TestFloorplanSanitizationAndTrailThinning(t *testing.T) {
 		t.Fatalf("thinTrail must preserve start and newest point timestamps")
 	}
 }
+
+func TestMacOSM1QuantizedRSSIMovementAndLowThreshold(t *testing.T) {
+	roomFP := model.Floorplan{
+		Name:    "Single Room",
+		WidthM:  10,
+		HeightM: 8,
+		Rooms:   []model.Room{{ID: "rm-main", Name: "Current Room", X: 0.4, Y: 0.4, W: 9.2, H: 7.2}},
+		Anchors: []model.Anchor{{ID: "rx-local", Label: "YOU", Role: "sensor", NodeID: "local", X: 5.0, Y: 4.0}},
+		Calibration: model.CalibrationConfig{
+			PathLossExponent: 2.65,
+			DefaultTxPower1m: -38.0,
+			MotionThreshold:  0.26,
+			BaselineAlpha:    0.008,
+			GridResolutionM:  0.4,
+		},
+	}
+	m := NewMapper(roomFP)
+	t0 := time.Now()
+
+	// 1. Calm MacBook Pro M1 CoreWLAN 5 GHz (Ch161, -37 dBm) with occasional +/-1 dB flicker.
+	calmSeq := []float64{-37, -37, -37, -38, -37, -37, -37, -37}
+	for i, rssi := range calmSeq {
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "mac:en0:connected:5g:ch161", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: rssi, Noise: -90, LinkQuality: 0.95},
+				{SourceNode: "local", BSSID: "mac:5g:ch161:1", SSID: "loudest (Mesh Ch161)", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: -46, Noise: -90, LinkQuality: 0.85},
+			},
+		})
+	}
+	calm := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if calm.MotionState != "calm" || len(calm.Targets) != 0 {
+		t.Fatalf("expected calm room on idle M1 +/-1 dB flicker, got state=%q index=%.3f targets=%d", calm.MotionState, calm.MotionIndex, len(calm.Targets))
+	}
+
+	// 2. Realistic M1 2 dBm human shift (-37 -> -39) must trigger active movement + target at default 0.26 threshold.
+	walkSeq := []float64{-38, -39, -39, -38, -39, -39}
+	for i, rssi := range walkSeq {
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(2000+i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "mac:en0:connected:5g:ch161", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: rssi, Noise: -90, LinkQuality: 0.92},
+			},
+		})
+	}
+	walk := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if walk.MotionState != "active" || len(walk.Targets) == 0 || !walk.Targets[0].Active {
+		t.Fatalf("expected active target on M1 2 dBm shift, got state=%q index=%.3f targets=%+v", walk.MotionState, walk.MotionIndex, walk.Targets)
+	}
+
+	// 3. Ultra-subtle 1 dBm sustained shift at 0.06 threshold (below legacy 0.10 floor) must also trigger active + target.
+	m2 := NewMapper(roomFP)
+	lowT := 0.06
+	m2.UpdateCalibration(&lowT, nil, nil)
+	for i := 0; i < 6; i++ {
+		m2.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples:    []model.SignalSample{{SourceNode: "local", BSSID: "mac:en0:connected:5g:ch161", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: -37, Noise: -90, LinkQuality: 0.95}},
+		})
+	}
+	for i := 6; i < 12; i++ {
+		m2.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples:    []model.SignalSample{{SourceNode: "local", BSSID: "mac:en0:connected:5g:ch161", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, WiFiGen: "Wi-Fi 6", RSSI: -38, Noise: -90, LinkQuality: 0.94}},
+		})
+	}
+	subtle := m2.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if subtle.MotionState != "active" || len(subtle.Targets) == 0 || !subtle.Targets[0].Active {
+		t.Fatalf("expected active target at 0.06 threshold on 1 dBm shift, got state=%q index=%.3f targets=%+v", subtle.MotionState, subtle.MotionIndex, subtle.Targets)
+	}
+}
