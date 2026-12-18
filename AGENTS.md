@@ -1,6 +1,6 @@
 # WaveMap - Agent Engineering Guide
 
-WaveMap is a single-binary Wi-Fi movement detector, movement-inferred wall mapper, 3D vertical RF topography viewer, and Mesh auto-mapper for **MacOS** and **Linux**, supporting 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 4 through Wi-Fi 7 (802.11n / ac / ax / be).
+WaveMap is a single-binary Wi-Fi movement detector, movement-inferred wall mapper, 3D vertical RF topography viewer, and Mesh auto-mapper for **MacOS** and **Linux**, supporting 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 1 through Wi-Fi 8 (802.11b / a / g / n / ac / ax / be / bn).
 
 This repository is structured as an agentic codebase with an executable verification harness (`harness/`), workspace skills (`.agents/skills/`), and lifecycle hooks (`.agents/hooks.json`).
 
@@ -32,13 +32,13 @@ This repository is structured as an agentic codebase with an executable verifica
    - **Static Mesh & Router Identification**: Lock discovered Mesh and Wi-Fi coordinates so nodes never jiggle on live RSSI fluctuation. When Mesh Auto-Mapper is OFF (`auto_mesh: false`), retain the single primary connected router and identify its location (`ROUTER LOCATION (FROM YOU)`, `ROUTER:` badge, `[ROUTER]` drawer card).
    - **Distinct 3D vs 2D Markers**: 3D renders dark red Pyramid (`YOU`), shaded Cubes (Wi-Fi/Mesh), and multi-color Orbs (Targets); 2D renders dark red Triangle (`YOU`), flat Squares (Wi-Fi/Mesh), and multi-color Circles (Targets).
    - **Persistent Target Identity & Configurable Dotted Trails**: Keep original target identity (ID + label) when a target stops for a long period and resumes moving (24h resting identity retention). Render per-target colored dotted trails with a Settings-configurable timeframe (`trail_retention_min`: default **10m**, range **1m to 60m**), bounded via oldest-half trail thinning (`<= 900` points, `<= 8` archived trails).
-   - **Wi-Fi-Only Dual-Platform RF Parity**: Both MacOS (`macos_wifi`) and Linux (`linux_iw` / `linux_proc`) must support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 4 through Wi-Fi 7 (including Linux Wi-Fi 7 MLO) and strictly validate that capture interfaces are Wi-Fi and NEVER Ethernet.
+   - **Wi-Fi-Only Dual-Platform RF Parity**: Both MacOS (`macos_wifi`) and Linux (`linux_iw` / `linux_proc`) must support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 1 through Wi-Fi 8 (802.11b/a/g/n/ac/ax/be/bn, including Linux Wi-Fi 7/8 MLO) and strictly validate that capture interfaces are Wi-Fi and NEVER Ethernet. The browser UI detects the client OS to filter capture source options accordingly (Apple: AirPort Scanner + Simulator; Linux: Linux options + Simulator).
    - **Asset Cache-Busting**: Bump cache-bust query params (`?v=...`) in `internal/server/web/index.html` whenever changing `app.js` or `styles.css`.
 5. **Security Invariants**:
    - Default to loopback binds (`127.0.0.1:8080` HTTP, `127.0.0.1:5500` UDP, and `deploy/wavemap.service`).
    - Enforce loopback DNS-rebinding `Host` checks on all routes (including `/api/stream`), Same-Origin `Origin` + `Sec-Fetch-Site` guards on mutating endpoints and sensitive reads (`/api/state`, `/api/stream`, `/api/recordings`), duplicate security header rejection, and strict security headers (CSP, nosniff, DENY, Referrer-Policy, CORP, COOP, Permissions-Policy).
    - Resolve Linux `iw`/`nmcli` strictly from non-writable system paths (never `$PATH`).
-   - Bound HTTP wire parsing (`1 MiB` body, CL+TE rejection), JSON depth (`64`), `Floorplan` fields (finite coordinates, hex colors, allowlisted materials), CoreWLAN FFI `NSArray` sizes, and use atomic `O_EXCL` `0600` symlink-safe storage.
+   - Bound HTTP wire parsing (`1 MiB` body, `64` query params, strict origin-form targets, digit-only `Content-Length`, hex-only chunk sizes, CL+TE rejection), JSON depth (`64`) & value count (`32_768`), scan beacon-flood caps (`512`), `Floorplan` fields (finite coordinates, hex colors, allowlisted materials), `Wi-Fi 1..8` allowlist normalization, CoreWLAN FFI `NSArray` sizes, and use atomic `O_EXCL` `0600` symlink-safe storage.
 6. **Writing Style**:
    - Never use em dashes (U+2014) anywhere in code, comments, UI copy, commit messages, or documentation.
 

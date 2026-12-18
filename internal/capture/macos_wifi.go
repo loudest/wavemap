@@ -734,22 +734,55 @@ func parseMacPHYMode(raw, band string) string {
 		}
 		return false
 	}
+	has80211 := strings.Contains(low, "802.11") || strings.Contains(low, "11")
+	is24G := strings.Contains(band, "2.4") || strings.Contains(band, "2GHz")
+	is5G := strings.Contains(band, "5GHz") || strings.Contains(band, "5g")
+	is6G := strings.Contains(band, "6GHz") || strings.Contains(band, "6g")
+
 	switch {
-	case hasTok("be") || strings.Contains(low, "wi-fi 7") || strings.Contains(low, "wifi 7"):
+	case hasTok("bn") || hasTok("uhr") || strings.Contains(low, "wi-fi 8") || strings.Contains(low, "wifi 8"):
+		return "Wi-Fi 8"
+	case hasTok("be") || hasTok("eht") || strings.Contains(low, "wi-fi 7") || strings.Contains(low, "wifi 7"):
 		return "Wi-Fi 7"
 	case hasTok("ax") || strings.Contains(low, "wi-fi 6") || strings.Contains(low, "wifi 6"):
-		if strings.Contains(band, "6GHz") {
+		if is6G {
 			return "Wi-Fi 6E"
 		}
 		return "Wi-Fi 6"
 	case hasTok("ac") || strings.Contains(low, "wi-fi 5") || strings.Contains(low, "wifi 5"):
 		// IEEE 802.11ac (Wi-Fi 5) is strictly 5 GHz; 2.4 GHz vendor VHT/TurboQAM APs are Wi-Fi 4.
-		if strings.Contains(band, "2.4") || strings.Contains(band, "2GHz") {
+		if is24G {
 			return "Wi-Fi 4"
 		}
 		return "Wi-Fi 5"
-	case hasTok("n") || strings.Contains(low, "wi-fi 4") || strings.Contains(low, "wifi 4"):
+	case (has80211 && hasTok("n")) || strings.Contains(low, "wi-fi 4") || strings.Contains(low, "wifi 4"):
 		return "Wi-Fi 4"
+	case strings.Contains(low, "wi-fi 3") || strings.Contains(low, "wifi 3"):
+		return "Wi-Fi 3"
+	case strings.Contains(low, "wi-fi 2") || strings.Contains(low, "wifi 2"):
+		return "Wi-Fi 2"
+	case strings.Contains(low, "wi-fi 1") || strings.Contains(low, "wifi 1"):
+		return "Wi-Fi 1"
+	case has80211:
+		if is5G {
+			if hasTok("a") || hasTok("g") {
+				return "Wi-Fi 2"
+			}
+			return ""
+		}
+		if hasTok("g") {
+			return "Wi-Fi 3"
+		}
+		if !is24G && hasTok("a") {
+			return "Wi-Fi 2"
+		}
+		if hasTok("b") {
+			return "Wi-Fi 1"
+		}
+		if hasTok("a") {
+			return "Wi-Fi 2"
+		}
+		return ""
 	default:
 		return ""
 	}

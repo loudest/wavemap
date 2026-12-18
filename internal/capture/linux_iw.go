@@ -406,6 +406,8 @@ func (s *LinuxIWSource) scanWithNMCLI(ctx context.Context, nmcliPath string, res
 
 func wifiGenFromRank(rank, freqMHz int) string {
 	switch rank {
+	case 8:
+		return "Wi-Fi 8"
 	case 7:
 		return "Wi-Fi 7"
 	case 6:
@@ -420,6 +422,15 @@ func wifiGenFromRank(rank, freqMHz int) string {
 		return "Wi-Fi 5"
 	case 4:
 		return "Wi-Fi 4"
+	case 3:
+		if freqMHz >= 5000 {
+			return "Wi-Fi 2"
+		}
+		return "Wi-Fi 3"
+	case 2:
+		return "Wi-Fi 2"
+	case 1:
+		return "Wi-Fi 1"
 	default:
 		return ""
 	}
@@ -427,6 +438,8 @@ func wifiGenFromRank(rank, freqMHz int) string {
 
 func wifiGenRank(gen string) int {
 	switch gen {
+	case "Wi-Fi 8":
+		return 80
 	case "Wi-Fi 7":
 		return 70
 	case "Wi-Fi 6E":
@@ -437,14 +450,70 @@ func wifiGenRank(gen string) int {
 		return 50
 	case "Wi-Fi 4":
 		return 40
+	case "Wi-Fi 3":
+		return 30
+	case "Wi-Fi 2":
+		return 20
+	case "Wi-Fi 1":
+		return 10
 	default:
 		return 0
 	}
 }
 
+func isLegacyOFDMRate(mbps float64) bool {
+	for _, r := range []float64{6, 9, 12, 18, 24, 36, 48, 54} {
+		if math.Abs(mbps-r) <= 0.05 {
+			return true
+		}
+	}
+	return false
+}
+
+func isLegacyDSSSRate(mbps float64) bool {
+	for _, r := range []float64{1, 2, 5.5, 11} {
+		if math.Abs(mbps-r) <= 0.05 {
+			return true
+		}
+	}
+	return false
+}
+
+func scanLegacyRateFlags(trimmed string) (bool, bool) {
+	low := strings.ToLower(trimmed)
+	var rest string
+	switch {
+	case strings.HasPrefix(low, "supported rates:"):
+		rest = strings.TrimPrefix(low, "supported rates:")
+	case strings.HasPrefix(low, "extended supported rates:"):
+		rest = strings.TrimPrefix(low, "extended supported rates:")
+	default:
+		return false, false
+	}
+	var hasOFDM, hasDSSS bool
+	for _, tok := range strings.Fields(rest) {
+		clean := strings.TrimSuffix(tok, "*")
+		if rate, err := strconv.ParseFloat(clean, 64); err == nil {
+			if isLegacyOFDMRate(rate) {
+				hasOFDM = true
+			} else if isLegacyDSSSRate(rate) {
+				hasDSSS = true
+			}
+		}
+	}
+	return hasOFDM, hasDSSS
+}
+
 func detectIWScanGenRank(trimmed string) int {
 	low := strings.ToLower(trimmed)
 	switch {
+	case strings.HasPrefix(low, "uhr capabilities"),
+		strings.HasPrefix(low, "uhr operation"),
+		strings.HasPrefix(low, "uhr mac capabilities"),
+		strings.HasPrefix(low, "uhr phy capabilities"),
+		strings.HasPrefix(low, "elr capabilities"),
+		strings.HasPrefix(low, "npca"):
+		return 8
 	case strings.HasPrefix(low, "eht capabilities"),
 		strings.HasPrefix(low, "eht operation"),
 		strings.HasPrefix(low, "eht mac capabilities"),
@@ -462,6 +531,8 @@ func detectIWScanGenRank(trimmed string) int {
 	case strings.HasPrefix(low, "ht capabilities"),
 		strings.HasPrefix(low, "ht operation"):
 		return 4
+	case strings.HasPrefix(low, "erp:"):
+		return 3
 	default:
 		return 0
 	}
@@ -471,10 +542,14 @@ func detectIWBitrateGenRank(line string) int {
 	best := 0
 	for _, tok := range strings.Fields(line) {
 		u := strings.ToUpper(tok)
-		if strings.HasPrefix(u, "EHT-MCS") || strings.HasPrefix(u, "EHT-NSS") || u == "320MHZ" {
-			return 7
+		if strings.HasPrefix(u, "UHR-MCS") || strings.HasPrefix(u, "UHR-NSS") {
+			return 8
 		}
-		if strings.HasPrefix(u, "HE-MCS") || strings.HasPrefix(u, "HE-NSS") {
+		if strings.HasPrefix(u, "EHT-MCS") || strings.HasPrefix(u, "EHT-NSS") || u == "320MHZ" {
+			if best < 7 {
+				best = 7
+			}
+		} else if strings.HasPrefix(u, "HE-MCS") || strings.HasPrefix(u, "HE-NSS") {
 			if best < 6 {
 				best = 6
 			}
@@ -491,36 +566,88 @@ func detectIWBitrateGenRank(line string) int {
 	return best
 }
 
+func parseIWLegacyBitrateFlags(trimmed string) (bool, bool) {
+	var rest string
+	if strings.HasPrefix(trimmed, "tx bitrate:") {
+		rest = strings.TrimPrefix(trimmed, "tx bitrate:")
+	} else if strings.HasPrefix(trimmed, "rx bitrate:") {
+		rest = strings.TrimPrefix(trimmed, "rx bitrate:")
+	} else {
+		return false, false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return false, false
+	}
+	rate, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return false, false
+	}
+	return isLegacyOFDMRate(rate), isLegacyDSSSRate(rate)
+}
+
+func resolveLegacyRank(genRank int, sawOFDM, sawDSSS bool, freqMHz int) int {
+	if genRank > 0 {
+		return genRank
+	}
+	if freqMHz >= 5000 && (sawOFDM || sawDSSS) {
+		return 2
+	}
+	if sawOFDM {
+		return 3
+	}
+	if sawDSSS {
+		return 1
+	}
+	return 0
+}
+
+const maxScanSamples = 512
+
+// NormalizeWiFiGen validates an untrusted Wi-Fi generation label against the canonical Wi-Fi 1..8 allowlist.
+func NormalizeWiFiGen(raw string) string {
+	switch SanitizeUntrustedText(raw, 24) {
+	case "Wi-Fi 1", "Wi-Fi 2", "Wi-Fi 3", "Wi-Fi 4", "Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 6E", "Wi-Fi 7", "Wi-Fi 8":
+		return SanitizeUntrustedText(raw, 24)
+	default:
+		return ""
+	}
+}
+
 // ParseIWScan parses output from `iw dev <iface> scan` or `iw dev <iface> scan dump`
-// across 2.4 GHz, 5 GHz, and 6 GHz (Wi-Fi 4 through Wi-Fi 7).
+// across 2.4 GHz, 5 GHz, and 6 GHz (Wi-Fi 1 through Wi-Fi 8).
 func ParseIWScan(raw string, sourceNode string) []model.SignalSample {
 	if sourceNode == "" {
 		sourceNode = "local"
 	}
 	lines := strings.Split(raw, "\n")
 	var (
-		samples    []model.SignalSample
-		cur        *model.SignalSample
-		hasRSSI    bool
-		curGenRank int
+		samples       []model.SignalSample
+		cur           *model.SignalSample
+		hasRSSI       bool
+		curGenRank    int
+		sawOFDMLegacy bool
+		sawDSSSLegacy bool
 	)
 
 	flush := func() {
-		if cur != nil && cur.BSSID != "" && hasRSSI {
+		if cur != nil && cur.BSSID != "" && hasRSSI && len(samples) < maxScanSamples {
 			if cur.Channel == 0 && cur.FreqMHz > 0 {
 				cur.Channel = rfmath.FreqMHzToChannel(cur.FreqMHz)
 			}
 			if cur.SSID == "" {
 				cur.SSID = "<hidden>"
 			}
-			if curGenRank > 0 {
-				cur.WiFiGen = wifiGenFromRank(curGenRank, cur.FreqMHz)
+			if finalRank := resolveLegacyRank(curGenRank, sawOFDMLegacy, sawDSSSLegacy, cur.FreqMHz); finalRank > 0 {
+				cur.WiFiGen = wifiGenFromRank(finalRank, cur.FreqMHz)
 			}
 			cur.Noise = -95
 			cur.LinkQuality = rfmath.RSSIToQuality(cur.RSSI)
 			samples = append(samples, *cur)
 		}
 		curGenRank = 0
+		sawOFDMLegacy = false
+		sawDSSSLegacy = false
 	}
 
 	for _, line := range lines {
@@ -555,16 +682,23 @@ func ParseIWScan(raw string, sourceNode string) []model.SignalSample {
 			if v, err := strconv.Atoi(m[1]); err == nil {
 				cur.Channel = v
 			}
-		} else if r := detectIWScanGenRank(strings.TrimSpace(line)); r > curGenRank {
-			curGenRank = r
+		} else {
+			trimmed := strings.TrimSpace(line)
+			if r := detectIWScanGenRank(trimmed); r > curGenRank {
+				curGenRank = r
+			}
+			if ofdm, dsss := scanLegacyRateFlags(trimmed); ofdm || dsss {
+				sawOFDMLegacy = sawOFDMLegacy || ofdm
+				sawDSSSLegacy = sawDSSSLegacy || dsss
+			}
 		}
 	}
 	flush()
 	return dedupSamples(samples)
 }
 
-// ParseIWLinkSamples parses output from `iw dev <iface> link`, supporting both single-link
-// (Wi-Fi 4/5/6/6E) and Wi-Fi 7 (802.11be) MLO multi-link associations across 2.4/5/6 GHz.
+// ParseIWLinkSamples parses output from `iw dev <iface> link`, supporting legacy single-link
+// (Wi-Fi 1-6E) and Wi-Fi 7/8 (802.11be/bn) MLO multi-link associations across 2.4/5/6 GHz.
 func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, error) {
 	if sourceNode == "" {
 		sourceNode = "local"
@@ -574,11 +708,13 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 	}
 
 	type linkAccum struct {
-		bssid   string
-		freqMHz int
-		rssi    float64
-		hasRSSI bool
-		genRank int
+		bssid      string
+		freqMHz    int
+		rssi       float64
+		hasRSSI    bool
+		genRank    int
+		legacyOFDM bool
+		legacyDSSS bool
 	}
 
 	var (
@@ -618,8 +754,14 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 					target.hasRSSI = true
 				}
 			} else if strings.HasPrefix(trimmed, "tx bitrate:") || strings.HasPrefix(trimmed, "rx bitrate:") {
-				if r := detectIWBitrateGenRank(trimmed); r > target.genRank {
-					target.genRank = r
+				if r := detectIWBitrateGenRank(trimmed); r > 0 {
+					if r > target.genRank {
+						target.genRank = r
+					}
+				} else {
+					ofdm, dsss := parseIWLegacyBitrateFlags(trimmed)
+					target.legacyOFDM = target.legacyOFDM || ofdm
+					target.legacyDSSS = target.legacyDSSS || dsss
 				}
 			}
 		}
@@ -636,7 +778,7 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 	var out []model.SignalSample
 	for _, lk := range mloLinks {
 		if lk.bssid != "" && lk.hasRSSI {
-			rank := lk.genRank
+			rank := resolveLegacyRank(lk.genRank, lk.legacyOFDM, lk.legacyDSSS, lk.freqMHz)
 			if isMLD && rank < 7 {
 				rank = 7
 			}
@@ -660,7 +802,7 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 	if rootBSSID == "" || !single.hasRSSI {
 		return nil, errors.New("incomplete iw link output")
 	}
-	rank := single.genRank
+	rank := resolveLegacyRank(single.genRank, single.legacyOFDM, single.legacyDSSS, single.freqMHz)
 	if isMLD && rank < 7 {
 		rank = 7
 	}
@@ -693,6 +835,9 @@ func ParseNMCLI(raw string, sourceNode string) []model.SignalSample {
 	}
 	var samples []model.SignalSample
 	for _, line := range strings.Split(raw, "\n") {
+		if len(samples) >= maxScanSamples {
+			break
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

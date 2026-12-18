@@ -191,3 +191,30 @@ Ethernet Address: bc:d0:74:27:28:99
 		t.Fatal("expected Ethernet-only MacOS host to return error instead of falling back to en0")
 	}
 }
+
+func TestParsePHYModeWiFi1ToWiFi8(t *testing.T) {
+	cases := []struct {
+		raw  string
+		band string
+		want string
+	}{
+		{"802.11b", "2.4GHz", "Wi-Fi 1"},
+		{"802.11a", "5GHz", "Wi-Fi 2"},
+		{"802.11b/g", "2.4GHz", "Wi-Fi 3"},
+		{"802.11a/b/g", "2.4GHz", "Wi-Fi 3"},
+		{"802.11a/b/g", "5GHz", "Wi-Fi 2"},
+		{"802.11a/b/g/n", "2.4GHz", "Wi-Fi 4"},
+		{"802.11a/n/ac", "5GHz", "Wi-Fi 5"},
+		{"802.11a/n/ac/ax", "5GHz", "Wi-Fi 6"},
+		{"802.11ax", "6GHz", "Wi-Fi 6E"},
+		{"802.11a/n/ac/ax/be", "6GHz", "Wi-Fi 7"},
+		{"802.11a/n/ac/ax/be/bn", "6GHz", "Wi-Fi 8"},
+		{"Wi-Fi 8 (UHR)", "5GHz", "Wi-Fi 8"},
+		{"none", "5GHz", ""},
+	}
+	for _, tc := range cases {
+		if got := parseMacPHYMode(tc.raw, tc.band); got != tc.want {
+			t.Fatalf("parseMacPHYMode(%q, %q) = %q, want %q", tc.raw, tc.band, got, tc.want)
+		}
+	}
+}

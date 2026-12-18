@@ -15,8 +15,8 @@ Use this checklist whenever adding features or fixing bugs in either backend or 
 - **Domain & JSON Models**: `rust/src/model.rs` <-> `internal/model/types.go`
 - **RF Propagation & Wall Raycasting**: `rust/src/rfmath.rs` <-> `internal/rfmath/rfmath.go`
 - **Capture Drivers**:
-  - Linux trusted `iw`/`nmcli` (Wi-Fi 4-7 + MLO, Wi-Fi-only sysfs check), `/proc/net/wireless`, UDP CSI, Simulator: `rust/src/capture.rs` <-> `internal/capture/{source,linux_iw,linux_proc,udp_csi,simulator}.go`
-  - MacOS CoreWLAN FFI & AirPort fallback (2.4 / 5 / 6 GHz, Wi-Fi 4-7, Wi-Fi-only hardware port check): `rust/src/macos_wifi.rs` <-> `internal/capture/macos_wifi.go`
+  - Linux trusted `iw`/`nmcli` (Wi-Fi 1-8 + MLO, Wi-Fi-only sysfs check), `/proc/net/wireless`, UDP CSI, Simulator: `rust/src/capture.rs` <-> `internal/capture/{source,linux_iw,linux_proc,udp_csi,simulator}.go`
+  - MacOS CoreWLAN FFI & AirPort fallback (2.4 / 5 / 6 GHz, Wi-Fi 1-8, Wi-Fi-only hardware port check): `rust/src/macos_wifi.rs` <-> `internal/capture/macos_wifi.go`
 - **RF Engine (Kalman, RTI, Movement-Inferred Walls, Static Mesh Locking, Persistent Target Identity, 1-60m Thinned Trails, Floorplan Sanitization)**: `rust/src/engine.rs` <-> `internal/engine/mapper.go`
 - **Persistence & Recordings (Atomic `O_EXCL` `0600`, Symlink Rejection)**: `rust/src/store.rs` <-> `internal/store/store.go`
 - **HTTP & SSE Server (Loopback DNS-Rebinding Guard, Same-Origin/Cross-Site Guards, Security Headers, Wire Limits)**: `rust/src/server.rs` <-> `internal/server/server.go`

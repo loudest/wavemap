@@ -212,6 +212,8 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
 
 /// Maximum nested container depth permitted when parsing untrusted JSON.
 const MAX_JSON_DEPTH: usize = 64;
+/// Maximum total JSON values permitted in one document to prevent memory-amplification DoS.
+const MAX_JSON_VALUES: usize = 32_768;
 
 /// Parses a UTF-8 JSON document into a Json value.
 pub fn parse(input: &str) -> Result<Json, String> {
@@ -219,6 +221,7 @@ pub fn parse(input: &str) -> Result<Json, String> {
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
+        values: 0,
     };
     p.skip_ws();
     let val = p.parse_value()?;
@@ -233,6 +236,7 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    values: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -251,6 +255,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Json, String> {
+        self.values += 1;
+        if self.values > MAX_JSON_VALUES {
+            return Err("JSON value count exceeded".to_string());
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'n') => self.parse_literal(b"null", Json::Null),
@@ -446,5 +454,9 @@ mod tests {
 
         assert!(parse("1e9999").is_err(), "overflow float must be rejected");
         assert!(parse("-1e9999").is_err(), "negative overflow float must be rejected");
+
+        let huge_arr = format!("[{}]", vec!["0"; MAX_JSON_VALUES + 10].join(","));
+        let err = parse(&huge_arr).expect_err("excessive JSON value count must be rejected");
+        assert!(err.contains("value count"), "unexpected error: {err}");
     }
 }

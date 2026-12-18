@@ -44,28 +44,59 @@ pub fn parse_phy_mode_str(raw: &str, band: &str) -> String {
     if low.is_empty() || low == "none" {
         return String::new();
     }
-    // Check token boundaries or slash-delimited IEEE 802.11 PHY lists (e.g. "802.11a/n/ac/ax/be").
+    // Check token boundaries or slash-delimited IEEE 802.11 PHY lists (e.g. "802.11a/b/g/n/ac/ax/be/bn").
     let has_tok = |tok: &str| {
         low.split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| part == tok || part.ends_with(&format!("11{tok}")))
     };
-    if has_tok("be") || low.contains("wi-fi 7") || low.contains("wifi 7") {
+    let has_80211 = low.contains("802.11") || low.contains("11");
+    let is_24g = band.contains("2.4") || band.contains("2GHz");
+    let is_5g = band.contains("5GHz") || band.contains("5g");
+    let is_6g = band.contains("6GHz") || band.contains("6g");
+
+    if has_tok("bn") || has_tok("uhr") || low.contains("wi-fi 8") || low.contains("wifi 8") {
+        "Wi-Fi 8".to_string()
+    } else if has_tok("be") || has_tok("eht") || low.contains("wi-fi 7") || low.contains("wifi 7") {
         "Wi-Fi 7".to_string()
     } else if has_tok("ax") || low.contains("wi-fi 6") || low.contains("wifi 6") {
-        if band.contains("6GHz") {
+        if is_6g {
             "Wi-Fi 6E".to_string()
         } else {
             "Wi-Fi 6".to_string()
         }
     } else if has_tok("ac") || low.contains("wi-fi 5") || low.contains("wifi 5") {
         // IEEE 802.11ac (Wi-Fi 5) is strictly 5 GHz; 2.4 GHz vendor VHT/TurboQAM APs are Wi-Fi 4.
-        if band.contains("2.4") || band.contains("2GHz") {
+        if is_24g {
             "Wi-Fi 4".to_string()
         } else {
             "Wi-Fi 5".to_string()
         }
-    } else if has_tok("n") || low.contains("wi-fi 4") || low.contains("wifi 4") {
+    } else if (has_80211 && has_tok("n")) || low.contains("wi-fi 4") || low.contains("wifi 4") {
         "Wi-Fi 4".to_string()
+    } else if low.contains("wi-fi 3") || low.contains("wifi 3") {
+        "Wi-Fi 3".to_string()
+    } else if low.contains("wi-fi 2") || low.contains("wifi 2") {
+        "Wi-Fi 2".to_string()
+    } else if low.contains("wi-fi 1") || low.contains("wifi 1") {
+        "Wi-Fi 1".to_string()
+    } else if has_80211 {
+        if is_5g {
+            if has_tok("a") || has_tok("g") {
+                "Wi-Fi 2".to_string()
+            } else {
+                String::new()
+            }
+        } else if has_tok("g") {
+            "Wi-Fi 3".to_string()
+        } else if !is_24g && has_tok("a") {
+            "Wi-Fi 2".to_string()
+        } else if has_tok("b") {
+            "Wi-Fi 1".to_string()
+        } else if has_tok("a") {
+            "Wi-Fi 2".to_string()
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     }
@@ -1152,8 +1183,13 @@ mod corewlan {
         }
     }
 
+    // CWPHYMode enum values from macOS CoreWLAN/CoreWLANTypes.h:
+    // 1 = 11a (Wi-Fi 2), 2 = 11b (Wi-Fi 1), 3 = 11g (Wi-Fi 3),
+    // 4 = 11n (Wi-Fi 4), 5 = 11ac (Wi-Fi 5), 6 = 11ax (Wi-Fi 6/6E),
+    // 7 = 11be (Wi-Fi 7), 8 = 11bn (Wi-Fi 8 / UHR).
     fn phy_mode_to_wifi_gen(phy: isize, band: &str) -> &'static str {
         match phy {
+            8 => "Wi-Fi 8",
             7 => "Wi-Fi 7",
             6 => {
                 if band == "6GHz" {
@@ -1170,12 +1206,32 @@ mod corewlan {
                 }
             }
             4 => "Wi-Fi 4",
+            3 => {
+                if band == "5GHz" {
+                    "Wi-Fi 2"
+                } else {
+                    "Wi-Fi 3"
+                }
+            }
+            1 => {
+                if band == "2.4GHz" {
+                    "Wi-Fi 1"
+                } else {
+                    "Wi-Fi 2"
+                }
+            }
+            2 => "Wi-Fi 1",
             _ => "",
         }
     }
 
     unsafe fn detect_network_wifi_gen(net: *mut c_void, band: &str) -> &'static str {
-        for phy in [7_isize, 6, 5, 4] {
+        let probe: [isize; 8] = if band == "5GHz" {
+            [8, 7, 6, 5, 4, 1, 3, 2]
+        } else {
+            [8, 7, 6, 5, 4, 3, 1, 2]
+        };
+        for phy in probe {
             if unsafe { msg1_isize_bool(net, "supportsPHYMode:", phy) } {
                 return phy_mode_to_wifi_gen(phy, band);
             }
@@ -1563,5 +1619,22 @@ Ethernet Address: bc:d0:74:27:28:99
         // Ethernet-only Mac MUST NOT blindly fall back to en0.
         let eth_only = parse_macos_hardware_ports("Hardware Port: Ethernet\nDevice: en0\n");
         assert!(validate_macos_wifi_interface_with("", &[], &eth_only).is_err());
+    }
+
+    #[test]
+    fn test_parse_phy_mode_wifi1_to_wifi8() {
+        assert_eq!(parse_phy_mode_str("802.11b", "2.4GHz"), "Wi-Fi 1");
+        assert_eq!(parse_phy_mode_str("802.11a", "5GHz"), "Wi-Fi 2");
+        assert_eq!(parse_phy_mode_str("802.11b/g", "2.4GHz"), "Wi-Fi 3");
+        assert_eq!(parse_phy_mode_str("802.11a/b/g", "2.4GHz"), "Wi-Fi 3");
+        assert_eq!(parse_phy_mode_str("802.11a/b/g", "5GHz"), "Wi-Fi 2");
+        assert_eq!(parse_phy_mode_str("802.11a/b/g/n", "2.4GHz"), "Wi-Fi 4");
+        assert_eq!(parse_phy_mode_str("802.11a/n/ac", "5GHz"), "Wi-Fi 5");
+        assert_eq!(parse_phy_mode_str("802.11a/n/ac/ax", "5GHz"), "Wi-Fi 6");
+        assert_eq!(parse_phy_mode_str("802.11ax", "6GHz"), "Wi-Fi 6E");
+        assert_eq!(parse_phy_mode_str("802.11a/n/ac/ax/be", "6GHz"), "Wi-Fi 7");
+        assert_eq!(parse_phy_mode_str("802.11a/n/ac/ax/be/bn", "6GHz"), "Wi-Fi 8");
+        assert_eq!(parse_phy_mode_str("Wi-Fi 8 (UHR)", "5GHz"), "Wi-Fi 8");
+        assert_eq!(parse_phy_mode_str("none", "5GHz"), "");
     }
 }

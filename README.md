@@ -1,13 +1,13 @@
 # WaveMap - MacOS & Linux Wi-Fi Movement Detector & 3D RF Mapper
 
-WaveMap is a single-binary web application for device-free movement detection, movement-inferred wall discovery, and 3D vertical Wi-Fi topography on **MacOS** and **Linux**. It supports **2.4 GHz, 5 GHz, and 6 GHz** bands across **Wi-Fi 4 through Wi-Fi 7 (802.11n / ac / ax / be)** and ships with **feature-parity Rust and Go backends** (zero external crate/module dependencies, zero Swift) using **automatic Rust-first toolchain detection**: whenever `cargo` and `rustc` are installed, the build and Linux installer compile and run the **Rust** backend, falling back to **Go** only when Rust is unavailable.
+WaveMap is a single-binary web application for device-free movement detection, movement-inferred wall discovery, and 3D vertical Wi-Fi topography on **MacOS** and **Linux**. It supports **2.4 GHz, 5 GHz, and 6 GHz** bands across **Wi-Fi 1 through Wi-Fi 8 (802.11b / a / g / n / ac / ax / be / bn)** and ships with **feature-parity Rust and Go backends** (zero external crate/module dependencies, zero Swift) using **automatic Rust-first toolchain detection**: whenever `cargo` and `rustc` are installed, the build and Linux installer compile and run the **Rust** backend, falling back to **Go** only when Rust is unavailable.
 
 ## Supported Platforms & Wi-Fi Standards
 
-- **Operating Systems**: **MacOS** (Apple Silicon & Intel via CoreWLAN FFI / `system_profiler`) and **Linux** (Ubuntu/Debian and other distributions via trusted system `iw` / `nmcli` binaries and `/proc/net/wireless`).
+- **Operating Systems**: **MacOS** (Apple Silicon & Intel via CoreWLAN FFI / `system_profiler`) and **Linux** (Ubuntu/Debian and other distributions via trusted system `iw` / `nmcli` binaries and `/proc/net/wireless`). The browser automatically detects the client OS to show only Apple capture sources (`AirPort Scanner` + `Live RF Simulator`) on iOS/iPadOS/MacOS and only Linux capture sources (`iw`/`nmcli`, `/proc/net/wireless`, + `Live RF Simulator`) on Linux.
 - **Wi-Fi-Only Interface Verification**: Both MacOS (`CoreWLAN` + `/usr/sbin/networksetup`) and Linux (`/sys/class/net/*/{uevent,wireless,phy80211}`) verify that capture interfaces are genuine IEEE 802.11 Wi-Fi devices and explicitly reject Ethernet, bridge, loopback, and virtual NICs.
 - **Wi-Fi Bands**: **2.4 GHz** (Ch 1-14), **5 GHz** (Ch 36-177), and **6 GHz** (Ch 1-233, including Ch 2 / 5935 MHz), with band-aware Friis distance calibration and band-tuned RSSI motion sensitivity.
-- **Wi-Fi Generations**: **Wi-Fi 4 (802.11n)**, **Wi-Fi 5 (802.11ac)**, **Wi-Fi 6 / 6E (802.11ax)**, and **Wi-Fi 7 (802.11be)**, including 20/40/80/160/320 MHz channels and Linux Wi-Fi 7 Multi-Link Operation (MLO).
+- **Wi-Fi Generations**: Legacy **Wi-Fi 1 (802.11b)**, **Wi-Fi 2 (802.11a)**, and **Wi-Fi 3 (802.11g)** through **Wi-Fi 4 (802.11n)**, **Wi-Fi 5 (802.11ac)**, **Wi-Fi 6 / 6E (802.11ax)**, **Wi-Fi 7 (802.11be)**, and **Wi-Fi 8 (802.11bn / UHR)**, including 20/40/80/160/320 MHz channels and Linux Wi-Fi 7/8 Multi-Link Operation (MLO).
 
 ## Backend Auto-Detection (Rust Preferred over Go)
 
@@ -51,8 +51,8 @@ Both backends embed the exact same zero-build HTML5/Canvas/SSE frontend (`intern
   - Uses the connected Wi-Fi base station name and locks discovered Mesh node coordinates (zero jiggle on RSSI fluctuations).
   - Turning Mesh Auto-Mapping off (`AUTO: OFF`) retains and highlights the single connected **Router location** across the canvas (`ROUTER:` tag), proximity HUD, `ROUTER LOCATION (FROM YOU)` card, and Settings drawer.
 - **5 Live Wi-Fi Data Sources** (auto-detected by OS on startup and switchable live in Settings):
-  1. **MacOS CoreWLAN / AirPort Scanner (`macos_wifi`)**: Automatically selected on MacOS. Polls connected AP RSSI, noise, band (2.4 / 5 / 6 GHz), and active Wi-Fi generation (Wi-Fi 4 to Wi-Fi 7) at ~4 Hz while running non-blocking background CoreWLAN / `system_profiler` AP scans (zero Swift, handling MacOS 14+/27+ privacy redaction with persistent band-isolated AP matching).
-  2. **Linux `iw` / `nmcli` Scanner (`linux_iw`)**: Automatically selected on Linux when a verified Wi-Fi NIC is detected under `/sys/class/net`, combining non-blocking background BSS scans (`iw dev <iface> scan` / `scan dump`, with `nmcli` fallback from trusted system paths only) with 4 Hz `iw dev <iface> link` polling supporting Wi-Fi 4/5/6/6E and Wi-Fi 7 MLO multi-link associations.
+  1. **MacOS CoreWLAN / AirPort Scanner (`macos_wifi`)**: Automatically selected on MacOS. Polls connected AP RSSI, noise, band (2.4 / 5 / 6 GHz), and active Wi-Fi generation (Wi-Fi 1 through Wi-Fi 8) at ~4 Hz while running non-blocking background CoreWLAN / `system_profiler` AP scans (zero Swift, handling MacOS 14+/27+ privacy redaction with persistent band-isolated AP matching).
+  2. **Linux `iw` / `nmcli` Scanner (`linux_iw`)**: Automatically selected on Linux when a verified Wi-Fi NIC is detected under `/sys/class/net`, combining non-blocking background BSS scans (`iw dev <iface> scan` / `scan dump`, with `nmcli` fallback from trusted system paths only) with 4 Hz `iw dev <iface> link` polling supporting legacy Wi-Fi 1-3 (802.11b/a/g), Wi-Fi 4/5/6/6E, and Wi-Fi 7/8 (802.11be/bn UHR) MLO multi-link associations.
   3. **Linux `/proc/net/wireless` Poller (`linux_proc`)**: Zero-subprocess kernel reader polling active Wi-Fi link signal and noise levels at ~8-10 Hz.
   4. **UDP CSI & Multi-Node Sensor Ingest (`udp_csi` + `POST /api/ingest`)**: Receives JSON packets with RSSI and OFDM Channel State Information (CSI) subcarrier amplitude arrays from distributed Linux/MacOS hosts, Raspberry Pis, or ESP32-CSI / Nexmon / PicoScenes nodes.
   5. **Physics-Based Multi-Wall RF Simulator (`simulator`)**: Models Log-Distance Path Loss, Keenan-Motley wall attenuation (drywall, glass, wood, concrete), Fresnel-zone human-body shadowing, and 52-subcarrier OFDM CSI synthesis across 2.4 GHz and 5 GHz for testing and calibration on any machine.
@@ -64,7 +64,7 @@ WaveMap is designed for local loopback operation by default and enforces defense
 - **Loopback-Only Defaults**: HTTP listens on `127.0.0.1:8080` and UDP CSI on `127.0.0.1:5500` by default (including `deploy/wavemap.service`). Binding to `0.0.0.0` or `:port` logs a startup security warning.
 - **DNS Rebinding & Cross-Site Protection**: Loopback listeners reject non-loopback `Host` headers (`403`) on all routes including `/api/stream`. Mutating endpoints and sensitive read routes (`/api/state`, `/api/stream`, `/api/recordings`) enforce Same-Origin `Origin` and `Sec-Fetch-Site` validation and reject duplicate security headers.
 - **Browser Hardening Headers**: Sets strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`, and `Permissions-Policy`. All untrusted RF labels are HTML-escaped in the UI.
-- **Wire & Input Limits**: Bounded HTTP request lines, headers, and `1 MiB` request bodies (`413`), `Content-Length` + `Transfer-Encoding` request-smuggling rejection, JSON nesting depth cap (`64`), finite-number validation, and full `Floorplan` / interface / `udp_addr` / RSSI sanitization.
+- **Wire & Input Limits**: Bounded HTTP request lines, headers, query params (`64`), and `1 MiB` request bodies (`413`), strict origin-form targets, ASCII-digit-only `Content-Length`, ASCII-hex-only chunked sizes, `Content-Length` + `Transfer-Encoding` request-smuggling rejection, JSON nesting depth (`64`) and value count (`32_768`) caps, finite-number validation, scan beacon-flood caps (`512`), canonical `Wi-Fi 1..8` allowlist normalization, and full `Floorplan` / interface / `udp_addr` / RSSI sanitization.
 - **Privileged Binary & Storage Safety**: Linux `iw`/`nmcli` resolve strictly from non-writable system directories (`/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`) instead of `$PATH`. Persistence uses `0700` data directories, atomic `O_EXCL` `0600` writes for `floorplan.json` and recordings, symlink rejection, and bounded replay/recording limits.
 
 ## Quick Start
@@ -84,7 +84,7 @@ make build
 ./dist/wavemap --listen 127.0.0.1:8080 --mode auto
 ```
 
-On MacOS, `--mode auto` selects the CoreWLAN Wi-Fi interface (e.g., `en0`) and scans 2.4 GHz, 5 GHz, and 6 GHz APs across Wi-Fi 4 through Wi-Fi 7.
+On MacOS, `--mode auto` selects the CoreWLAN Wi-Fi interface (e.g., `en0`) and scans 2.4 GHz, 5 GHz, and 6 GHz APs across Wi-Fi 1 through Wi-Fi 8.
 
 ### Test Both Backends
 

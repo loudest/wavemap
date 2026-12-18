@@ -25,6 +25,7 @@ const APP_JS: &str = include_str!("../../internal/server/web/app.js");
 const MAX_REQUEST_LINE_BYTES: usize = 4096;
 const MAX_HEADER_LINE_BYTES: usize = 8192;
 const MAX_HEADERS: usize = 64;
+const MAX_QUERY_PARAMS: usize = 64;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 128;
 const MAX_SSE_SUBSCRIBERS: usize = 32;
@@ -975,11 +976,18 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
         return Err(HttpReadError::Closed);
     };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
+    if parts.len() != 3 {
         return Err(HttpReadError::BadRequest);
     }
     let method = parts[0].to_uppercase();
     let raw_target = parts[1];
+    let version = parts[2];
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || !raw_target.starts_with('/')
+        || raw_target.bytes().any(|b| b < 0x21 || b == 0x7f)
+    {
+        return Err(HttpReadError::BadRequest);
+    }
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), parse_query(q)),
         None => (raw_target.to_string(), HashMap::new()),
@@ -1006,6 +1014,9 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
         if key == "content-length" {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpReadError::BadRequest);
+            }
             let parsed = val.parse::<usize>().map_err(|_| HttpReadError::BadRequest)?;
             if let Some(prev) = content_length {
                 if prev != parsed {
@@ -1041,7 +1052,13 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
             let Some(size_line) = read_bounded_line(&mut reader, 128)? else {
                 return Err(HttpReadError::BadRequest);
             };
-            let size_hex = size_line.trim().split(';').next().unwrap_or("");
+            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty()
+                || size_hex.len() > 16
+                || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(HttpReadError::BadRequest);
+            }
             let size = usize::from_str_radix(size_hex, 16).map_err(|_| HttpReadError::BadRequest)?;
             if size == 0 {
                 break;
@@ -1083,7 +1100,7 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
 
 fn parse_query(q: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    for pair in q.split('&') {
+    for pair in q.split('&').take(MAX_QUERY_PARAMS) {
         if let Some((k, v)) = pair.split_once('=') {
             map.insert(percent_decode(k), percent_decode(v));
         }
@@ -1373,6 +1390,23 @@ mod tests {
                 .as_slice(),
         );
         assert!(matches!(smuggling, Err(HttpReadError::BadRequest)));
+
+        let signed_cl = read_http_request(
+            b"POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\n{}"
+                .as_slice(),
+        );
+        assert!(matches!(signed_cl, Err(HttpReadError::BadRequest)));
+
+        let signed_chunk = read_http_request(
+            b"POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n"
+                .as_slice(),
+        );
+        assert!(matches!(signed_chunk, Err(HttpReadError::BadRequest)));
+
+        let bad_target = read_http_request(
+            b"GET http://evil.example/api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".as_slice(),
+        );
+        assert!(matches!(bad_target, Err(HttpReadError::BadRequest)));
 
         let long_header = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", "a".repeat(MAX_HEADER_LINE_BYTES + 128));
         assert!(matches!(

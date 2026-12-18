@@ -7,8 +7,8 @@ Every agent change should satisfy all applicable gates below before committing.
 - [ ] Zero external Rust crates (`rust/Cargo.toml` `[dependencies]` empty) and zero external Go modules (`go.mod` has no `require`).
 - [ ] Zero Swift source files exist in the repository.
 - [ ] Any API, SSE, RF math, wall inference, Mesh locking, target persistence, trail retention, or security change is implemented identically in both Rust and Go.
-- [ ] Both MacOS and Linux capture drivers verify Wi-Fi-only interfaces (rejecting Ethernet/bridge/loopback) and support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 4 through Wi-Fi 7 (including Linux Wi-Fi 7 MLO).
-- [ ] Security controls hold in both backends: loopback default binds, DNS rebinding `Host` guard on all routes (including `/api/stream`), Same-Origin `Origin` + `Sec-Fetch-Site` checks on mutating routes and sensitive reads, CSP/nosniff/DENY/Referrer-Policy/CORP/COOP/Permissions-Policy headers, `1 MiB` body cap, CL+TE smuggling rejection, JSON depth cap (`64`), trusted absolute paths for Linux `iw`/`nmcli`, `Floorplan` sanitization, and atomic `0600` symlink-safe storage.
+- [ ] Both MacOS and Linux capture drivers verify Wi-Fi-only interfaces (rejecting Ethernet/bridge/loopback) and support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 1 through Wi-Fi 8 (802.11b/a/g/n/ac/ax/be/bn, including Linux Wi-Fi 7/8 MLO).
+- [ ] Security controls hold in both backends: loopback default binds, DNS rebinding `Host` guard on all routes (including `/api/stream`), Same-Origin `Origin` + `Sec-Fetch-Site` checks on mutating routes and sensitive reads, CSP/nosniff/DENY/Referrer-Policy/CORP/COOP/Permissions-Policy headers, `1 MiB` body cap, strict HTTP target/digit-only `Content-Length`/hex-only chunked/CL+TE rejection, JSON depth (`64`) & value count (`32_768`) caps, scan beacon-flood cap (`512`), `Wi-Fi 1..8` allowlist normalization, trusted absolute paths for Linux `iw`/`nmcli`, `Floorplan` sanitization, and atomic `0600` symlink-safe storage.
 - [ ] Zero em dashes (U+2014) in code, comments, UI copy, commit messages, or documentation.
 
 ## 2. Automated Verification Gates (`./harness/run.sh all`)
@@ -19,7 +19,7 @@ Every agent change should satisfy all applicable gates below before committing.
 - [ ] `smoke`: Live server passes `/api/health`, static asset & UI invariant checks, `/api/stream` SSE, `auto_mesh: false` primary Router retention, departed trail persistence, target identity persistence on resume, custom 1-60m trail duration (`10m` default), `/api/fingerprints` round-trip, and live security probes (CSP/nosniff/DENY/Referrer/CORP/COOP, DNS rebinding `403`, cross-site read/CSRF `403`, interface traversal `400`, invalid trail bounds `400`, deep JSON `400`, oversized body `413`).
 
 ## 3. Live 2D / 3D UI Gates (When Touching Frontend or Capture)
-- [ ] Clean movement-first layout without removed controls (no room preset selector, export/import floorplan, Survey Pt, Pin AP, or Erase buttons).
+- [ ] Clean movement-first layout without removed controls (no room preset selector, export/import floorplan, Survey Pt, Pin AP, or Erase buttons), with browser OS detection filtering `#source-mode` (Apple: AirPort Scanner + Simulator; Linux: Linux options + Simulator) and Wi-Fi 1-8 signal badges.
 - [ ] View buttons are ordered **`2D` -> `Side` -> `3D Orbit`**.
 - [ ] Initial load defaults to **`2D`** with `Above (+Z)` and `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, Targets = multi-color Circles, 2D legend visible).
 - [ ] In `2D` mode, clicking moves/centers the clicked point, dragging pans smoothly, and `Center` (`C` / double-click) re-centers on `YOU`.

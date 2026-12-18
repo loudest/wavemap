@@ -9,8 +9,19 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_SAMPLES_PER_FRAME: usize = 256;
+const MAX_SCAN_SAMPLES: usize = 512;
 const MAX_CSI_SUBCARRIERS: usize = 512;
 const MAX_UDP_PACKET_BYTES: usize = 65_535;
+
+/// Normalizes an untrusted Wi-Fi generation string against the canonical Wi-Fi 1..8 allowlist.
+pub fn normalize_wifi_gen(raw: &str) -> String {
+    let clean = sanitize_untrusted_text(raw, 24);
+    match clean.as_str() {
+        "Wi-Fi 1" | "Wi-Fi 2" | "Wi-Fi 3" | "Wi-Fi 4" | "Wi-Fi 5" | "Wi-Fi 6" | "Wi-Fi 6E"
+        | "Wi-Fi 7" | "Wi-Fi 8" => clean,
+        _ => String::new(),
+    }
+}
 
 /// Validates strict network interface syntax (IFNAMSIZ <= 15, leading alphanumeric,
 /// no path separators, traversal sequences, NUL bytes, whitespace, or leading dashes).
@@ -301,6 +312,7 @@ impl Default for SourceHealth {
 
 fn wifi_gen_from_rank(rank: u8, freq_mhz: i32) -> String {
     match rank {
+        8 => "Wi-Fi 8".to_string(),
         7 => "Wi-Fi 7".to_string(),
         6 => {
             if freq_mhz >= 5925 {
@@ -317,24 +329,79 @@ fn wifi_gen_from_rank(rank: u8, freq_mhz: i32) -> String {
             }
         }
         4 => "Wi-Fi 4".to_string(),
+        3 => {
+            if freq_mhz >= 5000 {
+                "Wi-Fi 2".to_string()
+            } else {
+                "Wi-Fi 3".to_string()
+            }
+        }
+        2 => "Wi-Fi 2".to_string(),
+        1 => "Wi-Fi 1".to_string(),
         _ => String::new(),
     }
 }
 
 fn wifi_gen_rank(wifi_gen: &str) -> u8 {
     match wifi_gen {
+        "Wi-Fi 8" => 80,
         "Wi-Fi 7" => 70,
         "Wi-Fi 6E" => 65,
         "Wi-Fi 6" => 60,
         "Wi-Fi 5" => 50,
         "Wi-Fi 4" => 40,
+        "Wi-Fi 3" => 30,
+        "Wi-Fi 2" => 20,
+        "Wi-Fi 1" => 10,
         _ => 0,
     }
 }
 
+fn is_legacy_ofdm_rate(mbps: f64) -> bool {
+    const OFDM_RATES: [f64; 8] = [6.0, 9.0, 12.0, 18.0, 24.0, 36.0, 48.0, 54.0];
+    OFDM_RATES.iter().any(|&r| (mbps - r).abs() <= 0.05)
+}
+
+fn is_legacy_dsss_rate(mbps: f64) -> bool {
+    const DSSS_RATES: [f64; 4] = [1.0, 2.0, 5.5, 11.0];
+    DSSS_RATES.iter().any(|&r| (mbps - r).abs() <= 0.05)
+}
+
+fn scan_legacy_rate_flags(trimmed: &str) -> (bool, bool) {
+    let low = trimmed.to_ascii_lowercase();
+    let rest = if let Some(v) = low.strip_prefix("supported rates:") {
+        v
+    } else if let Some(v) = low.strip_prefix("extended supported rates:") {
+        v
+    } else {
+        return (false, false);
+    };
+    let mut has_ofdm = false;
+    let mut has_dsss = false;
+    for tok in rest.split_whitespace() {
+        let clean = tok.trim_end_matches('*');
+        if let Ok(rate) = clean.parse::<f64>() {
+            if is_legacy_ofdm_rate(rate) {
+                has_ofdm = true;
+            } else if is_legacy_dsss_rate(rate) {
+                has_dsss = true;
+            }
+        }
+    }
+    (has_ofdm, has_dsss)
+}
+
 fn detect_iw_scan_gen_rank(trimmed: &str) -> u8 {
     let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("eht capabilities")
+    if low.starts_with("uhr capabilities")
+        || low.starts_with("uhr operation")
+        || low.starts_with("uhr mac capabilities")
+        || low.starts_with("uhr phy capabilities")
+        || low.starts_with("elr capabilities")
+        || low.starts_with("npca")
+    {
+        8
+    } else if low.starts_with("eht capabilities")
         || low.starts_with("eht operation")
         || low.starts_with("eht mac capabilities")
         || low.starts_with("eht phy capabilities")
@@ -351,6 +418,8 @@ fn detect_iw_scan_gen_rank(trimmed: &str) -> u8 {
         5
     } else if low.starts_with("ht capabilities") || low.starts_with("ht operation") {
         4
+    } else if low.starts_with("erp:") {
+        3
     } else {
         0
     }
@@ -360,8 +429,10 @@ fn detect_iw_bitrate_gen_rank(line: &str) -> u8 {
     let mut best = 0u8;
     for tok in line.split_whitespace() {
         let u = tok.to_ascii_uppercase();
-        if u.starts_with("EHT-MCS") || u.starts_with("EHT-NSS") || u == "320MHZ" {
-            return 7;
+        if u.starts_with("UHR-MCS") || u.starts_with("UHR-NSS") {
+            return 8;
+        } else if u.starts_with("EHT-MCS") || u.starts_with("EHT-NSS") || u == "320MHZ" {
+            best = best.max(7);
         } else if u.starts_with("HE-MCS") || u.starts_with("HE-NSS") {
             best = best.max(6);
         } else if u.starts_with("VHT-MCS") || u.starts_with("VHT-NSS") {
@@ -371,6 +442,38 @@ fn detect_iw_bitrate_gen_rank(line: &str) -> u8 {
         }
     }
     best
+}
+
+fn parse_iw_legacy_bitrate_flags(trimmed: &str) -> (bool, bool) {
+    let rest = if let Some(v) = trimmed.strip_prefix("tx bitrate:") {
+        v
+    } else if let Some(v) = trimmed.strip_prefix("rx bitrate:") {
+        v
+    } else {
+        return (false, false);
+    };
+    let Some(first) = rest.split_whitespace().next() else {
+        return (false, false);
+    };
+    let Ok(rate) = first.parse::<f64>() else {
+        return (false, false);
+    };
+    (is_legacy_ofdm_rate(rate), is_legacy_dsss_rate(rate))
+}
+
+fn resolve_legacy_rank(gen_rank: u8, saw_ofdm: bool, saw_dsss: bool, freq_mhz: i32) -> u8 {
+    if gen_rank > 0 {
+        return gen_rank;
+    }
+    if freq_mhz >= 5000 && (saw_ofdm || saw_dsss) {
+        2
+    } else if saw_ofdm {
+        3
+    } else if saw_dsss {
+        1
+    } else {
+        0
+    }
 }
 
 fn extract_link_bssid(trimmed: &str) -> Option<String> {
@@ -388,7 +491,7 @@ fn extract_link_bssid(trimmed: &str) -> Option<String> {
 }
 
 /// Parses output from `iw dev <iface> scan` or `iw dev <iface> scan dump` across
-/// 2.4 GHz, 5 GHz, and 6 GHz bands (Wi-Fi 4 through Wi-Fi 7).
+/// 2.4 GHz, 5 GHz, and 6 GHz bands (Wi-Fi 1 through Wi-Fi 8).
 pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
     let node = if source_node.is_empty() {
         "local"
@@ -399,21 +502,26 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
     let mut cur: Option<SignalSample> = None;
     let mut has_rssi = false;
     let mut cur_gen_rank: u8 = 0;
+    let mut saw_ofdm_legacy = false;
+    let mut saw_dsss_legacy = false;
 
     let flush = |cur: &mut Option<SignalSample>,
                  has_rssi: &mut bool,
                  gen_rank: &mut u8,
+                 saw_ofdm: &mut bool,
+                 saw_dsss: &mut bool,
                  out: &mut Vec<SignalSample>| {
         if let Some(mut s) = cur.take() {
-            if !s.bssid.is_empty() && *has_rssi {
+            if !s.bssid.is_empty() && *has_rssi && out.len() < MAX_SCAN_SAMPLES {
                 if s.channel == 0 && s.freq_mhz > 0 {
                     s.channel = freq_mhz_to_channel(s.freq_mhz);
                 }
                 if s.ssid.is_empty() {
                     s.ssid = "<hidden>".to_string();
                 }
-                if *gen_rank > 0 {
-                    s.wifi_gen = wifi_gen_from_rank(*gen_rank, s.freq_mhz);
+                let final_rank = resolve_legacy_rank(*gen_rank, *saw_ofdm, *saw_dsss, s.freq_mhz);
+                if final_rank > 0 {
+                    s.wifi_gen = wifi_gen_from_rank(final_rank, s.freq_mhz);
                 }
                 s.noise = -95.0;
                 s.link_quality = rssi_to_quality(s.rssi);
@@ -422,6 +530,8 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
         }
         *has_rssi = false;
         *gen_rank = 0;
+        *saw_ofdm = false;
+        *saw_dsss = false;
     };
 
     for line in raw.lines() {
@@ -433,7 +543,14 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
                 .collect::<String>()
                 .to_lowercase();
             if is_mac_address(&bssid) {
-                flush(&mut cur, &mut has_rssi, &mut cur_gen_rank, &mut samples);
+                flush(
+                    &mut cur,
+                    &mut has_rssi,
+                    &mut cur_gen_rank,
+                    &mut saw_ofdm_legacy,
+                    &mut saw_dsss_legacy,
+                    &mut samples,
+                );
                 cur = Some(SignalSample {
                     bssid,
                     ssid: String::new(),
@@ -480,14 +597,24 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
             if r > cur_gen_rank {
                 cur_gen_rank = r;
             }
+            let (ofdm, dsss) = scan_legacy_rate_flags(trimmed);
+            saw_ofdm_legacy |= ofdm;
+            saw_dsss_legacy |= dsss;
         }
     }
-    flush(&mut cur, &mut has_rssi, &mut cur_gen_rank, &mut samples);
+    flush(
+        &mut cur,
+        &mut has_rssi,
+        &mut cur_gen_rank,
+        &mut saw_ofdm_legacy,
+        &mut saw_dsss_legacy,
+        &mut samples,
+    );
     dedup_samples(samples)
 }
 
-/// Parses output from `iw dev <iface> link`, supporting both single-link (Wi-Fi 4/5/6/6E)
-/// and Wi-Fi 7 (802.11be) MLO multi-link associations across 2.4/5/6 GHz.
+/// Parses output from `iw dev <iface> link`, supporting legacy single-link (Wi-Fi 1-6E)
+/// and Wi-Fi 7/8 (802.11be/bn) MLO multi-link associations across 2.4/5/6 GHz.
 pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalSample>, String> {
     if raw.contains("Not connected.") {
         return Err("interface not connected to an AP".to_string());
@@ -505,6 +632,8 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
         rssi: f64,
         has_rssi: bool,
         gen_rank: u8,
+        legacy_ofdm: bool,
+        legacy_dsss: bool,
     }
 
     let mut root_bssid = String::new();
@@ -550,7 +679,14 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
                     target.has_rssi = true;
                 }
             } else if trimmed.starts_with("tx bitrate:") || trimmed.starts_with("rx bitrate:") {
-                target.gen_rank = target.gen_rank.max(detect_iw_bitrate_gen_rank(trimmed));
+                let r = detect_iw_bitrate_gen_rank(trimmed);
+                if r > 0 {
+                    target.gen_rank = target.gen_rank.max(r);
+                } else {
+                    let (ofdm, dsss) = parse_iw_legacy_bitrate_flags(trimmed);
+                    target.legacy_ofdm |= ofdm;
+                    target.legacy_dsss |= dsss;
+                }
             }
         }
     }
@@ -567,7 +703,8 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
     let mut out = Vec::new();
     for lk in mlo_links {
         if !lk.bssid.is_empty() && lk.has_rssi {
-            let rank = lk.gen_rank.max(if is_mld { 7 } else { 0 });
+            let base_rank = resolve_legacy_rank(lk.gen_rank, lk.legacy_ofdm, lk.legacy_dsss, lk.freq_mhz);
+            let rank = base_rank.max(if is_mld { 7 } else { 0 });
             out.push(SignalSample {
                 bssid: lk.bssid,
                 ssid: ssid.clone(),
@@ -590,7 +727,13 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
     if root_bssid.is_empty() || !single.has_rssi {
         return Err("incomplete iw link output".to_string());
     }
-    let rank = single.gen_rank.max(if is_mld { 7 } else { 0 });
+    let base_rank = resolve_legacy_rank(
+        single.gen_rank,
+        single.legacy_ofdm,
+        single.legacy_dsss,
+        single.freq_mhz,
+    );
+    let rank = base_rank.max(if is_mld { 7 } else { 0 });
     Ok(vec![SignalSample {
         bssid: root_bssid,
         ssid,
@@ -620,6 +763,9 @@ pub fn parse_nmcli(raw: &str, source_node: &str) -> Vec<SignalSample> {
     };
     let mut samples = Vec::new();
     for line in raw.lines() {
+        if samples.len() >= MAX_SCAN_SAMPLES {
+            break;
+        }
         let line = line.trim();
         if line.len() < 18 {
             continue;
@@ -807,13 +953,19 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
                     continue;
                 }
                 sm.ssid = sanitize_untrusted_text(&sm.ssid, 64);
-                sm.wifi_gen = sanitize_untrusted_text(&sm.wifi_gen, 24);
+                sm.wifi_gen = normalize_wifi_gen(&sm.wifi_gen);
                 sm.source_node = sanitize_untrusted_text(&sm.source_node, 64);
                 if sm.source_node.is_empty() {
                     sm.source_node = node.clone();
                 }
                 if !sm.noise.is_finite() || sm.noise == 0.0 || sm.noise < -120.0 || sm.noise > -10.0 {
                     sm.noise = -95.0;
+                }
+                if !(0..=10_000).contains(&sm.freq_mhz) {
+                    sm.freq_mhz = 0;
+                }
+                if !(0..=300).contains(&sm.channel) {
+                    sm.channel = 0;
                 }
                 if sm.channel == 0 && sm.freq_mhz > 0 {
                     sm.channel = freq_mhz_to_channel(sm.freq_mhz);
@@ -866,7 +1018,7 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
             ssid,
             channel: ch,
             freq_mhz: freq,
-            wifi_gen: sanitize_untrusted_text(j.get_str("wifi_gen").unwrap_or(""), 24),
+            wifi_gen: normalize_wifi_gen(j.get_str("wifi_gen").unwrap_or("")),
             rssi,
             noise,
             link_quality: rssi_to_quality(rssi),
@@ -1707,7 +1859,7 @@ impl SimulatorController {
         };
         let channels = [36, 44, 149, 6, 11, 1];
         let freqs = [5180, 5220, 5745, 2437, 2462, 2412];
-        let gens = ["Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 4", "Wi-Fi 4"];
+        let gens = ["Wi-Fi 8", "Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 4", "Wi-Fi 3"];
         let phase = inner.phase;
         let walkers_snap = inner.walkers.clone();
 
@@ -2114,5 +2266,79 @@ mod tests {
         assert_eq!(picked, Some(good_str.as_str()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_iw_legacy_wifi1_to_3_and_wifi8_uhr() {
+        let scan_raw = "BSS 00:11:22:33:44:01(on wlan0)\n\
+                        \tfreq: 2412.0\n\
+                        \tsignal: -68.00 dBm\n\
+                        \tSSID: Old11b\n\
+                        \tSupported rates: 1.0* 2.0* 5.5* 11.0*\n\
+                        BSS 00:11:22:33:44:02(on wlan0)\n\
+                        \tfreq: 5180.0\n\
+                        \tsignal: -62.00 dBm\n\
+                        \tSSID: Legacy11a\n\
+                        \tSupported rates: 6.0* 9.0 12.0* 18.0 24.0* 36.0 48.0 54.0\n\
+                        BSS 00:11:22:33:44:03(on wlan0)\n\
+                        \tfreq: 2437.0\n\
+                        \tsignal: -59.00 dBm\n\
+                        \tSSID: Legacy11g\n\
+                        \tSupported rates: 1.0* 2.0* 5.5* 11.0* 6.0 9.0 12.0 18.0\n\
+                        \tERP: <no flags>\n\
+                        \tExtended supported rates: 24.0 36.0 48.0 54.0\n\
+                        BSS 00:11:22:33:44:08(on wlan0)\n\
+                        \tfreq: 6175.0\n\
+                        \tsignal: -44.00 dBm\n\
+                        \tSSID: NextGen8-UHR\n\
+                        \tHE capabilities:\n\
+                        \tEHT capabilities:\n\
+                        \tUHR capabilities:\n";
+        let got = parse_iw_scan(scan_raw, "local");
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].wifi_gen, "Wi-Fi 1");
+        assert_eq!(got[1].wifi_gen, "Wi-Fi 2");
+        assert_eq!(got[2].wifi_gen, "Wi-Fi 3");
+        assert_eq!(got[3].wifi_gen, "Wi-Fi 8");
+
+        // Legacy 802.11b link (Wi-Fi 1)
+        let link_b = parse_iw_link(
+            "Connected to 00:11:22:33:44:01 (on wlan0)\n\tSSID: Old11b\n\tfreq: 2412\n\tsignal: -67 dBm\n\ttx bitrate: 11.0 MBit/s\n",
+            "local",
+        )
+        .expect("wifi 1 link");
+        assert_eq!(link_b.wifi_gen, "Wi-Fi 1");
+
+        // Legacy 802.11a link (Wi-Fi 2, 5 GHz)
+        let link_a = parse_iw_link(
+            "Connected to 00:11:22:33:44:02 (on wlan0)\n\tSSID: Legacy11a\n\tfreq: 5180\n\tsignal: -60 dBm\n\ttx bitrate: 54.0 MBit/s\n",
+            "local",
+        )
+        .expect("wifi 2 link");
+        assert_eq!(link_a.wifi_gen, "Wi-Fi 2");
+
+        // Legacy 802.11g link (Wi-Fi 3, 2.4 GHz)
+        let link_g = parse_iw_link(
+            "Connected to 00:11:22:33:44:03 (on wlan0)\n\tSSID: Legacy11g\n\tfreq: 2437\n\tsignal: -58 dBm\n\ttx bitrate: 54.0 MBit/s\n",
+            "local",
+        )
+        .expect("wifi 3 link");
+        assert_eq!(link_g.wifi_gen, "Wi-Fi 3");
+
+        // Wi-Fi 8 (802.11bn UHR) MLO link
+        let link_8 = parse_iw_link_samples(
+            "Connected to 00:11:22:33:44:08 (on wlan0)\n\tMLD addr: 00:11:22:33:44:08\n\tSSID: NextGen8-UHR\n\tLink 0 BSSID 00:11:22:33:44:18\n\t\tfreq: 5180.0\n\t\tsignal: -42 dBm\n\t\ttx bitrate: 5764.8 MBit/s 320MHz UHR-MCS 13 UHR-NSS 2\n",
+            "local",
+        )
+        .expect("wifi 8 link");
+        assert_eq!(link_8.len(), 1);
+        assert_eq!(link_8[0].wifi_gen, "Wi-Fi 8");
+
+        // Untrusted UDP/HTTP wifi_gen values must be strictly normalized against Wi-Fi 1..8 allowlist.
+        assert_eq!(normalize_wifi_gen("Wi-Fi 1"), "Wi-Fi 1");
+        assert_eq!(normalize_wifi_gen("Wi-Fi 6E"), "Wi-Fi 6E");
+        assert_eq!(normalize_wifi_gen("Wi-Fi 8"), "Wi-Fi 8");
+        assert_eq!(normalize_wifi_gen("Wi-Fi 99"), "");
+        assert_eq!(normalize_wifi_gen("<script>alert(1)</script>"), "");
     }
 }

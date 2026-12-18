@@ -92,12 +92,16 @@ try:
     assert "auto2DFromLayers" in js, "app.js missing auto 2D switch when Above/Below disabled"
     assert "inferred_walls" in js, "app.js missing inferred_walls renderer"
     assert "autoOrbit" in js and "pan2d" in js, "app.js missing 3D auto-orbit or 2D pan/center state"
+    assert "detectBrowserOS" in js and "applySourceModeOptions" in js, "app.js missing browser OS source filtering"
+    assert "gen-8" in js and "gen-legacy" in js, "app.js missing Wi-Fi 8 / legacy Wi-Fi 1-3 badge classes"
     assert "btn-auto-orbit" in html and "btn-center-2d" in html, "index.html missing Auto Orbit or Center button"
     assert "slider-trail-ttl" in html and 'max="60"' in html, "index.html missing custom 1-60m trail slider"
     assert html.index('data-cam="top"') < html.index('data-cam="side"') < html.index('data-cam="iso"'), (
         "camera buttons must be ordered 2D -> Side -> 3D Orbit"
     )
-    assert ".mesh-hud" in css, "styles.css missing .mesh-hud styles"
+    assert ".mesh-hud" in css and ".wifi-gen-badge.gen-8" in css and ".wifi-gen-badge.gen-legacy" in css, (
+        "styles.css missing .mesh-hud or Wi-Fi 1-3/8 badge styles"
+    )
 
     # 3. SSE stream check (read first valid data: JSON event)
     with urllib.request.urlopen(base_url + "/api/stream", timeout=5.0) as sse_resp:

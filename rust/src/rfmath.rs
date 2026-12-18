@@ -131,7 +131,7 @@ pub fn is_24ghz_band(freq_mhz: i32, channel: i32) -> bool {
 }
 
 /// Applies Friis wavelength reference adjustment at 1m so 2.4 GHz, 5 GHz, and 6 GHz
-/// distance estimates stay consistent across Wi-Fi 4 through Wi-Fi 7 bands.
+/// distance estimates stay consistent across Wi-Fi 1 through Wi-Fi 8 bands.
 pub fn band_tx_power_1m(default_tx: f64, freq_mhz: i32, channel: i32) -> f64 {
     if freq_mhz >= 5925 {
         default_tx - 2.0

@@ -170,7 +170,7 @@ func ParseUDPPacket(payload []byte, fallbackNode string) (model.SignalFrame, boo
 				continue
 			}
 			sm.SSID = SanitizeUntrustedText(sm.SSID, 64)
-			sm.WiFiGen = SanitizeUntrustedText(sm.WiFiGen, 24)
+			sm.WiFiGen = NormalizeWiFiGen(sm.WiFiGen)
 			sm.SourceNode = SanitizeUntrustedText(sm.SourceNode, 64)
 			if sm.SourceNode == "" {
 				sm.SourceNode = node
@@ -225,7 +225,7 @@ func ParseUDPPacket(payload []byte, fallbackNode string) (model.SignalFrame, boo
 			SSID:        ssid,
 			Channel:     ch,
 			FreqMHz:     freq,
-			WiFiGen:     SanitizeUntrustedText(pkt.WiFiGen, 24),
+			WiFiGen:     NormalizeWiFiGen(pkt.WiFiGen),
 			RSSI:        rssi,
 			Noise:       noise,
 			LinkQuality: rfmath.RSSIToQuality(rssi),

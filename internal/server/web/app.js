@@ -1776,11 +1776,25 @@
 
   // ---------- DOM Dashboard Updates ----------
   function wifiGenBadgeClass(gen) {
-    const g = String(gen || "");
-    if (g.includes("7")) return "gen-7";
-    if (g.includes("6")) return "gen-6";
-    if (g.includes("4")) return "gen-4";
-    return "";
+    switch (String(gen || "").trim()) {
+      case "Wi-Fi 8":
+        return "gen-8";
+      case "Wi-Fi 7":
+        return "gen-7";
+      case "Wi-Fi 6":
+      case "Wi-Fi 6E":
+        return "gen-6";
+      case "Wi-Fi 5":
+        return "gen-5";
+      case "Wi-Fi 4":
+        return "gen-4";
+      case "Wi-Fi 3":
+      case "Wi-Fi 2":
+      case "Wi-Fi 1":
+        return "gen-legacy";
+      default:
+        return "";
+    }
   }
 
   function getTrailTtlMs() {
@@ -2069,7 +2083,7 @@
         `;
         }).join("");
 
-    // Detected Wi-Fi Signals Table with Wi-Fi 4-7 Badges (inside Settings Drawer)
+    // Detected Wi-Fi Signals Table with Wi-Fi 1-8 Badges (inside Settings Drawer)
     const sigs = snap.signals || [];
     el.signalCountTag.textContent = String(sigs.length);
     const sigSorted = [...sigs].sort((a, b) => {
@@ -2619,12 +2633,81 @@
     };
   }
 
-  function applyUdpCsiUiState() {
-    const udpOpt = el.sourceMode?.querySelector('option[value="udp_csi"]');
-    if (udpOpt) {
-      udpOpt.disabled = !UDP_CSI_UI_ENABLED;
-      udpOpt.hidden = !UDP_CSI_UI_ENABLED;
+  const SOURCE_MODE_OPTIONS = [
+    { value: "macos_wifi", label: "macOS CoreWLAN / AirPort Scanner", group: "apple" },
+    { value: "linux_iw", label: "Linux iw / nmcli Scanner", group: "linux" },
+    { value: "linux_proc", label: "Linux /proc/net/wireless", group: "linux" },
+    { value: "udp_csi", label: "UDP CSI / Multi-Node Ingest", group: "udp" },
+    { value: "simulator", label: "Live RF Simulator (Movement Demo)", group: "common" },
+  ];
+
+  function detectBrowserOS() {
+    const uaDataPlatform = (navigator.userAgentData && navigator.userAgentData.platform) || "";
+    const platform = navigator.platform || "";
+    const ua = navigator.userAgent || "";
+    const combined = `${uaDataPlatform} ${platform} ${ua}`.toLowerCase();
+
+    if (/(iphone|ipad|ipod|\bios\b|macintosh|mac os x|macos|macintel|macarm|macppc)/i.test(combined)) {
+      return "apple";
     }
+    if (/(linux|x11)/i.test(combined) && !/android/i.test(combined)) {
+      return "linux";
+    }
+    return "other";
+  }
+
+  function resolveEffectiveOS(serverOs) {
+    const browserOs = detectBrowserOS();
+    if (browserOs === "apple" || browserOs === "linux") {
+      return browserOs;
+    }
+    const srv = String(serverOs || "").toLowerCase();
+    if (srv === "macos" || srv === "darwin" || srv === "ios") {
+      return "apple";
+    }
+    if (srv === "linux") {
+      return "linux";
+    }
+    return "other";
+  }
+
+  function applySourceModeOptions(preferredMode, serverOs) {
+    if (!el.sourceMode) return;
+    const osKind = resolveEffectiveOS(serverOs);
+    const allowed = SOURCE_MODE_OPTIONS.filter((opt) => {
+      if (opt.value === "udp_csi") return UDP_CSI_UI_ENABLED;
+      if (opt.group === "common") return true;
+      if (osKind === "apple") return opt.group === "apple";
+      if (osKind === "linux") return opt.group === "linux";
+      return true;
+    });
+
+    const currentVal = preferredMode || el.sourceMode.value;
+    const existingVals = Array.from(el.sourceMode.options).map((o) => o.value);
+    const nextVals = allowed.map((o) => o.value);
+    const sameList =
+      existingVals.length === nextVals.length &&
+      existingVals.every((v, idx) => v === nextVals[idx]);
+
+    if (!sameList) {
+      el.sourceMode.textContent = "";
+      allowed.forEach((opt) => {
+        const node = document.createElement("option");
+        node.value = opt.value;
+        node.textContent = opt.label;
+        el.sourceMode.appendChild(node);
+      });
+    }
+
+    if (currentVal && nextVals.includes(currentVal)) {
+      el.sourceMode.value = currentVal;
+    } else if (nextVals.length > 0 && !nextVals.includes(el.sourceMode.value)) {
+      el.sourceMode.value = nextVals[0];
+    }
+  }
+
+  function applyUdpCsiUiState() {
+    applySourceModeOptions(null, state.telemetry?.capture?.os);
     if (el.udpAddrField) {
       el.udpAddrField.classList.toggle("hidden", !UDP_CSI_UI_ENABLED);
     }
@@ -2646,9 +2729,11 @@
       state.floorplan = data.floorplan;
       state.telemetry = data.telemetry;
 
-      if (state.telemetry?.capture?.mode && (UDP_CSI_UI_ENABLED || state.telemetry.capture.mode !== "udp_csi")) {
-        el.sourceMode.value = state.telemetry.capture.mode;
-      }
+      const initMode =
+        state.telemetry?.capture?.mode && (UDP_CSI_UI_ENABLED || state.telemetry.capture.mode !== "udp_csi")
+          ? state.telemetry.capture.mode
+          : null;
+      applySourceModeOptions(initMode, state.telemetry?.capture?.os);
       if (state.floorplan?.calibration) {
         el.sliderThreshold.value = state.floorplan.calibration.motion_threshold;
         el.valThreshold.textContent = state.floorplan.calibration.motion_threshold.toFixed(2);

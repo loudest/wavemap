@@ -36,8 +36,10 @@ Run deterministic backend, API/SSE/security, and live browser UI verification be
    - Click **`Side`** or **`3D Orbit`** (or enable `Above (+Z)`) to confirm 3D Pyramid/Cubes/Orbs, 3D legend, and working **`Auto Orbit`** toggle (`O`).
    - Open the **Settings** drawer and verify:
      - Clean movement-first UI (no removed room preset selector, import/export JSON, Survey Pt, Pin AP, or Erase buttons).
+     - Browser OS source filtering: Apple browsers (iOS/iPadOS/MacOS) show only `macOS CoreWLAN / AirPort Scanner` and `Live RF Simulator (Movement Demo)`; Linux browsers show only `Linux iw / nmcli Scanner`, `Linux /proc/net/wireless`, and `Live RF Simulator (Movement Demo)`.
      - **Trail Duration** slider defaults to `10m` and adjusts cleanly from `1m` to `60m` (persisted via `POST /api/source` `trail_retention_min`).
      - Turning Mesh `AUTO: OFF` hides satellites and highlights the single connected Router (`ROUTER LOCATION (FROM YOU)`, `ROUTER:` badge, `[ROUTER]` card).
+     - Detected **Wi-Fi Signals** tab renders clean generation badges across legacy Wi-Fi 1-3 through Wi-Fi 8.
    - Switch to `simulator`, walk 2 targets to verify movement-inferred walls (`Walls` overlay + `WALLS` header counter) and colored dotted trails; drop walkers to `0` and confirm trails persist; resume walkers to `1` and confirm the original target ID is retained instead of minting a new target.
    - Switch back to native Wi-Fi mode and confirm zero stale simulator signals remain.
 

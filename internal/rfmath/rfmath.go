@@ -147,7 +147,7 @@ func Is24GHzBand(freqMHz, channel int) bool {
 }
 
 // BandTxPower1m applies a Friis 1m reference offset so 2.4 GHz, 5 GHz, and 6 GHz
-// distance estimates stay calibrated across Wi-Fi 4 through Wi-Fi 7.
+// distance estimates stay calibrated across Wi-Fi 1 through Wi-Fi 8.
 func BandTxPower1m(defaultTx float64, freqMHz, channel int) float64 {
 	if freqMHz >= 5925 {
 		return defaultTx - 2.0

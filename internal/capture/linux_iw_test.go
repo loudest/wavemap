@@ -278,3 +278,58 @@ func TestResolveTrustedBinaryRejectsWorldWritable(t *testing.T) {
 		t.Fatalf("expected %s to be picked over world-writable candidate, got %q ok=%v", good, picked, ok)
 	}
 }
+
+func TestParseIWLegacyWiFi1To3AndWiFi8UHR(t *testing.T) {
+	scanRaw := `BSS 00:11:22:33:44:01(on wlan0)
+	freq: 2412.0
+	signal: -68.00 dBm
+	SSID: Old11b
+	Supported rates: 1.0* 2.0* 5.5* 11.0*
+BSS 00:11:22:33:44:02(on wlan0)
+	freq: 5180.0
+	signal: -62.00 dBm
+	SSID: Legacy11a
+	Supported rates: 6.0* 9.0 12.0* 18.0 24.0* 36.0 48.0 54.0
+BSS 00:11:22:33:44:03(on wlan0)
+	freq: 2437.0
+	signal: -59.00 dBm
+	SSID: Legacy11g
+	Supported rates: 1.0* 2.0* 5.5* 11.0* 6.0 9.0 12.0 18.0
+	ERP: <no flags>
+	Extended supported rates: 24.0 36.0 48.0 54.0
+BSS 00:11:22:33:44:08(on wlan0)
+	freq: 6175.0
+	signal: -44.00 dBm
+	SSID: NextGen8-UHR
+	HE capabilities:
+	EHT capabilities:
+	UHR capabilities:
+`
+	got := ParseIWScan(scanRaw, "local")
+	if len(got) != 4 {
+		t.Fatalf("expected 4 APs, got %d: %+v", len(got), got)
+	}
+	wantGens := []string{"Wi-Fi 1", "Wi-Fi 2", "Wi-Fi 3", "Wi-Fi 8"}
+	for i, want := range wantGens {
+		if got[i].WiFiGen != want {
+			t.Fatalf("AP %d expected %q, got %q", i, want, got[i].WiFiGen)
+		}
+	}
+
+	linkB, err := ParseIWLink("Connected to 00:11:22:33:44:01 (on wlan0)\n\tSSID: Old11b\n\tfreq: 2412\n\tsignal: -67 dBm\n\ttx bitrate: 11.0 MBit/s\n", "local")
+	if err != nil || linkB.WiFiGen != "Wi-Fi 1" {
+		t.Fatalf("expected Wi-Fi 1 link, got %+v err=%v", linkB, err)
+	}
+	linkA, err := ParseIWLink("Connected to 00:11:22:33:44:02 (on wlan0)\n\tSSID: Legacy11a\n\tfreq: 5180\n\tsignal: -60 dBm\n\ttx bitrate: 54.0 MBit/s\n", "local")
+	if err != nil || linkA.WiFiGen != "Wi-Fi 2" {
+		t.Fatalf("expected Wi-Fi 2 link, got %+v err=%v", linkA, err)
+	}
+	linkG, err := ParseIWLink("Connected to 00:11:22:33:44:03 (on wlan0)\n\tSSID: Legacy11g\n\tfreq: 2437\n\tsignal: -58 dBm\n\ttx bitrate: 54.0 MBit/s\n", "local")
+	if err != nil || linkG.WiFiGen != "Wi-Fi 3" {
+		t.Fatalf("expected Wi-Fi 3 link, got %+v err=%v", linkG, err)
+	}
+	link8, err := ParseIWLinkSamples("Connected to 00:11:22:33:44:08 (on wlan0)\n\tMLD addr: 00:11:22:33:44:08\n\tSSID: NextGen8-UHR\n\tLink 0 BSSID 00:11:22:33:44:18\n\t\tfreq: 5180.0\n\t\tsignal: -42 dBm\n\t\ttx bitrate: 5764.8 MBit/s 320MHz UHR-MCS 13 UHR-NSS 2\n", "local")
+	if err != nil || len(link8) != 1 || link8[0].WiFiGen != "Wi-Fi 8" {
+		t.Fatalf("expected Wi-Fi 8 MLO link, got %+v err=%v", link8, err)
+	}
+}
