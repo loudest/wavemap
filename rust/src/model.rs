@@ -884,6 +884,33 @@ impl CaptureStatus {
 }
 
 #[derive(Debug, Clone)]
+pub struct InferredWall {
+    pub id: String,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub confidence: f64,
+    pub kind: String, // "boundary" | "partition" | "attenuation"
+    pub samples: usize,
+}
+
+impl InferredWall {
+    pub fn to_json(&self) -> Json {
+        let mut m = Json::obj();
+        m.insert("id".into(), Json::Str(self.id.clone()));
+        m.insert("x1".into(), Json::Num(self.x1));
+        m.insert("y1".into(), Json::Num(self.y1));
+        m.insert("x2".into(), Json::Num(self.x2));
+        m.insert("y2".into(), Json::Num(self.y2));
+        m.insert("confidence".into(), Json::Num(self.confidence));
+        m.insert("kind".into(), Json::Str(self.kind.clone()));
+        m.insert("samples".into(), Json::Num(self.samples as f64));
+        Json::Obj(m)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TelemetrySnapshot {
     pub timestamp_ms: i64,
     pub capture: CaptureStatus,
@@ -897,6 +924,7 @@ pub struct TelemetrySnapshot {
     pub links: Vec<LinkState>,
     pub targets: Vec<TrackedTarget>,
     pub rooms: Vec<RoomStatus>,
+    pub inferred_walls: Vec<InferredWall>,
     pub motion_grid: HeatmapGrid,
     pub coverage_grid: HeatmapGrid,
     pub obstruction_grid: HeatmapGrid,
@@ -923,6 +951,10 @@ impl TelemetrySnapshot {
         m.insert("links".into(), Json::Arr(self.links.iter().map(|l| l.to_json()).collect()));
         m.insert("targets".into(), Json::Arr(self.targets.iter().map(|t| t.to_json()).collect()));
         m.insert("rooms".into(), Json::Arr(self.rooms.iter().map(|r| r.to_json()).collect()));
+        m.insert(
+            "inferred_walls".into(),
+            Json::Arr(self.inferred_walls.iter().map(|w| w.to_json()).collect()),
+        );
         m.insert("motion_grid".into(), self.motion_grid.to_json());
         m.insert("coverage_grid".into(), self.coverage_grid.to_json());
         m.insert("obstruction_grid".into(), self.obstruction_grid.to_json());

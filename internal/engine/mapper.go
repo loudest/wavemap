@@ -39,6 +39,8 @@ type targetState struct {
 	id         string
 	label      string
 	tracker    *Tracker2D
+	prevVX     float64
+	prevVY     float64
 	confidence float64
 	method     string
 	trail      []model.Point2D
@@ -90,6 +92,13 @@ type Mapper struct {
 	obstructionGrid    model.HeatmapGrid
 	aboveGrid          model.HeatmapGrid
 	belowGrid          model.HeatmapGrid
+	walkGrid           model.HeatmapGrid
+	stopGrid           model.HeatmapGrid
+	rfAttenGrid        model.HeatmapGrid
+	inferredWalls      []model.InferredWall
+	walkSamples        int
+	wallExtractTicks   uint64
+	nextWallSeq        uint64
 	coverageDirty      bool
 	roomStates      map[string]*model.RoomStatus
 	history         []model.HistoryPoint
@@ -197,6 +206,7 @@ func (m *Mapper) ResetSignals() {
 	for i := range m.belowGrid.Values {
 		m.belowGrid.Values[i] = 0
 	}
+	m.clearWallInferenceLocked()
 }
 
 // UpdateMeshConfig toggles auto mesh mapping, max node count, base SSID, or overrides a node's vertical layer.
@@ -266,6 +276,7 @@ func (m *Mapper) StartCalibration(duration time.Duration) {
 	m.calCounts = make(map[string]int)
 	m.calCSISums = make(map[string][]float64)
 	m.calCSICounts = make(map[string]int)
+	m.clearWallInferenceLocked()
 	m.pushEventLocked("info", "System", "Baseline calibration started (keep rooms still)", 0)
 }
 
@@ -619,6 +630,9 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	// 3. Localize targets via RTI peak tracking (device-free) or k-NN / Trilateration (active device).
 	m.updateTargetsLocked(now, dt, links)
 
+	// 3b. Infer likely wall/barrier segments from accumulated movement and static RF attenuation.
+	m.updateWallInferenceLocked(dt, links, globalMotion)
+
 	// 4. Update per-room occupancy & motion state and emit notable events.
 	m.updateRoomsAndEventsLocked(now)
 
@@ -786,6 +800,9 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 	globalMotion, _, _ := m.computeGlobalMetricsLocked(now, links)
 	motionState := m.classifyMotionLocked(globalMotion)
 
+	inferredWalls := make([]model.InferredWall, len(m.inferredWalls))
+	copy(inferredWalls, m.inferredWalls)
+
 	return model.TelemetrySnapshot{
 		Timestamp:        now,
 		Capture:          capStatus,
@@ -799,6 +816,7 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 		Links:            links,
 		Targets:          targets,
 		Rooms:            rooms,
+		InferredWalls:    inferredWalls,
 		MotionGrid:       cloneGrid(m.motionGrid),
 		CoverageGrid:     cloneGrid(m.coverageGrid),
 		ObstructionGrid:  cloneGrid(m.obstructionGrid),
@@ -836,6 +854,10 @@ func (m *Mapper) initGridsLocked() {
 	m.obstructionGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
 	m.aboveGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
 	m.belowGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+	m.walkGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+	m.stopGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+	m.rfAttenGrid = model.HeatmapGrid{Cols: cols, Rows: rows, Min: 0, Max: 1, Values: make([]float64, size)}
+	m.clearWallInferenceLocked()
 }
 
 // rebuildStaticGridsLocked computes the RF Coverage Map (dBm) and Inferred Obstruction Map.
@@ -1875,6 +1897,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 		if bestIdx >= 0 {
 			pk := peaks[bestIdx]
 			usedPeak[bestIdx] = true
+			tg.prevVX = tg.tracker.VX
+			tg.prevVY = tg.tracker.VY
 			tg.tracker.Update(pk.x, pk.y, dt)
 			tg.confidence = 0.6*tg.confidence + 0.4*pk.confidence
 			tg.method = pk.method
@@ -2234,4 +2258,1052 @@ func cloneGrid(g model.HeatmapGrid) model.HeatmapGrid {
 	cp := g
 	cp.Values = append([]float64(nil), g.Values...)
 	return cp
+}
+
+type edgeCell struct {
+	strength float64
+	kindCode uint8 // 0 = boundary, 1 = partition, 2 = attenuation
+	samples  int
+	sideDir  int8 // +1 = walked on up/left side, -1 = walked on down/right side, 0 = gap/merged
+}
+
+type rawWallSeg struct {
+	horiz      bool
+	coord      float64
+	start      float64
+	end        float64
+	confidence float64
+	kindCode   uint8
+	samples    int
+	sideDir    int8
+}
+
+func wallKindStr(code uint8) string {
+	switch code {
+	case 2:
+		return "attenuation"
+	case 1:
+		return "partition"
+	default:
+		return "boundary"
+	}
+}
+
+func stampGridCell(grid *model.HeatmapGrid, width, height, x, y, amount float64) {
+	if grid.Cols == 0 || grid.Rows == 0 || width <= 0 || height <= 0 {
+		return
+	}
+	c := int(math.Floor((x / width) * float64(grid.Cols)))
+	r := int(math.Floor((y / height) * float64(grid.Rows)))
+	if c >= 0 && c < grid.Cols && r >= 0 && r < grid.Rows {
+		idx := r*grid.Cols + c
+		grid.Values[idx] = rfmath.Clamp(grid.Values[idx]+amount, 0, 1)
+	}
+}
+
+func (m *Mapper) clearWallInferenceLocked() {
+	for i := range m.walkGrid.Values {
+		m.walkGrid.Values[i] = 0
+	}
+	for i := range m.stopGrid.Values {
+		m.stopGrid.Values[i] = 0
+	}
+	for i := range m.rfAttenGrid.Values {
+		m.rfAttenGrid.Values[i] = 0
+	}
+	m.inferredWalls = nil
+	m.walkSamples = 0
+	m.wallExtractTicks = 0
+	m.nextWallSeq = 0
+}
+
+func (m *Mapper) findSignalForLinkLocked(linkKey string) *signalTracker {
+	if st, ok := m.signals[linkKey]; ok {
+		return st
+	}
+	bssidHint := ""
+	if strings.HasPrefix(linkKey, "mesh-sense|") {
+		bssidHint = strings.TrimPrefix(linkKey, "mesh-sense|")
+	} else if idx := strings.IndexByte(linkKey, '|'); idx >= 0 {
+		bssidHint = linkKey[idx+1:]
+	}
+	if bssidHint == "" {
+		return nil
+	}
+	var best *signalTracker
+	for _, st := range m.signals {
+		if st.bssid != bssidHint {
+			continue
+		}
+		if best == nil ||
+			st.lastSeen.After(best.lastSeen) ||
+			(st.lastSeen.Equal(best.lastSeen) && st.key < best.key) {
+			best = st
+		}
+	}
+	return best
+}
+
+func (m *Mapper) updateWallInferenceLocked(dt float64, links []model.LinkState, globalMotion float64) {
+	if m.calibrating {
+		return
+	}
+	cols := m.walkGrid.Cols
+	rows := m.walkGrid.Rows
+	if cols == 0 || rows == 0 || len(m.walkGrid.Values) != cols*rows {
+		return
+	}
+	width := m.floorplan.WidthM
+	height := m.floorplan.HeightM
+	cellW := width / float64(cols)
+	cellH := height / float64(rows)
+	thresh := m.floorplan.Calibration.MotionThreshold
+	if thresh < 0.1 {
+		thresh = 0.1
+	}
+
+	// 1. Gentle long-term decay (~7 minute constant) so recent walking shapes the room.
+	walkDecay := math.Exp(-dt / 420.0)
+	for i := range m.walkGrid.Values {
+		w := m.walkGrid.Values[i] * walkDecay
+		if w < 0.01 {
+			w = 0
+		}
+		m.walkGrid.Values[i] = w
+		s := m.stopGrid.Values[i] * walkDecay
+		if s < 0.01 {
+			s = 0
+		}
+		m.stopGrid.Values[i] = s
+	}
+
+	// 2. Accumulate active local RTI motion peaks (not broad link streaks) into walkGrid.
+	frameMotionHits := 0
+	if len(m.motionGrid.Values) == cols*rows {
+		gridPeak := 0.0
+		for _, v := range m.motionGrid.Values {
+			if v > gridPeak {
+				gridPeak = v
+			}
+		}
+		peakFloor := math.Max(thresh, gridPeak*0.78)
+		if gridPeak >= thresh {
+			for r := 0; r < rows; r++ {
+				for c := 0; c < cols; c++ {
+					idx := r*cols + c
+					mv := m.motionGrid.Values[idx]
+					if mv < peakFloor {
+						continue
+					}
+					isLocalPeak := true
+					for dr := -1; dr <= 1 && isLocalPeak; dr++ {
+						for dc := -1; dc <= 1; dc++ {
+							if dr == 0 && dc == 0 {
+								continue
+							}
+							nr, nc := r+dr, c+dc
+							if nr >= 0 && nr < rows && nc >= 0 && nc < cols {
+								if m.motionGrid.Values[nr*cols+nc] > mv+0.04 {
+									isLocalPeak = false
+									break
+								}
+							}
+						}
+					}
+					if isLocalPeak {
+						m.walkGrid.Values[idx] = rfmath.Clamp(m.walkGrid.Values[idx]+mv*0.22, 0, 1)
+						frameMotionHits = 1
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Accumulate tracked target presence, trail traversal, and turn/boundary stops.
+	movingTargets := 0
+	for _, tg := range m.targets {
+		tx, ty := tg.tracker.X, tg.tracker.Y
+		vx, vy := tg.tracker.VX, tg.tracker.VY
+		curSpd := math.Hypot(vx, vy)
+		prevSpd := math.Hypot(tg.prevVX, tg.prevVY)
+
+		if tg.missed == 1 && curSpd >= 0.25 {
+			dx := vx / curSpd
+			dy := vy / curSpd
+			ax := tx + dx*math.Max(cellW, 0.4)*0.85
+			ay := ty + dy*math.Max(cellH, 0.4)*0.85
+			stampGridCell(&m.stopGrid, width, height, ax, ay, 0.42)
+			stampGridCell(&m.stopGrid, width, height, tx, ty, 0.22)
+			continue
+		}
+		if tg.missed != 0 {
+			continue
+		}
+
+		isMoving := tg.method == "rti" || globalMotion >= thresh*0.52 || curSpd >= 0.15
+		if !isMoving {
+			continue
+		}
+		movingTargets++
+		confW := rfmath.Clamp(tg.confidence, 0.35, 1.0)
+
+		tc := int(math.Floor(tx / cellW))
+		tr := int(math.Floor(ty / cellH))
+		for dr := -1; dr <= 1; dr++ {
+			for dc := -1; dc <= 1; dc++ {
+				nr := tr + dr
+				nc := tc + dc
+				if nr >= 0 && nr < rows && nc >= 0 && nc < cols {
+					cx := (float64(nc) + 0.5) * cellW
+					cy := (float64(nr) + 0.5) * cellH
+					d := rfmath.Dist(cx, cy, tx, ty)
+					if d <= 0.65 {
+						gain := (1.0 - d/0.72) * 0.28 * confW
+						idx := nr*cols + nc
+						m.walkGrid.Values[idx] = rfmath.Clamp(m.walkGrid.Values[idx]+gain, 0, 1)
+					}
+				}
+			}
+		}
+
+		if len(tg.trail) >= 2 {
+			p1 := tg.trail[len(tg.trail)-2]
+			p2 := tg.trail[len(tg.trail)-1]
+			segD := rfmath.Dist(p1.X, p1.Y, p2.X, p2.Y)
+			if segD >= 0.15 && segD <= 2.5 {
+				steps := int(math.Max(2, math.Ceil(segD/0.25)))
+				for s := 0; s <= steps; s++ {
+					t := float64(s) / float64(steps)
+					px := p1.X + (p2.X-p1.X)*t
+					py := p1.Y + (p2.Y-p1.Y)*t
+					stampGridCell(&m.walkGrid, width, height, px, py, 0.16*confW)
+				}
+			}
+		}
+
+		if prevSpd >= 0.25 {
+			reversed := curSpd >= 0.18 && (tg.prevVX*vx+tg.prevVY*vy)/(prevSpd*curSpd) < 0.25
+			stalled := curSpd < prevSpd*0.48
+			if reversed || stalled {
+				dx := tg.prevVX / prevSpd
+				dy := tg.prevVY / prevSpd
+				ax := tx + dx*math.Max(cellW, 0.4)*0.85
+				ay := ty + dy*math.Max(cellH, 0.4)*0.85
+				stampGridCell(&m.stopGrid, width, height, ax, ay, 0.42)
+				stampGridCell(&m.stopGrid, width, height, tx, ty, 0.22)
+			}
+		}
+	}
+
+	if movingTargets > 0 {
+		m.walkSamples += movingTargets
+	} else if frameMotionHits > 0 {
+		m.walkSamples++
+	}
+
+	// 4. Static excess RF link attenuation (baseline RSSI vs band-calibrated free-space loss).
+	defaultTx := m.floorplan.Calibration.DefaultTxPower1m
+	frameAtten := make([]float64, cols*rows)
+	for _, lk := range links {
+		if lk.Kind == "backhaul" || math.Abs(lk.Z1-lk.Z2) >= 1.8 {
+			continue
+		}
+		d := rfmath.Dist(lk.X1, lk.Y1, lk.X2, lk.Y2)
+		if d < 1.2 {
+			continue
+		}
+		st := m.findSignalForLinkLocked(lk.Key)
+		if st == nil {
+			continue
+		}
+		tx := rfmath.BandTxPower1m(defaultTx, st.freqMHz, st.channel)
+		freeSpace := rfmath.PredictRSSI(tx, 2.2, d, 0)
+		excess := freeSpace - st.baselineRSSI
+		if excess <= 6.0 {
+			continue
+		}
+		intensity := rfmath.Clamp((excess-6.0)/14.0, 0, 1)
+		stepM := math.Max(math.Min(cellW, cellH), 0.2) * 0.6
+		steps := int(math.Max(6, math.Ceil(d/stepM)))
+		for s := 1; s < steps; s++ {
+			t := 0.15 + 0.70*(float64(s)/float64(steps))
+			px := lk.X1 + (lk.X2-lk.X1)*t
+			py := lk.Y1 + (lk.Y2-lk.Y1)*t
+			c := int(math.Floor(px / cellW))
+			r := int(math.Floor(py / cellH))
+			if c >= 0 && c < cols && r >= 0 && r < rows {
+				idx := r*cols + c
+				if intensity > frameAtten[idx] {
+					frameAtten[idx] = intensity
+				}
+			}
+		}
+	}
+	for i := range m.rfAttenGrid.Values {
+		blended := 0.78*m.rfAttenGrid.Values[i] + 0.22*frameAtten[i]
+		if blended < 0.015 {
+			blended = 0
+		}
+		m.rfAttenGrid.Values[i] = blended
+	}
+
+	// 5. Require sufficient movement coverage before inferring walls (zero phantom walls when calm).
+	walkedCells := 0
+	for _, v := range m.walkGrid.Values {
+		if v >= 0.20 {
+			walkedCells++
+		}
+	}
+	if walkedCells < 6 || m.walkSamples < 10 {
+		if len(m.inferredWalls) > 0 {
+			m.inferredWalls = nil
+		}
+		return
+	}
+
+	// 6. Periodically extract and temporally smooth clean axis-aligned wall segments.
+	m.wallExtractTicks++
+	if len(m.inferredWalls) > 0 && m.wallExtractTicks < 3 {
+		return
+	}
+	m.wallExtractTicks = 0
+
+	m.extractInferredWallsLocked()
+}
+
+func (m *Mapper) extractInferredWallsLocked() {
+	cols := m.walkGrid.Cols
+	rows := m.walkGrid.Rows
+	if cols == 0 || rows == 0 {
+		return
+	}
+	width := m.floorplan.WidthM
+	height := m.floorplan.HeightM
+	cellW := width / float64(cols)
+	cellH := height / float64(rows)
+
+	walkVal := append([]float64(nil), m.walkGrid.Values...)
+	walked := make([]bool, len(walkVal))
+	for i, v := range walkVal {
+		walked[i] = v >= 0.20
+	}
+
+	// Close isolated 1-cell interior holes (surrounded on >= 3 sides by walked cells)
+	// unless RF attenuation or turn/stop evidence indicates an obstacle.
+	origWalked := append([]bool(nil), walked...)
+	for r := 1; r < rows-1; r++ {
+		for c := 1; c < cols-1; c++ {
+			idx := r*cols + c
+			if origWalked[idx] {
+				continue
+			}
+			if m.rfAttenGrid.Values[idx] >= 0.25 || m.stopGrid.Values[idx] >= 0.25 {
+				continue
+			}
+			nCnt := 0
+			nSum := 0.0
+			neighbors := [4][2]int{{r - 1, c}, {r + 1, c}, {r, c - 1}, {r, c + 1}}
+			for _, nb := range neighbors {
+				nidx := nb[0]*cols + nb[1]
+				if origWalked[nidx] {
+					nCnt++
+					nSum += m.walkGrid.Values[nidx]
+				}
+			}
+			if nCnt >= 3 {
+				walked[idx] = true
+				walkVal[idx] = (nSum / float64(nCnt)) * 0.75
+			}
+		}
+	}
+
+	var rawSegs []rawWallSeg
+
+	// Scan horizontal grid lines (constant y = rowLine * cellH).
+	for rowLine := 0; rowLine <= rows; rowLine++ {
+		edges := make([]*edgeCell, cols)
+		doorways := make([]bool, cols)
+		for c := 0; c < cols; c++ {
+			bUp := rowLine > 0 && walked[(rowLine-1)*cols+c]
+			bDn := rowLine < rows && walked[rowLine*cols+c]
+			doorways[c] = bUp && bDn
+			edges[c] = evalHorizontalEdge(
+				rowLine, c, cols, rows,
+				walkVal, walked, m.stopGrid.Values, m.rfAttenGrid.Values,
+			)
+		}
+		extractLineSegments(true, float64(rowLine)*cellH, cellW, edges, doorways, m.walkSamples, &rawSegs)
+	}
+
+	// Scan vertical grid lines (constant x = colLine * cellW).
+	for colLine := 0; colLine <= cols; colLine++ {
+		edges := make([]*edgeCell, rows)
+		doorways := make([]bool, rows)
+		for r := 0; r < rows; r++ {
+			bLeft := colLine > 0 && walked[r*cols+(colLine-1)]
+			bRight := colLine < cols && walked[r*cols+colLine]
+			doorways[r] = bLeft && bRight
+			edges[r] = evalVerticalEdge(
+				colLine, r, cols, rows,
+				walkVal, walked, m.stopGrid.Values, m.rfAttenGrid.Values,
+			)
+		}
+		extractLineSegments(false, float64(colLine)*cellW, cellH, edges, doorways, m.walkSamples, &rawSegs)
+	}
+
+	merged := dedupRawWalls(rawSegs, cellW, cellH)
+
+	prevWalls := m.inferredWalls
+	usedPrev := make([]bool, len(prevWalls))
+	nextWalls := make([]model.InferredWall, 0, len(merged))
+
+	for _, cand := range merged {
+		bestIdx := -1
+		bestErr := math.Inf(1)
+		for pi, pw := range prevWalls {
+			if usedPrev[pi] {
+				continue
+			}
+			pwHoriz := math.Abs(pw.Y1-pw.Y2) <= math.Abs(pw.X1-pw.X2)
+			if pwHoriz != cand.horiz {
+				continue
+			}
+			var pCoord, pStart, pEnd float64
+			if pwHoriz {
+				pCoord = pw.Y1
+				pStart = math.Min(pw.X1, pw.X2)
+				pEnd = math.Max(pw.X1, pw.X2)
+			} else {
+				pCoord = pw.X1
+				pStart = math.Min(pw.Y1, pw.Y2)
+				pEnd = math.Max(pw.Y1, pw.Y2)
+			}
+			perpErr := math.Abs(pCoord - cand.coord)
+			if perpErr > 0.85 {
+				continue
+			}
+			spanOverlap := math.Min(pEnd, cand.end) - math.Max(pStart, cand.start)
+			if spanOverlap < -0.5 {
+				continue
+			}
+			err := perpErr + 0.25*(math.Abs(pStart-cand.start)+math.Abs(pEnd-cand.end))
+			if err < bestErr {
+				bestErr = err
+				bestIdx = pi
+			}
+		}
+
+		kindStr := wallKindStr(cand.kindCode)
+		maxPerp, maxAlong := width, height
+		if cand.horiz {
+			maxPerp, maxAlong = height, width
+		}
+
+		var wall model.InferredWall
+		if bestIdx >= 0 {
+			usedPrev[bestIdx] = true
+			pw := prevWalls[bestIdx]
+			var pCoord, pStart, pEnd float64
+			if cand.horiz {
+				pCoord = pw.Y1
+				pStart = math.Min(pw.X1, pw.X2)
+				pEnd = math.Max(pw.X1, pw.X2)
+			} else {
+				pCoord = pw.X1
+				pStart = math.Min(pw.Y1, pw.Y2)
+				pEnd = math.Max(pw.Y1, pw.Y2)
+			}
+			coord := math.Round(rfmath.Clamp(0.55*pCoord+0.45*cand.coord, 0, maxPerp)*100) / 100
+			start := math.Round(rfmath.Clamp(0.45*pStart+0.55*cand.start, 0, maxAlong)*100) / 100
+			end := math.Round(rfmath.Clamp(0.45*pEnd+0.55*cand.end, 0, maxAlong)*100) / 100
+			conf := math.Round(rfmath.Clamp(0.60*pw.Confidence+0.40*cand.confidence, 0.25, 1.0)*100) / 100
+			samples := cand.samples
+			if samples < pw.Samples {
+				samples = (pw.Samples + cand.samples) / 2
+			}
+			if samples < 1 {
+				samples = 1
+			}
+			x1, y1, x2, y2 := coord, start, coord, end
+			if cand.horiz {
+				x1, y1, x2, y2 = start, coord, end, coord
+			}
+			wall = model.InferredWall{
+				ID:         pw.ID,
+				X1:         x1,
+				Y1:         y1,
+				X2:         x2,
+				Y2:         y2,
+				Confidence: conf,
+				Kind:       kindStr,
+				Samples:    samples,
+			}
+		} else {
+			m.nextWallSeq++
+			prefix := "iw-v"
+			if cand.horiz {
+				prefix = "iw-h"
+			}
+			coord := math.Round(rfmath.Clamp(cand.coord, 0, maxPerp)*100) / 100
+			start := math.Round(rfmath.Clamp(cand.start, 0, maxAlong)*100) / 100
+			end := math.Round(rfmath.Clamp(cand.end, 0, maxAlong)*100) / 100
+			conf := math.Round(rfmath.Clamp(0.25*0.45+cand.confidence*0.55, 0.25, 1.0)*100) / 100
+			samples := cand.samples
+			if samples < 1 {
+				samples = 1
+			}
+			x1, y1, x2, y2 := coord, start, coord, end
+			if cand.horiz {
+				x1, y1, x2, y2 = start, coord, end, coord
+			}
+			wall = model.InferredWall{
+				ID:         fmt.Sprintf("%s-%d", prefix, m.nextWallSeq),
+				X1:         x1,
+				Y1:         y1,
+				X2:         x2,
+				Y2:         y2,
+				Confidence: conf,
+				Kind:       kindStr,
+				Samples:    samples,
+			}
+		}
+
+		if rfmath.Dist(wall.X1, wall.Y1, wall.X2, wall.Y2) >= 0.60 {
+			nextWalls = append(nextWalls, wall)
+		}
+	}
+
+	// Retain unmatched previous walls briefly with smooth decay unless walked through or superseded.
+	for pi, pw := range prevWalls {
+		if usedPrev[pi] {
+			continue
+		}
+		if wallWalkedThrough(pw, cols, rows, cellW, cellH, walked) {
+			continue
+		}
+		if wallOverlapsAny(pw, nextWalls, 0.85) {
+			continue
+		}
+		decayed := math.Round((pw.Confidence-0.06)*100) / 100
+		if decayed >= 0.25 && rfmath.Dist(pw.X1, pw.Y1, pw.X2, pw.Y2) >= 0.60 {
+			pw.Confidence = decayed
+			nextWalls = append(nextWalls, pw)
+		}
+	}
+
+	sort.Slice(nextWalls, func(i, j int) bool {
+		if nextWalls[i].Confidence != nextWalls[j].Confidence {
+			return nextWalls[i].Confidence > nextWalls[j].Confidence
+		}
+		li := rfmath.Dist(nextWalls[i].X1, nextWalls[i].Y1, nextWalls[i].X2, nextWalls[i].Y2)
+		lj := rfmath.Dist(nextWalls[j].X1, nextWalls[j].Y1, nextWalls[j].X2, nextWalls[j].Y2)
+		if li != lj {
+			return li > lj
+		}
+		return nextWalls[i].ID < nextWalls[j].ID
+	})
+	if len(nextWalls) > 12 {
+		nextWalls = nextWalls[:12]
+	}
+	m.inferredWalls = nextWalls
+}
+
+func evalHorizontalEdge(
+	rowLine, c, cols, rows int,
+	walkVal []float64,
+	walked []bool,
+	stopVals, attenVals []float64,
+) *edgeCell {
+	bUp := rowLine > 0 && walked[(rowLine-1)*cols+c]
+	bDn := rowLine < rows && walked[rowLine*cols+c]
+	wUp, wDn := 0.0, 0.0
+	if rowLine > 0 {
+		wUp = walkVal[(rowLine-1)*cols+c]
+	}
+	if rowLine < rows {
+		wDn = walkVal[rowLine*cols+c]
+	}
+
+	if bUp != bDn {
+		var sideDir int8 = -1
+		wIn, wOut := wDn, wUp
+		walkedR, unwalkedR, stepDir := rowLine, rowLine-1, -1
+		if bUp {
+			sideDir = 1
+			wIn, wOut = wUp, wDn
+			walkedR, unwalkedR, stepDir = rowLine-1, rowLine, 1
+		}
+		contrast := wIn - wOut
+		if contrast < 0.15 {
+			return nil
+		}
+		stopUnwalked := 0.0
+		attenUnwalked := 0.0
+		if unwalkedR >= 0 && unwalkedR < rows {
+			stopUnwalked = stopVals[unwalkedR*cols+c]
+			attenUnwalked = attenVals[unwalkedR*cols+c]
+		}
+		stopScore := math.Max(stopUnwalked, stopVals[walkedR*cols+c]*0.7)
+		attenScore := math.Max(attenUnwalked, attenVals[walkedR*cols+c]*0.6)
+
+		isPartition := false
+		for off := 2; off <= 4; off++ {
+			probeR := walkedR + stepDir*off
+			if probeR >= 0 && probeR < rows && walked[probeR*cols+c] {
+				isPartition = true
+				break
+			}
+		}
+
+		var kindCode uint8
+		if attenScore >= 0.30 {
+			kindCode = 2
+		} else if isPartition {
+			kindCode = 1
+		}
+		strength := rfmath.Clamp(contrast*0.72+stopScore*0.38+attenScore*0.42, 0, 1)
+		samples := 1 + int(math.Round(wIn*4.0))
+		if stopScore >= 0.15 {
+			samples += 2
+		}
+		if attenScore >= 0.25 {
+			samples += 2
+		}
+		return &edgeCell{strength: strength, kindCode: kindCode, samples: samples, sideDir: sideDir}
+	}
+
+	if !bUp && !bDn && rowLine > 0 && rowLine < rows {
+		attenScore := math.Max(attenVals[(rowLine-1)*cols+c], attenVals[rowLine*cols+c])
+		if attenScore >= 0.30 {
+			walkedUp := false
+			for off := 2; off <= 4; off++ {
+				pr := rowLine - off
+				if pr >= 0 && pr < rows && walked[pr*cols+c] {
+					walkedUp = true
+					break
+				}
+			}
+			walkedDn := false
+			for off := 1; off <= 3; off++ {
+				pr := rowLine + off
+				if pr >= 0 && pr < rows && walked[pr*cols+c] {
+					walkedDn = true
+					break
+				}
+			}
+			if walkedUp && walkedDn {
+				strength := rfmath.Clamp(0.32+attenScore*0.65, 0, 1)
+				samples := 2 + int(math.Round(attenScore*5.0))
+				return &edgeCell{strength: strength, kindCode: 2, samples: samples, sideDir: 0}
+			}
+		}
+	}
+	return nil
+}
+
+func evalVerticalEdge(
+	colLine, r, cols, rows int,
+	walkVal []float64,
+	walked []bool,
+	stopVals, attenVals []float64,
+) *edgeCell {
+	bLeft := colLine > 0 && walked[r*cols+(colLine-1)]
+	bRight := colLine < cols && walked[r*cols+colLine]
+	wLeft, wRight := 0.0, 0.0
+	if colLine > 0 {
+		wLeft = walkVal[r*cols+(colLine-1)]
+	}
+	if colLine < cols {
+		wRight = walkVal[r*cols+colLine]
+	}
+
+	if bLeft != bRight {
+		var sideDir int8 = -1
+		wIn, wOut := wRight, wLeft
+		walkedC, unwalkedC, stepDir := colLine, colLine-1, -1
+		if bLeft {
+			sideDir = 1
+			wIn, wOut = wLeft, wRight
+			walkedC, unwalkedC, stepDir = colLine-1, colLine, 1
+		}
+		contrast := wIn - wOut
+		if contrast < 0.15 {
+			return nil
+		}
+		stopUnwalked := 0.0
+		attenUnwalked := 0.0
+		if unwalkedC >= 0 && unwalkedC < cols {
+			stopUnwalked = stopVals[r*cols+unwalkedC]
+			attenUnwalked = attenVals[r*cols+unwalkedC]
+		}
+		stopScore := math.Max(stopUnwalked, stopVals[r*cols+walkedC]*0.7)
+		attenScore := math.Max(attenUnwalked, attenVals[r*cols+walkedC]*0.6)
+
+		isPartition := false
+		for off := 2; off <= 4; off++ {
+			probeC := walkedC + stepDir*off
+			if probeC >= 0 && probeC < cols && walked[r*cols+probeC] {
+				isPartition = true
+				break
+			}
+		}
+
+		var kindCode uint8
+		if attenScore >= 0.30 {
+			kindCode = 2
+		} else if isPartition {
+			kindCode = 1
+		}
+		strength := rfmath.Clamp(contrast*0.72+stopScore*0.38+attenScore*0.42, 0, 1)
+		samples := 1 + int(math.Round(wIn*4.0))
+		if stopScore >= 0.15 {
+			samples += 2
+		}
+		if attenScore >= 0.25 {
+			samples += 2
+		}
+		return &edgeCell{strength: strength, kindCode: kindCode, samples: samples, sideDir: sideDir}
+	}
+
+	if !bLeft && !bRight && colLine > 0 && colLine < cols && r < rows {
+		attenScore := math.Max(attenVals[r*cols+(colLine-1)], attenVals[r*cols+colLine])
+		if attenScore >= 0.30 {
+			walkedLeft := false
+			for off := 2; off <= 4; off++ {
+				pc := colLine - off
+				if pc >= 0 && pc < cols && walked[r*cols+pc] {
+					walkedLeft = true
+					break
+				}
+			}
+			walkedRight := false
+			for off := 1; off <= 3; off++ {
+				pc := colLine + off
+				if pc >= 0 && pc < cols && walked[r*cols+pc] {
+					walkedRight = true
+					break
+				}
+			}
+			if walkedLeft && walkedRight {
+				strength := rfmath.Clamp(0.32+attenScore*0.65, 0, 1)
+				samples := 2 + int(math.Round(attenScore*5.0))
+				return &edgeCell{strength: strength, kindCode: 2, samples: samples, sideDir: 0}
+			}
+		}
+	}
+	return nil
+}
+
+func extractLineSegments(
+	horiz bool,
+	coord, stepM float64,
+	edges []*edgeCell,
+	doorways []bool,
+	walkSamples int,
+	out *[]rawWallSeg,
+) {
+	n := len(edges)
+	if n < 2 {
+		return
+	}
+
+	// Bridge single-cell unwalked notches along collinear runs without crossing walked doorways.
+	bridged := append([]*edgeCell(nil), edges...)
+	for i := 1; i < n-1; i++ {
+		if bridged[i] == nil && !doorways[i] && edges[i-1] != nil && edges[i+1] != nil {
+			left := edges[i-1]
+			right := edges[i+1]
+			if left.sideDir == right.sideDir || left.sideDir == 0 || right.sideDir == 0 {
+				sd := left.sideDir
+				if sd == 0 {
+					sd = right.sideDir
+				}
+				kc := left.kindCode
+				if right.kindCode > kc {
+					kc = right.kindCode
+				}
+				bridged[i] = &edgeCell{
+					strength: (left.strength + right.strength) * 0.42,
+					kindCode: kc,
+					samples:  1,
+					sideDir:  sd,
+				}
+			}
+		}
+	}
+
+	i := 0
+	for i < n {
+		first := bridged[i]
+		if first == nil {
+			i++
+			continue
+		}
+		startIdx := i
+		runDir := first.sideDir
+		strSum := first.strength
+		sampSum := first.samples
+		nAtten := 0
+		nPart := 0
+		if first.kindCode == 2 {
+			nAtten = 1
+		} else if first.kindCode == 1 {
+			nPart = 1
+		}
+		i++
+
+		for i < n {
+			e := bridged[i]
+			if e == nil {
+				break
+			}
+			if runDir != 0 && e.sideDir != 0 && runDir != e.sideDir {
+				break
+			}
+			if runDir == 0 {
+				runDir = e.sideDir
+			}
+			strSum += e.strength
+			sampSum += e.samples
+			if e.kindCode == 2 {
+				nAtten++
+			} else if e.kindCode == 1 {
+				nPart++
+			}
+			i++
+		}
+
+		runLen := i - startIdx
+		if runLen < 2 {
+			continue
+		}
+		startM := float64(startIdx) * stepM
+		endM := float64(i) * stepM
+		segLenM := endM - startM
+		avgStrength := strSum / float64(runLen)
+		var kindCode uint8
+		if nAtten >= 2 || nAtten*2 >= runLen {
+			kindCode = 2
+		} else if nPart >= 2 || nPart*2 >= runLen {
+			kindCode = 1
+		}
+		lengthFactor := rfmath.Clamp((segLenM-0.6)/3.0, 0.10, 1.0)
+		coverageFactor := rfmath.Clamp(float64(walkSamples)/45.0, 0.20, 1.0)
+		kindBonus := 0.0
+		if kindCode == 2 {
+			kindBonus = 0.10
+		} else if kindCode == 1 {
+			kindBonus = 0.08
+		}
+		confidence := rfmath.Clamp(
+			0.18+avgStrength*0.38+lengthFactor*0.22+coverageFactor*0.18+kindBonus,
+			0.25,
+			0.98,
+		)
+		if sampSum < 1 {
+			sampSum = 1
+		}
+		*out = append(*out, rawWallSeg{
+			horiz:      horiz,
+			coord:      coord,
+			start:      startM,
+			end:        endM,
+			confidence: confidence,
+			kindCode:   kindCode,
+			samples:    sampSum,
+			sideDir:    runDir,
+		})
+	}
+}
+
+func dedupRawWalls(raw []rawWallSeg, cellW, cellH float64) []rawWallSeg {
+	sort.Slice(raw, func(i, j int) bool {
+		si := raw[i].confidence * math.Sqrt(math.Max(0.1, raw[i].end-raw[i].start))
+		sj := raw[j].confidence * math.Sqrt(math.Max(0.1, raw[j].end-raw[j].start))
+		if si != sj {
+			return si > sj
+		}
+		if raw[i].horiz != raw[j].horiz {
+			return !raw[i].horiz
+		}
+		if raw[i].coord != raw[j].coord {
+			return raw[i].coord < raw[j].coord
+		}
+		return raw[i].start < raw[j].start
+	})
+
+	var merged []rawWallSeg
+	for _, seg := range raw {
+		cellPerp := cellW
+		if seg.horiz {
+			cellPerp = cellH
+		}
+		matchedIdx := -1
+		mergeMode := 0 // 1 = divider collapse, 2 = touch merge, 3 = overlap dedup
+		for idx, kept := range merged {
+			if kept.horiz != seg.horiz {
+				continue
+			}
+			perpDiff := math.Abs(kept.coord - seg.coord)
+			ov := math.Min(kept.end, seg.end) - math.Max(kept.start, seg.start)
+			minLen := math.Max(0.1, math.Min(kept.end-kept.start, seg.end-seg.start))
+
+			// Collapse opposite faces of a narrow unwalked divider strip (1..2 cells thick)
+			// onto a single centerline partition wall; never collapse across a walked corridor.
+			if kept.sideDir != 0 &&
+				seg.sideDir != 0 &&
+				kept.sideDir == -seg.sideDir &&
+				(seg.coord-kept.coord)*float64(kept.sideDir) > 0 &&
+				perpDiff <= 2.1*cellPerp &&
+				ov >= 0.45*minLen {
+				matchedIdx = idx
+				mergeMode = 1
+				break
+			}
+
+			if perpDiff > 1.25*cellPerp {
+				continue
+			}
+
+			if ov >= 0.45*minLen &&
+				(kept.sideDir == 0 || seg.sideDir == 0 || kept.sideDir == seg.sideDir) {
+				matchedIdx = idx
+				mergeMode = 3
+				break
+			}
+
+			// Merge 1-cell stairstepped collinear segments on the same side when they touch end-to-end.
+			if kept.sideDir != 0 && kept.sideDir == seg.sideDir && perpDiff <= 1.05*cellPerp && ov >= -0.05 {
+				matchedIdx = idx
+				mergeMode = 2
+				break
+			}
+		}
+		if matchedIdx >= 0 {
+			kept := &merged[matchedIdx]
+			if mergeMode == 1 {
+				kept.coord = 0.5 * (kept.coord + seg.coord)
+				kept.start = math.Min(kept.start, seg.start)
+				kept.end = math.Max(kept.end, seg.end)
+				kept.sideDir = 0
+				if kept.kindCode == 0 {
+					kept.kindCode = 1
+				}
+				if seg.kindCode == 2 {
+					kept.kindCode = 2
+				}
+				kept.confidence = rfmath.Clamp(math.Max(kept.confidence, seg.confidence)+0.06, 0.25, 0.98)
+				kept.samples += seg.samples
+			} else if mergeMode == 2 {
+				lk := math.Max(0.1, kept.end-kept.start)
+				ls := math.Max(0.1, seg.end-seg.start)
+				kept.coord = (kept.coord*lk + seg.coord*ls) / (lk + ls)
+				kept.start = math.Min(kept.start, seg.start)
+				kept.end = math.Max(kept.end, seg.end)
+				if seg.kindCode > kept.kindCode {
+					kept.kindCode = seg.kindCode
+				}
+				kept.confidence = rfmath.Clamp(math.Max(kept.confidence, seg.confidence)+0.04, 0.25, 0.98)
+				kept.samples += seg.samples
+			} else {
+				if seg.kindCode == 2 {
+					kept.kindCode = 2
+				}
+				kept.confidence = rfmath.Clamp(math.Max(kept.confidence, seg.confidence)+0.03, 0.25, 0.98)
+				add := seg.samples / 2
+				if add < 1 {
+					add = 1
+				}
+				kept.samples += add
+			}
+		} else {
+			merged = append(merged, seg)
+		}
+	}
+	return merged
+}
+
+func wallWalkedThrough(w model.InferredWall, cols, rows int, cellW, cellH float64, walked []bool) bool {
+	horiz := math.Abs(w.Y1-w.Y2) <= math.Abs(w.X1-w.X2)
+	if horiz {
+		rl := int(math.Round(w.Y1 / cellH))
+		if rl <= 0 || rl >= rows {
+			return false
+		}
+		cStart := int(math.Floor(math.Min(w.X1, w.X2) / cellW))
+		if cStart < 0 {
+			cStart = 0
+		}
+		if cStart >= cols {
+			cStart = cols - 1
+		}
+		cEnd := int(math.Ceil(math.Max(w.X1, w.X2) / cellW))
+		if cEnd < 0 {
+			cEnd = 0
+		}
+		if cEnd > cols {
+			cEnd = cols
+		}
+		total, both := 0, 0
+		for c := cStart; c < cEnd; c++ {
+			total++
+			if walked[(rl-1)*cols+c] && walked[rl*cols+c] {
+				both++
+			}
+		}
+		return total > 0 && both*10 >= total*4
+	}
+	cl := int(math.Round(w.X1 / cellW))
+	if cl <= 0 || cl >= cols {
+		return false
+	}
+	rStart := int(math.Floor(math.Min(w.Y1, w.Y2) / cellH))
+	if rStart < 0 {
+		rStart = 0
+	}
+	if rStart >= rows {
+		rStart = rows - 1
+	}
+	rEnd := int(math.Ceil(math.Max(w.Y1, w.Y2) / cellH))
+	if rEnd < 0 {
+		rEnd = 0
+	}
+	if rEnd > rows {
+		rEnd = rows
+	}
+	total, both := 0, 0
+	for r := rStart; r < rEnd; r++ {
+		total++
+		if walked[r*cols+(cl-1)] && walked[r*cols+cl] {
+			both++
+		}
+	}
+	return total > 0 && both*10 >= total*4
+}
+
+func wallOverlapsAny(w model.InferredWall, others []model.InferredWall, perpTol float64) bool {
+	horiz := math.Abs(w.Y1-w.Y2) <= math.Abs(w.X1-w.X2)
+	wc, ws, we := w.X1, math.Min(w.Y1, w.Y2), math.Max(w.Y1, w.Y2)
+	if horiz {
+		wc, ws, we = w.Y1, math.Min(w.X1, w.X2), math.Max(w.X1, w.X2)
+	}
+	for _, o := range others {
+		oh := math.Abs(o.Y1-o.Y2) <= math.Abs(o.X1-o.X2)
+		if oh != horiz {
+			continue
+		}
+		oc, os, oe := o.X1, math.Min(o.Y1, o.Y2), math.Max(o.Y1, o.Y2)
+		if oh {
+			oc, os, oe = o.Y1, math.Min(o.X1, o.X2), math.Max(o.X1, o.X2)
+		}
+		if math.Abs(wc-oc) > perpTol {
+			continue
+		}
+		ov := math.Min(we, oe) - math.Max(ws, os)
+		minLen := math.Max(0.1, math.Min(we-ws, oe-os))
+		if ov >= 0.45*minLen {
+			return true
+		}
+	}
+	return false
 }

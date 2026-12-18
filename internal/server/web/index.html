@@ -3,97 +3,335 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WaveMap 3D - Wi-Fi Mesh Topography &amp; Volumetric Movement Scanner</title>
-  <link rel="stylesheet" href="/styles.css?v=3d13" />
+  <title>WaveMap - Wi-Fi Movement Detector</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220' stroke='%2306b6d4' stroke-width='2'/%3E%3Cpath d='M7 16a12.5 12.5 0 0 1 18 0' fill='none' stroke='%2306b6d4' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M11 20a7 7 0 0 1 10 0' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='24.5' r='2.2' fill='%2306b6d4'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css?v=3d15" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Header -->
+    <!-- Clean Movement-First Top Bar -->
     <header class="topbar">
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M5 12.55a11 11 0 0 1 14.08 0" />
             <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
             <circle cx="12" cy="20" r="1.5" fill="currentColor" />
-            <path d="M1.42 9a16 16 0 0 1 21.16 0" opacity="0.55" />
+            <path d="M1.42 9a16 16 0 0 1 21.16 0" opacity="0.5" />
           </svg>
         </div>
-        <div>
-          <div class="brand-title">WaveMap 3D</div>
-          <div class="brand-sub">Single-Room 3D RF Topography, Above/Below Scan &amp; Mesh Auto-Mapper</div>
+        <div class="brand-text">
+          <div class="brand-title">WaveMap</div>
+          <div class="brand-sub">Wi-Fi Movement Detector</div>
         </div>
       </div>
 
-      <div class="topbar-center">
-        <div id="global-motion-pill" class="motion-pill state-calm">
+      <div class="topbar-status">
+        <div id="global-motion-pill" class="motion-pill state-calm" aria-live="polite">
           <span class="pulse-dot"></span>
           <span id="global-motion-label">CALM</span>
           <span id="global-motion-val" class="mono">0.00</span>
         </div>
-        <div class="metric-chip">
-          <span class="metric-label">RATE</span>
-          <span id="header-rate" class="mono">0.0 Hz</span>
-        </div>
-        <div class="metric-chip">
-          <span id="header-mesh-label" class="metric-label">MESH</span>
-          <span id="header-mesh" class="mono">0</span>
-        </div>
-        <div class="metric-chip">
-          <span class="metric-label">LINKS</span>
-          <span id="header-links" class="mono">0</span>
-        </div>
-        <div class="metric-chip">
+
+        <div class="metric-chip" title="Active moving targets currently tracked">
           <span class="metric-label">TARGETS</span>
           <span id="header-targets" class="mono">0</span>
+        </div>
+
+        <div class="metric-chip metric-chip-walls" title="Walls inferred from movement analysis">
+          <span class="metric-label">WALLS</span>
+          <span id="header-walls" class="mono">0</span>
+        </div>
+
+        <div class="metric-chip metric-chip-rate" title="Live RF telemetry scan rate">
+          <span class="metric-label">RATE</span>
+          <span id="header-rate" class="mono">0.0 Hz</span>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <select id="preset-select" class="select-compact" title="Load room preset">
-          <option value="">Room Preset...</option>
-          <option value="room">Single Room 3D (Default)</option>
-          <option value="studio">Studio Loft</option>
-          <option value="apartment">Multi-Room Apartment</option>
-          <option value="blank">Blank Canvas</option>
-        </select>
-        <button id="btn-export-fp" class="btn btn-ghost" title="Export room &amp; survey JSON">Export</button>
-        <label class="btn btn-ghost file-btn" title="Import room JSON">
-          Import
-          <input id="input-import-fp" type="file" accept="application/json" hidden />
-        </label>
-        <div id="sse-badge" class="sse-badge disconnected">
+        <button id="btn-topbar-calibrate" class="btn btn-quiet" title="Calibrate 3-second calm baseline">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+          </svg>
+          <span id="topbar-cal-label">Calibrate</span>
+        </button>
+
+        <button id="btn-settings-drawer" class="btn btn-secondary-pill" aria-expanded="false" aria-controls="settings-drawer" title="Open Wi-Fi source, mesh &amp; signal settings">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span>Settings</span>
+          <span id="settings-health-dot" class="settings-dot healthy" aria-hidden="true"></span>
+        </button>
+
+        <div id="sse-badge" class="sse-badge disconnected" title="Real-time telemetry stream status">
           <span class="dot"></span>
           <span id="sse-text">Connecting</span>
         </div>
       </div>
     </header>
 
-    <!-- Main 3-column Workspace -->
+    <!-- Primary Movement-First 2-Column Workspace (Stage 75%+ Width + Compact Movement Panel) -->
     <main class="workspace">
-      <!-- Left Sidebar: Capture, Vertical Strata, Mesh Auto-Mapper, Simulator -->
-      <aside class="sidebar sidebar-left">
+      <!-- Hero Movement Radar / Map Stage -->
+      <section class="stage" aria-label="Movement map stage">
+        <div class="stage-toolbar">
+          <div class="toolbar-cluster">
+            <div class="segmented-bar" id="camera-group" role="toolbar" aria-label="View mode">
+              <button class="cam-btn active" data-cam="top" title="Flat 2D movement view (default)">2D</button>
+              <button class="cam-btn" data-cam="iso" title="3D orbit view (drag to rotate, scroll to zoom)">3D Orbit</button>
+              <button class="cam-btn" data-cam="side" title="3D side elevation profile">Side</button>
+            </div>
+
+            <div class="zoom-group" aria-label="Zoom controls">
+              <button class="cam-btn zoom-btn" id="btn-zoom-out" title="Zoom out" aria-label="Zoom out">-</button>
+              <button class="cam-btn zoom-btn" id="btn-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+            </div>
+          </div>
+
+          <div class="layer-group" id="layer-group" role="toolbar" aria-label="Map overlays">
+            <button class="layer-btn" data-layer="above" title="Show upper floor (+Z) and switch to 3D">Above (+Z)</button>
+            <button class="layer-btn" data-layer="below" title="Show lower floor (-Z) and switch to 3D">Below (-Z)</button>
+            <span class="toolbar-sep" aria-hidden="true"></span>
+            <button class="layer-btn layer-walls active" data-layer="walls" title="Show walls inferred from movement analysis">Walls</button>
+            <button class="layer-btn active" data-layer="heatmap" title="Show RF signal &amp; motion heatmap">Heatmap</button>
+            <button class="layer-btn active" data-layer="links" title="Show RF sensing links">Mesh Links</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrap" id="canvas-wrap">
+          <!-- Top-Left Router Proximity Pill -->
+          <div id="you-proximity-hud" class="proximity-hud mono">
+            <span class="prox-you">&#9650; YOU</span>
+            <span class="prox-arrow">&harr;</span>
+            <span id="prox-wifi" class="prox-wifi">Scanning Wi-Fi...</span>
+            <span id="prox-dist" class="prox-dist">-- m</span>
+            <span id="prox-rssi" class="prox-meta">-- dBm</span>
+          </div>
+
+          <!-- Top-Right Movement-Inferred Walls Badge -->
+          <div id="walls-hud" class="walls-hud mono" title="Walls automatically inferred from movement boundaries and RF attenuation">
+            <span class="walls-hud-swatch" aria-hidden="true"></span>
+            <span id="walls-hud-text">Walls: learning...</span>
+          </div>
+
+          <!-- Bottom-Right Mesh / Router Locations HUD -->
+          <div id="mesh-locations-hud" class="mesh-hud mono">
+            <div id="mesh-hud-title" class="mesh-hud-title">APPROX MESH LOCATIONS (FROM YOU)</div>
+            <div id="mesh-hud-rows" class="mesh-hud-rows">Scanning mesh nodes...</div>
+          </div>
+
+          <canvas id="floor-canvas"></canvas>
+          <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+        </div>
+
+        <footer class="stage-footer">
+          <div id="cursor-readout" class="cursor-readout mono">2D Floor: -- | Signal: -- dBm | Motion: --</div>
+
+          <div id="legend-3d" class="legend hidden">
+            <span class="legend-item">
+              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+                <polygon points="7,1 1,11 7,13" fill="#7f1d1d" stroke="#fca5a5" stroke-width="0.9" />
+                <polygon points="7,1 13,11 7,13" fill="#b91c1c" stroke="#fca5a5" stroke-width="0.9" />
+              </svg>
+              YOU
+            </span>
+            <span class="legend-item">
+              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+                <polygon points="7,1 13,4 7,7 1,4" fill="#38bdf8" stroke="#e0f2fe" stroke-width="0.8" />
+                <polygon points="1,4 7,7 7,13 1,10" fill="#0284c7" stroke="#e0f2fe" stroke-width="0.8" />
+                <polygon points="13,4 7,7 7,13 13,10" fill="#0ea5e9" stroke="#e0f2fe" stroke-width="0.8" />
+              </svg>
+              Wi-Fi
+            </span>
+            <span class="legend-item">
+              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+                <polygon points="7,1 13,4 7,7 1,4" fill="#c084fc" stroke="#f3e8ff" stroke-width="0.8" />
+                <polygon points="1,4 7,7 7,13 1,10" fill="#7e22ce" stroke="#f3e8ff" stroke-width="0.8" />
+                <polygon points="13,4 7,7 7,13 13,10" fill="#a855f7" stroke="#f3e8ff" stroke-width="0.8" />
+              </svg>
+              Above
+            </span>
+            <span class="legend-item">
+              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+                <polygon points="7,1 13,4 7,7 1,4" fill="#22d3ee" stroke="#cffafe" stroke-width="0.8" />
+                <polygon points="1,4 7,7 7,13 1,10" fill="#0e7490" stroke="#cffafe" stroke-width="0.8" />
+                <polygon points="13,4 7,7 7,13 13,10" fill="#06b6d4" stroke="#cffafe" stroke-width="0.8" />
+              </svg>
+              Room
+            </span>
+            <span class="legend-item">
+              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+                <polygon points="7,1 13,4 7,7 1,4" fill="#fbbf24" stroke="#fef3c7" stroke-width="0.8" />
+                <polygon points="1,4 7,7 7,13 1,10" fill="#b45309" stroke="#fef3c7" stroke-width="0.8" />
+                <polygon points="13,4 7,7 7,13 13,10" fill="#f59e0b" stroke="#fef3c7" stroke-width="0.8" />
+              </svg>
+              Below
+            </span>
+            <span class="legend-item">
+              <span class="swatch-multi"><i class="swatch-orb orb-1"></i><i class="swatch-orb orb-2"></i><i class="swatch-orb orb-3"></i></span>
+              Targets (10m &middot;&middot;&middot;)
+            </span>
+            <span class="legend-item">
+              <svg class="swatch-svg" viewBox="0 0 16 14" width="15" height="13" aria-hidden="true">
+                <polygon points="2,4 14,1 14,10 2,13" fill="rgba(245, 158, 11, 0.32)" stroke="#fbbf24" stroke-width="1.3" />
+              </svg>
+              Inferred Wall
+            </span>
+          </div>
+
+          <div id="legend-2d" class="legend">
+            <span class="legend-item"><i class="swatch-tri"></i>YOU</span>
+            <span class="legend-item"><i class="swatch swatch-primary"></i>Wi-Fi</span>
+            <span class="legend-item"><i class="swatch swatch-room"></i>Mesh</span>
+            <span class="legend-item">
+              <span class="swatch-multi"><i class="swatch swatch-target t-1"></i><i class="swatch swatch-target t-2"></i><i class="swatch swatch-target t-3"></i></span>
+              Targets (10m &middot;&middot;&middot;)
+            </span>
+            <span class="legend-item"><i class="swatch-wall"></i>Inferred Wall</span>
+          </div>
+        </footer>
+      </section>
+
+      <!-- Streamlined Movement Detection Side Panel -->
+      <aside class="movement-panel" aria-label="Movement controls and activity">
+        <!-- 1. Live Motion Waveform -->
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Live Motion Waveform</h2>
+            <span id="chart-rssi-val" class="tag mono">-- dBm</span>
+          </div>
+          <canvas id="waveform-canvas" class="mini-canvas" height="124"></canvas>
+          <div class="wave-legend">
+            <span class="wave-key"><i class="wave-dot dot-motion"></i>Motion</span>
+            <span class="wave-key"><i class="wave-dot dot-thresh"></i>Threshold</span>
+            <span class="wave-key"><i class="wave-dot dot-csi"></i>Signal Flux</span>
+          </div>
+        </section>
+
+        <!-- 2. Quick Movement Detection Controls -->
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Detection Controls</h2>
+            <span id="capture-mode-pill" class="tag tag-cyan mono">live</span>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <span>Motion Threshold</span>
+              <span id="val-threshold" class="mono">0.26</span>
+            </div>
+            <input id="slider-threshold" type="range" min="0.10" max="0.75" step="0.02" value="0.26" />
+            <div class="slider-scale">
+              <span>More Sensitive</span>
+              <span>Less Sensitive</span>
+            </div>
+          </div>
+
+          <button id="btn-calibrate" class="btn btn-primary btn-full">Calibrate Calm (3s)</button>
+          <div id="cal-progress-wrap" class="progress-wrap hidden">
+            <div id="cal-progress-bar" class="progress-bar"></div>
+          </div>
+
+          <div class="control-row">
+            <div class="control-row-copy">
+              <div class="control-row-title">Mesh Nodes</div>
+              <div id="mesh-toggle-desc" class="control-row-sub">Auto-mapping nearby mesh APs</div>
+            </div>
+            <button id="btn-mesh-toggle" class="tag-btn active" title="Toggle automatic Mesh satellite placement">AUTO: ON</button>
+          </div>
+        </section>
+
+        <!-- Simulator Quick Controls (only shown when Simulator mode is active) -->
+        <section id="sim-panel" class="panel panel-sim hidden">
+          <div class="panel-header">
+            <h2>RF Simulator</h2>
+            <span class="tag tag-cyan">DEMO</span>
+          </div>
+          <div class="btn-row">
+            <button id="btn-sim-pause" class="btn btn-secondary">Pause</button>
+            <button id="btn-sim-autowalk" class="btn btn-secondary active">Auto-Walk: On</button>
+          </div>
+          <div class="field" style="margin-top:8px;">
+            <span>Walkers (click map to guide)</span>
+            <div class="segmented" id="sim-count-group">
+              <button data-count="0">0</button>
+              <button data-count="1" class="active">1</button>
+              <button data-count="2">2</button>
+              <button data-count="3">3</button>
+            </div>
+          </div>
+          <div class="slider-group" style="margin-top:8px;margin-bottom:0;">
+            <div class="slider-head">
+              <span>Walk Speed</span>
+              <span id="val-sim-speed" class="mono">1.0x</span>
+            </div>
+            <input id="slider-sim-speed" type="range" min="0.3" max="2.5" step="0.1" value="1.0" />
+          </div>
+        </section>
+
+        <!-- 3. Movement Activity Log -->
+        <section class="panel panel-grow">
+          <div class="panel-header">
+            <h2>Movement Activity</h2>
+            <span id="event-count-tag" class="tag mono">0</span>
+          </div>
+          <div id="event-list" class="event-list">
+            <div class="hint">Room is calm. Movement detections will appear here.</div>
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Slide-Over Settings & Signals Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="settings-drawer" class="settings-drawer" aria-label="Settings and Wi-Fi signals" aria-hidden="true">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title">Settings &amp; Signals</div>
+        <div class="drawer-sub">Capture source, mesh tuning &amp; RF diagnostics</div>
+      </div>
+      <div class="drawer-header-right">
+        <span id="os-badge" class="tag mono">rust</span>
+        <button id="btn-close-drawer" class="icon-btn" title="Close settings (Esc)" aria-label="Close settings">&times;</button>
+      </div>
+    </div>
+
+    <div class="drawer-tabs" role="tablist">
+      <button class="drawer-tab active" data-tab="setup" role="tab" aria-selected="true">Capture &amp; Mesh</button>
+      <button class="drawer-tab" data-tab="signals" role="tab" aria-selected="false">
+        Wi-Fi Signals
+        <span id="signal-count-tag" class="tab-badge mono">0</span>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Tab 1: Capture Source, Mesh Setup & Vertical Strata -->
+      <div id="drawer-tab-setup" class="drawer-tab-pane">
         <section class="panel">
           <div class="panel-header">
             <h2>Wi-Fi Capture Source</h2>
-            <span id="os-badge" class="tag mono">rust</span>
           </div>
 
           <div class="form-grid">
             <label class="field">
               <span>Driver / Mode</span>
               <select id="source-mode">
-                <option value="macos_wifi">MacOS CoreWLAN / AirPort Scanner</option>
+                <option value="macos_wifi">macOS CoreWLAN / AirPort Scanner</option>
                 <option value="linux_iw">Linux iw / nmcli Scanner</option>
                 <option value="linux_proc">Linux /proc/net/wireless</option>
                 <option value="udp_csi" disabled hidden>UDP CSI / Multi-Node Ingest</option>
-                <option value="simulator">Live RF Simulator (3D Mesh Demo)</option>
+                <option value="simulator">Live RF Simulator (Movement Demo)</option>
               </select>
             </label>
 
             <div class="field-row" id="iface-row">
               <label class="field">
-                <span>Interface</span>
+                <span>Wi-Fi Interface</span>
                 <input id="source-iface" type="text" placeholder="auto (Wi-Fi)" list="iface-list" />
                 <datalist id="iface-list"></datalist>
               </label>
@@ -103,59 +341,30 @@
               </label>
             </div>
 
-            <button id="btn-apply-source" class="btn btn-primary">Apply Source</button>
+            <button id="btn-apply-source" class="btn btn-primary btn-full">Apply Source</button>
           </div>
 
           <div id="source-health" class="status-banner healthy">Initializing capture...</div>
-
-          <div class="divider"></div>
-
-          <div class="slider-group">
-            <div class="slider-head">
-              <span>Motion Threshold</span>
-              <span id="val-threshold" class="mono">0.26</span>
-            </div>
-            <input id="slider-threshold" type="range" min="0.10" max="0.75" step="0.02" value="0.26" />
-          </div>
-
-          <div class="slider-group">
-            <div class="slider-head">
-              <span>Path-Loss Exponent (n)</span>
-              <span id="val-pathloss" class="mono">2.65</span>
-            </div>
-            <input id="slider-pathloss" type="range" min="1.8" max="4.0" step="0.05" value="2.65" />
-          </div>
-
-          <button id="btn-calibrate" class="btn btn-secondary">Calibrate Calm Baseline (3s)</button>
-          <div id="cal-progress-wrap" class="progress-wrap hidden">
-            <div id="cal-progress-bar" class="progress-bar"></div>
-          </div>
         </section>
 
-        <!-- Vertical Scan Strata (Above / Current Room / Below) -->
         <section class="panel">
           <div class="panel-header">
-            <h2>3D Vertical Scan Strata</h2>
-            <span class="tag tag-cyan mono">3 LAYERS</span>
+            <h2>Mesh &amp; RF Calibration</h2>
+            <span id="drawer-mesh-count" class="tag mono">0 nodes</span>
           </div>
-          <div id="strata-list" class="room-list"></div>
-        </section>
 
-        <!-- Auto-Mapped Mesh Wi-Fi Topology -->
-        <section class="panel">
-          <div class="panel-header">
-            <h2>Mesh Wi-Fi Auto-Mapper</h2>
-            <button id="btn-mesh-toggle" class="tag-btn active" title="Toggle automatic Mesh satellite placement">AUTO: ON</button>
-          </div>
           <div class="field-row" style="margin-bottom:8px;align-items:flex-end;">
             <label class="field">
               <span>Base Station Wi-Fi Name</span>
               <input id="mesh-base-ssid" type="text" placeholder="Auto-detected SSID" list="known-ssid-list" />
               <datalist id="known-ssid-list"></datalist>
             </label>
-            <button id="btn-set-base-ssid" class="btn btn-ghost" style="height:29px;padding:0 8px;">Set</button>
+            <button id="btn-set-base-ssid" class="btn btn-ghost" style="height:30px;padding:0 10px;">Set</button>
           </div>
-          <div id="ssid-redacted-hint" class="hint hidden" style="margin-top:-4px;margin-bottom:7px;">MacOS redacts neighbor SSIDs for unsigned CLI tools; showing known base station + channel/band IDs.</div>
+          <div id="ssid-redacted-hint" class="hint hidden" style="margin-top:-4px;margin-bottom:8px;">
+            macOS redacts neighbor SSIDs for unsigned CLI tools; showing known base station + channel/band IDs.
+          </div>
+
           <div class="slider-group">
             <div class="slider-head">
               <span>Max Mesh Nodes</span>
@@ -163,183 +372,47 @@
             </div>
             <input id="slider-mesh-max" type="range" min="2" max="12" step="1" value="7" />
           </div>
+
+          <div class="slider-group" style="margin-bottom:8px;">
+            <div class="slider-head">
+              <span>Path-Loss Exponent (n)</span>
+              <span id="val-pathloss" class="mono">2.65</span>
+            </div>
+            <input id="slider-pathloss" type="range" min="1.8" max="4.0" step="0.05" value="2.65" />
+          </div>
+
           <div id="mesh-list" class="mesh-list"></div>
         </section>
 
-        <!-- Simulator Controls (visible when simulator active) -->
-        <section id="sim-panel" class="panel hidden">
-          <div class="panel-header">
-            <h2>RF Physics Simulator</h2>
-            <span class="tag tag-cyan">ACTIVE</span>
-          </div>
-          <div class="btn-row">
-            <button id="btn-sim-pause" class="btn btn-secondary">Pause</button>
-            <button id="btn-sim-autowalk" class="btn btn-secondary active">Auto-Walk: On</button>
-          </div>
-          <div class="field" style="margin-top:10px;">
-            <span>Simulated Walkers</span>
-            <div class="segmented" id="sim-count-group">
-              <button data-count="0">0</button>
-              <button data-count="1" class="active">1</button>
-              <button data-count="2">2</button>
-              <button data-count="3">3</button>
-            </div>
-          </div>
-          <div class="slider-group" style="margin-top:10px;">
-            <div class="slider-head">
-              <span>Walk Speed</span>
-              <span id="val-sim-speed" class="mono">1.0x</span>
-            </div>
-            <input id="slider-sim-speed" type="range" min="0.3" max="2.5" step="0.1" value="1.0" />
-          </div>
-        </section>
-
-        <!-- Session Recording & Survey Tools -->
         <section class="panel">
           <div class="panel-header">
-            <h2>Capture &amp; Survey Data</h2>
+            <h2>3D Vertical Scan Strata</h2>
+            <span class="tag tag-cyan mono">3 LAYERS</span>
           </div>
-          <div class="btn-row">
-            <button id="btn-record-toggle" class="btn btn-secondary">Start Recording</button>
-            <button id="btn-clear-survey" class="btn btn-ghost">Clear Survey</button>
-          </div>
-          <div class="field-row" style="margin-top:8px;">
-            <select id="recording-select" class="select-compact" style="flex:1;">
-              <option value="">No recordings yet</option>
-            </select>
-            <button id="btn-replay" class="btn btn-ghost">Replay</button>
-          </div>
+          <div id="strata-list" class="room-list"></div>
         </section>
-      </aside>
+      </div>
 
-      <!-- Center Stage: Interactive 3D Wireframe + Heatmap Topography Canvas -->
-      <section class="stage">
-        <div class="stage-toolbar">
-          <div class="tool-group" id="camera-group" role="toolbar" aria-label="3D Camera presets">
-            <button class="cam-btn" data-cam="side" title="Side elevation 3D profile showing Above / Room / Below">Side Z-Slice</button>
-            <button class="cam-btn" data-cam="iso" title="Isometric 3D topography view (drag to orbit, scroll to zoom)">3D Orbit</button>
-            <button class="cam-btn active" data-cam="top" title="Default top-down 2D plan view">Top 2D</button>
-            <button class="cam-btn" id="btn-zoom-in" title="Zoom in">+</button>
-            <button class="cam-btn" id="btn-zoom-out" title="Zoom out">-</button>
-          </div>
-
-          <div class="tool-group" id="tool-group" role="toolbar" aria-label="Interaction tools">
-            <button class="tool-btn active" data-tool="orbit" title="Drag to orbit 3D view, scroll to zoom (1)">1 Orbit</button>
-            <button class="tool-btn" data-tool="erase" disabled aria-disabled="true" title="Erase mode disabled">Erase</button>
-          </div>
-
-          <div class="layer-group" id="layer-group">
-            <button class="layer-btn" data-layer="above" title="Toggle upper stratum (enabling Above or Below switches to 3D mode)">Above (+Z)</button>
-            <button class="layer-btn active" data-layer="room">Room (0m)</button>
-            <button class="layer-btn" data-layer="below" title="Toggle lower stratum (enabling Above or Below switches to 3D mode)">Below (-Z)</button>
-            <button class="layer-btn active" data-layer="wireframe">Wireframe</button>
-            <button class="layer-btn active" data-layer="heatmap">Heatmap</button>
-            <button class="layer-btn active" data-layer="links">Mesh Links</button>
-            <button class="layer-btn active" data-layer="sweep">Z-Scan</button>
-          </div>
-        </div>
-
-        <!-- Contextual Sub-bar for Relief Mode & Placement Tools -->
-        <div id="tool-options-bar" class="tool-options">
-          <div class="tool-opt-row">
-            <label>Topography Relief:
-              <select id="relief-mode">
-                <option value="fused">Fused (Signal Hills + Motion Spikes)</option>
-                <option value="motion">Motion RTI Spikes Only</option>
-                <option value="signal">Signal Coverage dBm Hills Only</option>
-              </select>
-            </label>
-            <span id="opt-orbit-hint" class="hint-inline">Drag to orbit 3D wireframe | Scroll to zoom | Auto-mapped Mesh Wi-Fi spans Above (+3.4m), Room (0m), and Below (-3.0m).</span>
-          </div>
-        </div>
-
-        <div class="canvas-wrap" id="canvas-wrap">
-          <div id="you-proximity-hud" class="proximity-hud mono">
-            <span class="prox-you">&#9650; YOU (Computer)</span>
-            <span class="prox-arrow">&harr;</span>
-            <span id="prox-wifi" class="prox-wifi">Scanning Wi-Fi...</span>
-            <span id="prox-dist" class="prox-dist">-- m</span>
-            <span id="prox-rssi" class="prox-meta">-- dBm</span>
-          </div>
-          <div id="mesh-locations-hud" class="mesh-hud mono">
-            <div id="mesh-hud-title" class="mesh-hud-title">APPROX MESH LOCATIONS (FROM YOU)</div>
-            <div id="mesh-hud-rows" class="mesh-hud-rows">Scanning mesh nodes...</div>
-          </div>
-          <canvas id="floor-canvas"></canvas>
-          <div id="toast" class="toast hidden"></div>
-        </div>
-
-        <footer class="stage-footer">
-          <div id="cursor-readout" class="mono">2D Floor: -- | Signal: -- dBm | Motion: --</div>
-          <div id="legend-3d" class="legend hidden">
-            <span class="legend-item">
-              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                <polygon points="7,1 1,11 7,13" fill="#7f1d1d" stroke="#fca5a5" stroke-width="0.9" />
-                <polygon points="7,1 13,11 7,13" fill="#b91c1c" stroke="#fca5a5" stroke-width="0.9" />
-              </svg>
-              YOU (Pyramid)
-            </span>
-            <span class="legend-item">
-              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                <polygon points="7,1 13,4 7,7 1,4" fill="#38bdf8" stroke="#e0f2fe" stroke-width="0.8" />
-                <polygon points="1,4 7,7 7,13 1,10" fill="#0284c7" stroke="#e0f2fe" stroke-width="0.8" />
-                <polygon points="13,4 7,7 7,13 13,10" fill="#0ea5e9" stroke="#e0f2fe" stroke-width="0.8" />
-              </svg>
-              Wi-Fi (Cube)
-            </span>
-            <span class="legend-item">
-              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                <polygon points="7,1 13,4 7,7 1,4" fill="#c084fc" stroke="#f3e8ff" stroke-width="0.8" />
-                <polygon points="1,4 7,7 7,13 1,10" fill="#7e22ce" stroke="#f3e8ff" stroke-width="0.8" />
-                <polygon points="13,4 7,7 7,13 13,10" fill="#a855f7" stroke="#f3e8ff" stroke-width="0.8" />
-              </svg>
-              Mesh Above
-            </span>
-            <span class="legend-item">
-              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                <polygon points="7,1 13,4 7,7 1,4" fill="#22d3ee" stroke="#cffafe" stroke-width="0.8" />
-                <polygon points="1,4 7,7 7,13 1,10" fill="#0e7490" stroke="#cffafe" stroke-width="0.8" />
-                <polygon points="13,4 7,7 7,13 13,10" fill="#06b6d4" stroke="#cffafe" stroke-width="0.8" />
-              </svg>
-              Mesh Room
-            </span>
-            <span class="legend-item">
-              <svg class="swatch-svg" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                <polygon points="7,1 13,4 7,7 1,4" fill="#fbbf24" stroke="#fef3c7" stroke-width="0.8" />
-                <polygon points="1,4 7,7 7,13 1,10" fill="#b45309" stroke="#fef3c7" stroke-width="0.8" />
-                <polygon points="13,4 7,7 7,13 13,10" fill="#f59e0b" stroke="#fef3c7" stroke-width="0.8" />
-              </svg>
-              Mesh Below
-            </span>
-            <span class="legend-item">
-              <span class="swatch-multi"><i class="swatch-orb orb-1"></i><i class="swatch-orb orb-2"></i><i class="swatch-orb orb-3"></i></span>
-              Targets (Orbs, 10m &middot;&middot;&middot;)
-            </span>
-            <span class="legend-item"><i class="swatch swatch-survey"></i>Survey (<span id="survey-count">0</span>)</span>
-          </div>
-          <div id="legend-2d" class="legend">
-            <span class="legend-item"><i class="swatch-tri"></i>YOU (Triangle)</span>
-            <span class="legend-item"><i class="swatch swatch-primary"></i>Wi-Fi (Square)</span>
-            <span class="legend-item"><i class="swatch swatch-above"></i>Mesh Above</span>
-            <span class="legend-item"><i class="swatch swatch-room"></i>Mesh Room</span>
-            <span class="legend-item"><i class="swatch swatch-below"></i>Mesh Below</span>
-            <span class="legend-item">
-              <span class="swatch-multi"><i class="swatch swatch-target t-1"></i><i class="swatch swatch-target t-2"></i><i class="swatch swatch-target t-3"></i></span>
-              Targets (Circles, 10m &middot;&middot;&middot;)
-            </span>
-            <span class="legend-item"><i class="swatch swatch-survey"></i>Survey (<span id="survey-count-2d">0</span>)</span>
-          </div>
-        </footer>
-      </section>
-
-      <!-- Right Sidebar: Charts, CSI Spectrum, Detected Signals Table, Events -->
-      <aside class="sidebar sidebar-right">
+      <!-- Tab 2: Detected Wi-Fi Signals Table & Optional CSI -->
+      <div id="drawer-tab-signals" class="drawer-tab-pane hidden">
         <section class="panel">
           <div class="panel-header">
-            <h2>Live Motion &amp; RSSI Waveform</h2>
-            <span id="chart-rssi-val" class="tag mono">-- dBm</span>
+            <h2>Detected Wi-Fi Signals</h2>
+            <span id="drawer-links-tag" class="tag mono">0 links</span>
           </div>
-          <canvas id="waveform-canvas" class="mini-canvas" height="122"></canvas>
+          <div class="signal-table-wrap">
+            <table class="signal-table">
+              <thead>
+                <tr>
+                  <th style="width:56%;">Base Station / AP</th>
+                  <th style="width:16%;">RSSI</th>
+                  <th style="width:12%;">&Delta;dB</th>
+                  <th style="width:16%;">Motion</th>
+                </tr>
+              </thead>
+              <tbody id="signal-tbody"></tbody>
+            </table>
+          </div>
         </section>
 
         <section id="csi-panel" class="panel hidden">
@@ -349,37 +422,10 @@
           </div>
           <canvas id="csi-canvas" class="mini-canvas" height="96"></canvas>
         </section>
+      </div>
+    </div>
+  </aside>
 
-        <section class="panel panel-grow">
-          <div class="panel-header">
-            <h2>Detected Wi-Fi Signals</h2>
-            <span id="signal-count-tag" class="tag mono">0</span>
-          </div>
-          <div class="signal-table-wrap">
-            <table class="signal-table">
-              <thead>
-                <tr>
-                  <th style="width:52%;">Base Station / AP</th>
-                  <th style="width:18%;">RSSI</th>
-                  <th style="width:13%;">&Delta;dB</th>
-                  <th style="width:17%;">Motion</th>
-                </tr>
-              </thead>
-              <tbody id="signal-tbody"></tbody>
-            </table>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-header">
-            <h2>Movement Event Log</h2>
-          </div>
-          <div id="event-list" class="event-list"></div>
-        </section>
-      </aside>
-    </main>
-  </div>
-
-  <script src="/app.js?v=3d13"></script>
+  <script src="/app.js?v=3d15"></script>
 </body>
 </html>

@@ -81,10 +81,15 @@ try:
     html = req_text("/")
     js = req_text("/app.js")
     css = req_text("/styles.css")
-    assert "WaveMap 3D" in html, "index.html missing title"
+    assert "WaveMap" in html, "index.html missing WaveMap title"
+    assert "preset-select" not in html, "index.html should not contain removed room preset selector"
+    assert "btn-export-fp" not in html, "index.html should not contain removed export button"
+    assert "input-import-fp" not in html, "index.html should not contain removed import input"
+    assert "btn-clear-survey" not in html, "index.html should not contain removed survey clear button"
     assert "ROUTER LOCATION (FROM YOU)" in js, "app.js missing Router Location HUD text"
     assert "TRAIL_TTL_MS" in js, "app.js missing 10m trail constant"
     assert "auto2DFromLayers" in js, "app.js missing auto 2D switch when Above/Below disabled"
+    assert "inferred_walls" in js, "app.js missing inferred_walls renderer"
     assert ".mesh-hud" in css, "styles.css missing .mesh-hud styles"
 
     # 3. SSE stream check (read first valid data: JSON event)

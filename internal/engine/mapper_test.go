@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"encoding/json"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -384,5 +387,257 @@ func Test24GHzWiFi4AndWiFi7MLOTrackingAndDistance(t *testing.T) {
 	walk := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
 	if walk.MotionState != "active" || len(walk.Targets) == 0 {
 		t.Fatalf("expected active target on 2.4 GHz Wi-Fi 4 walking dip, got state=%q targets=%+v", walk.MotionState, walk.Targets)
+	}
+}
+
+func synthTwoRoomFrame(ts time.Time, fp model.Floorplan, walkers [][3]float64, phase float64) model.SignalFrame {
+	var aps, sensors []model.Anchor
+	for _, a := range fp.Anchors {
+		if a.Role == "sensor" {
+			sensors = append(sensors, a)
+		} else {
+			aps = append(aps, a)
+		}
+	}
+	var samples []model.SignalSample
+	for ai, ap := range aps {
+		for si, rx := range sensors {
+			d := rfmath.Dist(ap.X, ap.Y, rx.X, rx.Y)
+			wloss := rfmath.WallAttenuationAlongRay(ap.X, ap.Y, rx.X, rx.Y, fp.Walls)
+			rssi := rfmath.PredictRSSI(ap.TxPower1m, fp.Calibration.PathLossExponent, d, wloss)
+			bodyDrop := 0.0
+			doppler := 0.0
+			for _, w := range walkers {
+				ex := rfmath.FresnelExcessPath(ap.X, ap.Y, rx.X, rx.Y, w[0], w[1])
+				inf := math.Exp(-ex / 0.30)
+				if inf > 0.05 && w[2] > 0.05 {
+					bodyDrop += inf * (5.5 + 2.0*math.Abs(math.Sin(phase+float64(ai+si))))
+					doppler += inf * w[2]
+				}
+			}
+			rssi = rfmath.Clamp(rssi-bodyDrop, -98, -20)
+			csi := make([]float64, 8)
+			for k := 0; k < 8; k++ {
+				base := 22.0 + float64(k)*0.4
+				dynMod := doppler * 6.5 * math.Sin(float64(k)*1.1+phase)
+				v := base + dynMod
+				if v < 1.0 {
+					v = 1.0
+				}
+				csi[k] = math.Round(v*100) / 100
+			}
+			samples = append(samples, model.SignalSample{
+				SourceNode:  rx.NodeID,
+				BSSID:       ap.BSSID,
+				SSID:        ap.Label,
+				Channel:     36 + ai*8,
+				FreqMHz:     5180 + ai*40,
+				WiFiGen:     "Wi-Fi 6",
+				RSSI:        math.Round(rssi*10) / 10,
+				Noise:       -95,
+				LinkQuality: 0.8,
+				CSI:         csi,
+			})
+		}
+	}
+	return model.SignalFrame{
+		Timestamp:  ts,
+		SourceMode: model.SourceSimulator,
+		Interface:  "sim0",
+		Samples:    samples,
+	}
+}
+
+func TestMovementWallInferenceCalmActiveAndReset(t *testing.T) {
+	fp := sampleFloorplan()
+	fp.Anchors = append(fp.Anchors,
+		model.Anchor{ID: "rx3", Label: "Node-East", Role: "sensor", NodeID: "node-3", X: 9, Y: 7},
+		model.Anchor{ID: "ap3", Label: "AP-Center", Role: "ap", BSSID: "aa:bb:cc:00:00:03", X: 5, Y: 1, TxPower1m: -38},
+	)
+
+	m := NewMapper(fp)
+	t0 := time.Now()
+
+	// 1. Calm idle frames must produce 0 inferred_walls (and marshal as [] not null).
+	for i := 0; i < 12; i++ {
+		m.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration(i*150)*time.Millisecond), fp, nil, 0))
+	}
+	calm := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if calm.MotionState != "calm" {
+		t.Fatalf("expected calm baseline state, got %q", calm.MotionState)
+	}
+	if len(calm.InferredWalls) != 0 {
+		t.Fatalf("expected 0 inferred_walls during calm idle, got %+v", calm.InferredWalls)
+	}
+	rawCalm, err := json.Marshal(calm)
+	if err != nil {
+		t.Fatalf("marshal calm snapshot: %v", err)
+	}
+	if !strings.Contains(string(rawCalm), `"inferred_walls":[]`) {
+		t.Fatalf("expected JSON empty array for calm inferred_walls, got %s", string(rawCalm))
+	}
+
+	// 2. Multi-frame target movement inside both rooms separated by x=5 divider.
+	pathWest := [][2]float64{
+		{2.0, 2.2}, {3.6, 2.2}, {4.0, 3.8}, {3.8, 5.6}, {2.0, 5.6}, {1.8, 3.8},
+	}
+	pathEast := [][2]float64{
+		{6.2, 2.2}, {8.0, 2.2}, {8.2, 4.0}, {8.0, 5.8}, {6.2, 5.6}, {6.0, 3.8},
+	}
+	for i := 0; i < 36; i++ {
+		p1 := pathWest[i%len(pathWest)]
+		p2 := pathEast[i%len(pathEast)]
+		walkers := [][3]float64{{p1[0], p1[1], 1.2}, {p2[0], p2[1], 1.2}}
+		m.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration((12+i)*150)*time.Millisecond), fp, walkers, float64(i)*0.9))
+	}
+
+	moved := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	t.Logf("inferred %d walls: %+v", len(moved.InferredWalls), moved.InferredWalls)
+	if len(moved.InferredWalls) == 0 {
+		t.Fatalf("expected non-empty inferred_walls after sustained movement")
+	}
+	if len(moved.InferredWalls) > 12 {
+		t.Fatalf("expected inferred_walls capped at 12, got %d", len(moved.InferredWalls))
+	}
+	for _, w := range moved.InferredWalls {
+		if w.ID == "" {
+			t.Fatalf("expected non-empty wall id: %+v", w)
+		}
+		if w.X1 < 0 || w.X1 > fp.WidthM || w.X2 < 0 || w.X2 > fp.WidthM ||
+			w.Y1 < 0 || w.Y1 > fp.HeightM || w.Y2 < 0 || w.Y2 > fp.HeightM {
+			t.Fatalf("wall coordinates out of bounds: %+v", w)
+		}
+		axisAligned := math.Abs(w.X1-w.X2) < 1e-6 || math.Abs(w.Y1-w.Y2) < 1e-6
+		if !axisAligned {
+			t.Fatalf("wall must be axis-aligned: %+v", w)
+		}
+		if rfmath.Dist(w.X1, w.Y1, w.X2, w.Y2) < 0.60 {
+			t.Fatalf("wall too short: %+v", w)
+		}
+		if w.Confidence < 0.25 || w.Confidence > 1.0 {
+			t.Fatalf("wall confidence out of [0.25, 1.0]: %+v", w)
+		}
+		if w.Kind != "boundary" && w.Kind != "partition" && w.Kind != "attenuation" {
+			t.Fatalf("unexpected wall kind: %+v", w)
+		}
+		if w.Samples < 1 {
+			t.Fatalf("wall samples must be >= 1: %+v", w)
+		}
+	}
+
+	rawMoved, err := json.Marshal(moved)
+	if err != nil {
+		t.Fatalf("marshal moved snapshot: %v", err)
+	}
+	for _, key := range []string{`"inferred_walls"`, `"x1"`, `"y1"`, `"x2"`, `"y2"`, `"confidence"`, `"kind"`, `"samples"`} {
+		if !strings.Contains(string(rawMoved), key) {
+			t.Fatalf("missing key %s in snapshot JSON", key)
+		}
+	}
+
+	// 3. Walls remain present and stable for several calm frames after movement pauses.
+	for i := 0; i < 5; i++ {
+		m.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration((48+i)*150)*time.Millisecond), fp, nil, 0))
+	}
+	settled := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if len(settled.InferredWalls) == 0 {
+		t.Fatalf("inferred_walls should persist stably after movement pauses")
+	}
+
+	// 4. StartCalibration clears inferred_walls immediately.
+	m.StartCalibration(3 * time.Second)
+	calSnap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if len(calSnap.InferredWalls) != 0 {
+		t.Fatalf("StartCalibration must clear inferred_walls, got %+v", calSnap.InferredWalls)
+	}
+
+	// 5. ResetSignals clears inferred_walls immediately on a populated mapper.
+	m2 := NewMapper(fp)
+	for i := 0; i < 10; i++ {
+		m2.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration(i*150)*time.Millisecond), fp, nil, 0))
+	}
+	for i := 0; i < 30; i++ {
+		p1 := pathWest[i%len(pathWest)]
+		p2 := pathEast[i%len(pathEast)]
+		walkers := [][3]float64{{p1[0], p1[1], 1.2}, {p2[0], p2[1], 1.2}}
+		m2.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration((10+i)*150)*time.Millisecond), fp, walkers, float64(i)*0.9))
+	}
+	beforeReset := m2.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if len(beforeReset.InferredWalls) == 0 {
+		t.Fatalf("expected non-empty inferred_walls before ResetSignals")
+	}
+	m2.ResetSignals()
+	afterReset := m2.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if len(afterReset.InferredWalls) != 0 {
+		t.Fatalf("ResetSignals must clear inferred_walls, got %+v", afterReset.InferredWalls)
+	}
+}
+
+func TestInferredInteriorPartitionAndRFAttenuationWall(t *testing.T) {
+	fp := model.Floorplan{
+		Name:    "Two Separated Rooms",
+		WidthM:  12,
+		HeightM: 8,
+		Rooms: []model.Room{
+			{ID: "r1", Name: "West Room", X: 0, Y: 0, W: 6, H: 8},
+			{ID: "r2", Name: "East Room", X: 6, Y: 0, W: 6, H: 8},
+		},
+		Walls: []model.Wall{
+			{ID: "w-div", X1: 6, Y1: 0, X2: 6, Y2: 8, Material: "concrete", AttenuationDB: 12.0},
+		},
+		Anchors: []model.Anchor{
+			{ID: "ap-w", Label: "AP-West", Role: "ap", BSSID: "aa:bb:cc:10:00:01", X: 1.2, Y: 1.2, TxPower1m: -38},
+			{ID: "ap-e", Label: "AP-East", Role: "ap", BSSID: "aa:bb:cc:10:00:02", X: 10.8, Y: 1.2, TxPower1m: -38},
+			{ID: "rx-w1", Label: "RX-W1", Role: "sensor", NodeID: "rx-w1", X: 1.2, Y: 6.8},
+			{ID: "rx-w2", Label: "RX-W2", Role: "sensor", NodeID: "rx-w2", X: 4.0, Y: 6.8},
+			{ID: "rx-e1", Label: "RX-E1", Role: "sensor", NodeID: "rx-e1", X: 10.8, Y: 6.8},
+			{ID: "rx-e2", Label: "RX-E2", Role: "sensor", NodeID: "rx-e2", X: 8.0, Y: 6.8},
+		},
+		Calibration: model.CalibrationConfig{
+			PathLossExponent: 2.6,
+			DefaultTxPower1m: -38,
+			MotionThreshold:  0.25,
+			BaselineAlpha:    0.01,
+			GridResolutionM:  0.5,
+		},
+	}
+
+	m := NewMapper(fp)
+	t0 := time.Now()
+
+	for i := 0; i < 10; i++ {
+		m.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration(i*150)*time.Millisecond), fp, nil, 0))
+	}
+	if got := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{}).InferredWalls; len(got) != 0 {
+		t.Fatalf("expected 0 inferred_walls during calm idle, got %+v", got)
+	}
+
+	westPts := [][2]float64{{2.0, 2.0}, {3.4, 2.6}, {3.6, 5.2}, {2.2, 5.8}, {1.8, 3.8}}
+	eastPts := [][2]float64{{8.6, 2.0}, {10.0, 2.6}, {10.2, 5.2}, {8.8, 5.8}, {8.4, 3.8}}
+	for i := 0; i < 24; i++ {
+		pw := westPts[i%len(westPts)]
+		walkers := [][3]float64{{pw[0], pw[1], 1.2}}
+		m.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration((10+i)*150)*time.Millisecond), fp, walkers, float64(i)*0.85))
+	}
+	for i := 0; i < 24; i++ {
+		pe := eastPts[i%len(eastPts)]
+		walkers := [][3]float64{{pe[0], pe[1], 1.2}}
+		m.ProcessFrame(synthTwoRoomFrame(t0.Add(time.Duration((34+i)*150)*time.Millisecond), fp, walkers, float64(i)*0.85))
+	}
+
+	snap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	t.Logf("divider test inferred %d walls: %+v", len(snap.InferredWalls), snap.InferredWalls)
+	if len(snap.InferredWalls) == 0 {
+		t.Fatalf("expected non-empty inferred_walls")
+	}
+	hasDivider := false
+	for _, w := range snap.InferredWalls {
+		if (w.Kind == "partition" || w.Kind == "attenuation") && math.Abs(w.X1-w.X2) < 1e-6 && w.X1 >= 3.5 && w.X1 <= 8.5 {
+			hasDivider = true
+			break
+		}
+	}
+	if !hasDivider {
+		t.Fatalf("expected an inferred vertical partition/attenuation wall near x=6 divider, got %+v", snap.InferredWalls)
 	}
 }

@@ -278,6 +278,18 @@ type CaptureStatus struct {
 	CalibratePct    int        `json:"calibrate_pct"`
 }
 
+// InferredWall represents a movement- and RF-inferred structural barrier segment.
+type InferredWall struct {
+	ID         string  `json:"id"`
+	X1         float64 `json:"x1"`
+	Y1         float64 `json:"y1"`
+	X2         float64 `json:"x2"`
+	Y2         float64 `json:"y2"`
+	Confidence float64 `json:"confidence"` // 0.25..1.0
+	Kind       string  `json:"kind"`       // "boundary" | "partition" | "attenuation"
+	Samples    int     `json:"samples"`
+}
+
 // TelemetrySnapshot is the full real-time state pushed to web clients over SSE.
 type TelemetrySnapshot struct {
 	Timestamp        time.Time       `json:"timestamp"`
@@ -292,6 +304,7 @@ type TelemetrySnapshot struct {
 	Links            []LinkState     `json:"links"`
 	Targets          []TrackedTarget `json:"targets"`
 	Rooms            []RoomStatus    `json:"rooms"`
+	InferredWalls    []InferredWall  `json:"inferred_walls"`
 	MotionGrid       HeatmapGrid     `json:"motion_grid"`
 	CoverageGrid     HeatmapGrid     `json:"coverage_grid"`
 	ObstructionGrid  HeatmapGrid     `json:"obstruction_grid"`

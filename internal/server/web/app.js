@@ -7,17 +7,19 @@
   const state = {
     floorplan: null,
     telemetry: null,
-    tool: "orbit",
     camPreset: "top",
-    last3DCamPreset: "side",
+    last3DCamPreset: "iso",
     auto2DFromLayers: true,
-    reliefMode: "fused", // "fused" | "motion" | "signal"
     autoMesh: true,
     meshMaxNodes: 7,
+    meshToggleLockUntil: 0,
+    drawerOpen: false,
+    drawerTab: "setup",
     layers: {
       above: false,
       room: true,
       below: false,
+      walls: true,
       wireframe: true,
       heatmap: true,
       links: true,
@@ -26,34 +28,46 @@
     cam: {
       yaw: 0.0,
       pitch: Math.PI / 2,
-      zoom: 1.16,
+      zoom: 1.0,
     },
+    camTarget: null,
     orbitDrag: null,
     hoverWorld: null,
+    hoveredWall: null,
     sweepPhase: 0,
+    frameTick: 0,
     toastTimer: null,
   };
 
-  // DOM References
+  // Canvas & Context References
   const floorCanvas = document.getElementById("floor-canvas");
   const floorCtx = floorCanvas.getContext("2d");
   const waveCanvas = document.getElementById("waveform-canvas");
   const waveCtx = waveCanvas.getContext("2d");
   const csiCanvas = document.getElementById("csi-canvas");
-  const csiCtx = csiCanvas.getContext("2d");
+  const csiCtx = csiCanvas ? csiCanvas.getContext("2d") : null;
 
   const el = {
     motionPill: document.getElementById("global-motion-pill"),
     motionLabel: document.getElementById("global-motion-label"),
     motionVal: document.getElementById("global-motion-val"),
-    headerRate: document.getElementById("header-rate"),
-    headerMeshLabel: document.getElementById("header-mesh-label"),
-    headerMesh: document.getElementById("header-mesh"),
-    headerLinks: document.getElementById("header-links"),
     headerTargets: document.getElementById("header-targets"),
+    headerWalls: document.getElementById("header-walls"),
+    headerWallsChip: document.querySelector(".metric-chip-walls"),
+    headerRate: document.getElementById("header-rate"),
+    btnTopbarCalibrate: document.getElementById("btn-topbar-calibrate"),
+    topbarCalLabel: document.getElementById("topbar-cal-label"),
+    btnSettingsDrawer: document.getElementById("btn-settings-drawer"),
+    settingsHealthDot: document.getElementById("settings-health-dot"),
     sseBadge: document.getElementById("sse-badge"),
     sseText: document.getElementById("sse-text"),
+    drawerBackdrop: document.getElementById("drawer-backdrop"),
+    settingsDrawer: document.getElementById("settings-drawer"),
+    btnCloseDrawer: document.getElementById("btn-close-drawer"),
+    drawerTabSetup: document.getElementById("drawer-tab-setup"),
+    drawerTabSignals: document.getElementById("drawer-tab-signals"),
     osBadge: document.getElementById("os-badge"),
+    captureModePill: document.getElementById("capture-mode-pill"),
     sourceMode: document.getElementById("source-mode"),
     sourceIface: document.getElementById("source-iface"),
     ifaceList: document.getElementById("iface-list"),
@@ -70,6 +84,9 @@
     calBar: document.getElementById("cal-progress-bar"),
     strataList: document.getElementById("strata-list"),
     btnMeshToggle: document.getElementById("btn-mesh-toggle"),
+    meshToggleDesc: document.getElementById("mesh-toggle-desc"),
+    drawerMeshCount: document.getElementById("drawer-mesh-count"),
+    drawerLinksTag: document.getElementById("drawer-links-tag"),
     meshBaseSsid: document.getElementById("mesh-base-ssid"),
     knownSsidList: document.getElementById("known-ssid-list"),
     btnSetBaseSsid: document.getElementById("btn-set-base-ssid"),
@@ -83,23 +100,21 @@
     simCountGroup: document.getElementById("sim-count-group"),
     sliderSimSpeed: document.getElementById("slider-sim-speed"),
     valSimSpeed: document.getElementById("val-sim-speed"),
-    btnRecordToggle: document.getElementById("btn-record-toggle"),
-    recordingSelect: document.getElementById("recording-select"),
     cursorReadout: document.getElementById("cursor-readout"),
-    surveyCount: document.getElementById("survey-count"),
-    surveyCount2d: document.getElementById("survey-count-2d"),
     legend3d: document.getElementById("legend-3d"),
     legend2d: document.getElementById("legend-2d"),
     chartRssiVal: document.getElementById("chart-rssi-val"),
     csiBinsTag: document.getElementById("csi-bins-tag"),
     signalCountTag: document.getElementById("signal-count-tag"),
     signalTbody: document.getElementById("signal-tbody"),
+    eventCountTag: document.getElementById("event-count-tag"),
     eventList: document.getElementById("event-list"),
     toast: document.getElementById("toast"),
-    reliefMode: document.getElementById("relief-mode"),
     proxWifi: document.getElementById("prox-wifi"),
     proxDist: document.getElementById("prox-dist"),
     proxRssi: document.getElementById("prox-rssi"),
+    wallsHud: document.getElementById("walls-hud"),
+    wallsHudText: document.getElementById("walls-hud-text"),
     meshHudTitle: document.getElementById("mesh-hud-title"),
     meshHudRows: document.getElementById("mesh-hud-rows"),
   };
@@ -108,7 +123,7 @@
     el.toast.textContent = msg;
     el.toast.classList.remove("hidden");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 2800);
+    state.toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 2600);
   }
 
   async function api(method, url, body) {
@@ -125,21 +140,60 @@
     return data;
   }
 
-  // ---------- 3D Perspective Projection Engine ----------
+  // ---------- Settings & Signals Slide-Over Drawer ----------
+  function setDrawerOpen(open) {
+    state.drawerOpen = Boolean(open);
+    el.settingsDrawer.classList.toggle("open", state.drawerOpen);
+    el.settingsDrawer.setAttribute("aria-hidden", String(!state.drawerOpen));
+    el.drawerBackdrop.classList.toggle("hidden", !state.drawerOpen);
+    el.btnSettingsDrawer.setAttribute("aria-expanded", String(state.drawerOpen));
+  }
+
+  function setDrawerTab(tab) {
+    state.drawerTab = tab === "signals" ? "signals" : "setup";
+    document.querySelectorAll(".drawer-tab").forEach((btn) => {
+      const active = btn.dataset.tab === state.drawerTab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    el.drawerTabSetup.classList.toggle("hidden", state.drawerTab !== "setup");
+    el.drawerTabSignals.classList.toggle("hidden", state.drawerTab !== "signals");
+    if (state.drawerTab === "signals") {
+      renderCSISpectrum();
+    }
+  }
+
+  // ---------- 3D / 2D Perspective Projection Engine ----------
   function makeCamera(rect) {
     const fp = state.floorplan || { width_m: 10, height_m: 8 };
     const cx = fp.width_m * 0.5;
     const cy = fp.height_m * 0.5;
-    const cz = 0.35; // vertical center of the 3-stratum volume
+    const mode2d = is2DMode();
+    let cz = 0.0;
+    let screenCYFrac = 0.52;
+    if (!mode2d) {
+      if (state.layers.above && !state.layers.below) {
+        cz = 1.65;
+        screenCYFrac = 0.56;
+      } else if (!state.layers.above && state.layers.below) {
+        cz = 0.1;
+        screenCYFrac = 0.50;
+      } else {
+        cz = 0.65;
+        screenCYFrac = 0.55;
+      }
+    }
 
-    // Zoomed-in responsive scale that fills both standard and ultrawide viewports cleanly
-    const baseScale = Math.min(rect.width * 0.072, rect.height * 0.088) * state.cam.zoom;
+    // Fit cleanly inside any viewport size while leaving comfortable room for HUD badges
+    const baseScale =
+      Math.min((rect.width * 0.78) / Math.max(4, fp.width_m), (rect.height * 0.74) / Math.max(4, fp.height_m)) *
+      state.cam.zoom;
     const cosY = Math.cos(state.cam.yaw);
     const sinY = Math.sin(state.cam.yaw);
     const cosP = Math.cos(state.cam.pitch);
     const sinP = Math.sin(state.cam.pitch);
     const screenCX = rect.width * 0.5;
-    const screenCY = rect.height * 0.52;
+    const screenCY = rect.height * screenCYFrac;
     const camDist = 28.0;
 
     function project(wx, wy, wz) {
@@ -147,14 +201,12 @@
       const dy = wy - cy;
       const dz = wz - cz;
 
-      // Rotate around vertical Z axis (yaw)
       const rx = dx * cosY - dy * sinY;
       const ry = dx * sinY + dy * cosY;
 
-      // Pitch tilt
       const px = rx;
       const py = ry * sinP - dz * cosP;
-      const pz = ry * cosP + dz * sinP; // depth away from camera
+      const pz = ry * cosP + dz * sinP;
 
       const persp = camDist / Math.max(4.0, camDist + pz);
       return {
@@ -165,7 +217,6 @@
       };
     }
 
-    // Invert screen (sx, sy) onto the room floor plane z = 0 via exact 2-step Gauss-Newton
     function unprojectFloor(sx, sy) {
       let wx = cx;
       let wy = cy;
@@ -193,9 +244,9 @@
     return { project, unprojectFloor, baseScale };
   }
 
-  // ---------- Color Maps for Volumetric Heatmaps & Wireframes ----------
+  // ---------- Color Maps for Heatmaps & Strata ----------
   function roomHeatFill(sigNorm, motVal, alpha) {
-    if (motVal > 0.14 && state.reliefMode !== "signal") {
+    if (motVal > 0.14) {
       const t = Math.min(1, motVal);
       if (t < 0.5) {
         const k = t * 2;
@@ -204,14 +255,13 @@
       const k = (t - 0.5) * 2;
       return `rgba(244, ${Math.round(158 - k * 95)}, ${Math.round(11 + k * 83)}, ${(alpha + 0.16).toFixed(3)})`;
     }
-    // Signal coverage gradient: deep navy -> cyan -> emerald
     const t = Math.max(0, Math.min(1, sigNorm));
     if (t < 0.5) {
       const k = t * 2;
-      return `rgba(${Math.round(14 - k * 8)}, ${Math.round(35 + k * 145)}, ${Math.round(88 + k * 124)}, ${(alpha * 0.85).toFixed(3)})`;
+      return `rgba(${Math.round(14 - k * 8)}, ${Math.round(35 + k * 145)}, ${Math.round(88 + k * 124)}, ${(alpha * 0.78).toFixed(3)})`;
     }
     const k = (t - 0.5) * 2;
-    return `rgba(${Math.round(6 + k * 10)}, ${Math.round(180 + k * 15)}, ${Math.round(212 - k * 83)}, ${(alpha + 0.08).toFixed(3)})`;
+    return `rgba(${Math.round(6 + k * 10)}, ${Math.round(180 + k * 15)}, ${Math.round(212 - k * 83)}, ${(alpha + 0.06).toFixed(3)})`;
   }
 
   function aboveHeatFill(v) {
@@ -254,7 +304,6 @@
     const nx = sxList.length;
     const ny = syList.length;
 
-    // Sample vertex heights and project into 2D screen space
     const verts = new Array(ny);
     for (let iy = 0; iy < ny; iy++) {
       verts[iy] = new Array(nx);
@@ -270,7 +319,6 @@
       }
     }
 
-    // Build quads and painter-sort back-to-front by camera depth
     const quads = [];
     for (let iy = 0; iy < ny - 1; iy++) {
       for (let ix = 0; ix < nx - 1; ix++) {
@@ -299,13 +347,12 @@
       }
       if (state.layers.wireframe) {
         ctx.strokeStyle = opts.wireFn(avgVal);
-        ctx.lineWidth = opts.wireWidth || 0.85;
+        ctx.lineWidth = opts.wireWidth || 0.75;
         ctx.stroke();
       }
     }
 
-    // Stratum floating label at front-left corner
-    const lp = cam.project(0.2, fp.height_m + 0.3, opts.baseZ);
+    const lp = cam.project(0.4, fp.height_m + 0.35, opts.baseZ);
     ctx.save();
     ctx.font = "700 10px ui-monospace, monospace";
     ctx.fillStyle = opts.labelColor;
@@ -313,7 +360,7 @@
     ctx.restore();
   }
 
-  // ---------- 3D Room Architectural Wireframe Box (Flattens cleanly in 2D Mode) ----------
+  // ---------- Room Perimeter, Drafting Grid & Static Floorplan Walls ----------
   function drawRoomWireframeBox(ctx, cam, fp, mode2d) {
     const padX = 0.4;
     const padY = 0.4;
@@ -329,10 +376,32 @@
     const f3 = cam.project(x0, y1, 0);
 
     ctx.save();
-    ctx.strokeStyle = mode2d ? "rgba(56, 189, 248, 0.62)" : "rgba(56, 189, 248, 0.42)";
-    ctx.lineWidth = mode2d ? 1.8 : 1.4;
 
-    // Floor perimeter
+    // Crisp 1-meter drafting grid in 2D mode so spatial layout stays readable even with Heatmap off
+    if (mode2d) {
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
+      ctx.lineWidth = 1;
+      for (let gx = Math.ceil(x0); gx < x1; gx += 1) {
+        const a = cam.project(gx, y0, 0);
+        const b = cam.project(gx, y1, 0);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+      for (let gy = Math.ceil(y0); gy < y1; gy += 1) {
+        const a = cam.project(x0, gy, 0);
+        const b = cam.project(x1, gy, 0);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+
+    // Floor perimeter outline
+    ctx.strokeStyle = mode2d ? "rgba(56, 189, 248, 0.55)" : "rgba(56, 189, 248, 0.38)";
+    ctx.lineWidth = mode2d ? 1.6 : 1.3;
     ctx.beginPath();
     ctx.moveTo(f0.x, f0.y);
     ctx.lineTo(f1.x, f1.y);
@@ -341,30 +410,30 @@
     ctx.closePath();
     ctx.stroke();
 
-    // Custom interior walls (for studio/apartment presets if chosen)
+    // Existing static floorplan walls (subtle slate blueprint lines, distinct from inferred walls)
     for (const w of fp.walls || []) {
       const a0 = cam.project(w.x1, w.y1, 0);
       const b0 = cam.project(w.x2, w.y2, 0);
       ctx.beginPath();
       ctx.moveTo(a0.x, a0.y);
       ctx.lineTo(b0.x, b0.y);
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.52)";
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.42)";
       ctx.lineWidth = 1.6;
       ctx.stroke();
     }
 
     if (mode2d) {
-      // Subtle 2D compass cardinal indicators around room perimeter
+      // Cardinal compass indicators around room perimeter
       const midX = (x0 + x1) * 0.5;
       const midY = (y0 + y1) * 0.5;
       ctx.font = "700 10px ui-monospace, monospace";
       ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      const pn = cam.project(midX, y0 - 0.32, 0);
-      const ps = cam.project(midX, y1 + 0.32, 0);
-      const pe = cam.project(x1 + 0.34, midY, 0);
-      const pw = cam.project(x0 - 0.34, midY, 0);
+      const pn = cam.project(midX, y0 - 0.35, 0);
+      const ps = cam.project(midX, y1 + 0.35, 0);
+      const pe = cam.project(x1 + 0.35, midY, 0);
+      const pw = cam.project(x0 - 0.35, midY, 0);
       ctx.fillText("N", pn.x, pn.y);
       ctx.fillText("S", ps.x, ps.y);
       ctx.fillText("E", pe.x, pe.y);
@@ -378,8 +447,7 @@
     const c2 = cam.project(x1, y1, ceilZ);
     const c3 = cam.project(x0, y1, ceilZ);
 
-    // Ceiling perimeter
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.28)";
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.26)";
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
     ctx.moveTo(c0.x, c0.y);
@@ -390,7 +458,6 @@
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Vertical corner pillars (and subtle extensions down to Below and up to Above)
     const corners = [
       [x0, y0],
       [x1, y0],
@@ -403,15 +470,13 @@
       const clg = cam.project(cx, cy, ceilZ);
       const top = cam.project(cx, cy, state.layers.above ? 3.6 : ceilZ);
 
-      // Room corner pillar
       ctx.beginPath();
       ctx.moveTo(flr.x, flr.y);
       ctx.lineTo(clg.x, clg.y);
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.36)";
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.34)";
+      ctx.lineWidth = 1.15;
       ctx.stroke();
 
-      // Faint vertical alignment guides to Above / Below planes
       if (state.layers.below) {
         ctx.beginPath();
         ctx.moveTo(bot.x, bot.y);
@@ -431,21 +496,254 @@
       ctx.setLineDash([]);
     }
 
-    // Vertical Z-axis elevation scale on front-right corner
     const zMarks = [
-      { z: 3.6, label: "+3.6m ABOVE", col: "#c084fc" },
-      { z: 3.2, label: "+3.2m CEILING", col: "#64748b" },
-      { z: 0.0, label: " 0.0m FLOOR", col: "#38bdf8" },
-      { z: -3.0, label: "-3.0m BELOW", col: "#fbbf24" },
+      { z: 3.6, label: "+3.6m ABOVE", col: "#c084fc", show: state.layers.above },
+      { z: 3.2, label: "+3.2m CEILING", col: "#64748b", show: true },
+      { z: 0.0, label: " 0.0m FLOOR", col: "#38bdf8", show: true },
+      { z: -3.0, label: "-3.0m BELOW", col: "#fbbf24", show: state.layers.below },
     ];
     ctx.font = "10px ui-monospace, monospace";
     for (const zm of zMarks) {
+      if (!zm.show) continue;
       const zp = cam.project(x1 + 0.35, y0, zm.z);
       ctx.fillStyle = zm.col;
       ctx.fillText(zm.label, zp.x, zp.y + 3);
     }
 
     ctx.restore();
+  }
+
+  // ---------- Movement-Inferred Wall Rendering (2D Blueprint + 3D Translucent Planes) ----------
+  function wallStyleForKind(kind) {
+    if (kind === "partition") {
+      return {
+        rgb: "251, 146, 60",
+        edgeHex: "#fdba74",
+        coreHex: "#ffedd5",
+        planeRgb: "249, 115, 22",
+      };
+    }
+    if (kind === "attenuation") {
+      return {
+        rgb: "226, 232, 240",
+        edgeHex: "#f59e0b",
+        coreHex: "#fef3c7",
+        planeRgb: "245, 158, 11",
+      };
+    }
+    // Default "boundary" architectural amber-gold
+    return {
+      rgb: "245, 158, 11",
+      edgeHex: "#fbbf24",
+      coreHex: "#fef3c7",
+      planeRgb: "245, 158, 11",
+    };
+  }
+
+  function drawInferredWalls2D(ctx, cam, walls) {
+    if (!state.layers.walls || !walls || walls.length === 0) return;
+
+    ctx.save();
+    for (const w of walls) {
+      const conf = Math.max(0.25, Math.min(1.0, Number(w.confidence) || 0.25));
+      const isSolid = conf >= 0.5;
+      const isHovered = state.hoveredWall && state.hoveredWall.id === w.id;
+      const pal = wallStyleForKind(w.kind);
+
+      const p1 = cam.project(w.x1, w.y1, 0);
+      const p2 = cam.project(w.x2, w.y2, 0);
+
+      // Subtle architectural blueprint glow behind wall
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.strokeStyle = `rgba(${pal.rgb}, ${(isHovered ? 0.42 : isSolid ? 0.22 + conf * 0.14 : 0.14).toFixed(2)})`;
+      ctx.lineWidth = isHovered ? 12 : isSolid ? 9.5 : 6.5;
+      ctx.stroke();
+
+      if (!isSolid) {
+        // Emerging / low-confidence (< 0.5) wall: crisp dashed stroke
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.strokeStyle = `rgba(${pal.rgb}, ${(0.58 + conf * 0.4).toFixed(2)})`;
+        ctx.lineWidth = isHovered ? 3.2 : 2.6;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else {
+        // High-confidence (>= 0.5) solid architectural wall stroke
+        // 1) Dark architectural casing for crisp contrast over heatmaps
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.strokeStyle = "rgba(8, 14, 24, 0.9)";
+        ctx.lineWidth = isHovered ? 7.0 : 6.0;
+        ctx.stroke();
+
+        // 2) Main solid wall body
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.strokeStyle = pal.edgeHex;
+        ctx.lineWidth = isHovered ? 4.4 : 3.6;
+        ctx.stroke();
+
+        // 3) Bright architectural inner highlight line
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.strokeStyle = pal.coreHex;
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+
+        // 4) Crisp architectural corner/end joints
+        ctx.fillStyle = pal.coreHex;
+        ctx.strokeStyle = "rgba(8, 14, 24, 0.9)";
+        ctx.lineWidth = 1.2;
+        for (const pt of [p1, p2]) {
+          ctx.beginPath();
+          ctx.rect(pt.x - 2.6, pt.y - 2.6, 5.2, 5.2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      if (isHovered) {
+        const mx = (p1.x + p2.x) * 0.5;
+        const my = (p1.y + p2.y) * 0.5 - 14;
+        const kindTag = w.kind || "wall";
+        drawFramedBadge(
+          ctx,
+          mx,
+          my,
+          `Wall (${kindTag}) ${Math.round(conf * 100)}%`,
+          "#fef3c7",
+          "rgba(15, 23, 42, 0.94)",
+          "#fbbf24",
+          true
+        );
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawInferredWalls3D(ctx, cam, walls) {
+    if (!state.layers.walls || !walls || walls.length === 0) return;
+
+    const wallHeightM = 2.8; // Semi-transparent vertical planes from z=0 to z=2.8m
+    const projected = walls.map((w) => {
+      const b1 = cam.project(w.x1, w.y1, 0.0);
+      const b2 = cam.project(w.x2, w.y2, 0.0);
+      const t2 = cam.project(w.x2, w.y2, wallHeightM);
+      const t1 = cam.project(w.x1, w.y1, wallHeightM);
+      const depth = (b1.depth + b2.depth + t1.depth + t2.depth) * 0.25;
+      return { w, b1, b2, t1, t2, depth };
+    });
+
+    // Painter-sort back-to-front by camera depth
+    projected.sort((a, b) => b.depth - a.depth);
+
+    ctx.save();
+    for (const item of projected) {
+      const { w, b1, b2, t1, t2 } = item;
+      const conf = Math.max(0.25, Math.min(1.0, Number(w.confidence) || 0.25));
+      const isSolid = conf >= 0.5;
+      const isHovered = state.hoveredWall && state.hoveredWall.id === w.id;
+      const pal = wallStyleForKind(w.kind);
+
+      const fillAlpha = isHovered
+        ? 0.34
+        : isSolid
+        ? 0.14 + conf * 0.16
+        : 0.07 + conf * 0.09;
+
+      // Translucent vertical wall plane
+      ctx.beginPath();
+      ctx.moveTo(b1.x, b1.y);
+      ctx.lineTo(b2.x, b2.y);
+      ctx.lineTo(t2.x, t2.y);
+      ctx.lineTo(t1.x, t1.y);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(${pal.planeRgb}, ${fillAlpha.toFixed(3)})`;
+      ctx.fill();
+
+      // Subtle vertical stud ribs every ~1.6m for 3D depth cues
+      const segLen = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+      const studs = Math.floor(segLen / 1.6);
+      if (studs >= 2) {
+        ctx.save();
+        ctx.strokeStyle = `rgba(${pal.rgb}, ${(isSolid ? 0.22 : 0.12).toFixed(2)})`;
+        ctx.lineWidth = 0.85;
+        for (let i = 1; i < studs; i++) {
+          const f = i / studs;
+          const sx = w.x1 + (w.x2 - w.x1) * f;
+          const sy = w.y1 + (w.y2 - w.y1) * f;
+          const sb = cam.project(sx, sy, 0.0);
+          const st = cam.project(sx, sy, wallHeightM);
+          ctx.beginPath();
+          ctx.moveTo(sb.x, sb.y);
+          ctx.lineTo(st.x, st.y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Clean perimeter outline (top edge, vertical posts, anchored floor edge)
+      ctx.save();
+      if (!isSolid) {
+        ctx.setLineDash([6, 4]);
+      }
+      ctx.strokeStyle = isSolid
+        ? pal.edgeHex
+        : `rgba(${pal.rgb}, ${(0.55 + conf * 0.35).toFixed(2)})`;
+      ctx.lineWidth = isHovered ? 2.2 : isSolid ? 1.6 : 1.2;
+
+      // Top edge + side posts
+      ctx.beginPath();
+      ctx.moveTo(b1.x, b1.y);
+      ctx.lineTo(t1.x, t1.y);
+      ctx.lineTo(t2.x, t2.y);
+      ctx.lineTo(b2.x, b2.y);
+      ctx.stroke();
+
+      // Anchored bottom floor-contact edge (slightly heavier for spatial grounding)
+      ctx.beginPath();
+      ctx.moveTo(b1.x, b1.y);
+      ctx.lineTo(b2.x, b2.y);
+      ctx.strokeStyle = isSolid ? pal.coreHex : pal.edgeHex;
+      ctx.lineWidth = isSolid ? 2.6 : 1.7;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function findHoveredWall(worldPt, walls) {
+    if (!state.layers.walls || !worldPt || !walls || walls.length === 0) return null;
+    let best = null;
+    let bestDist = 0.38;
+    for (const w of walls) {
+      const dx = w.x2 - w.x1;
+      const dy = w.y2 - w.y1;
+      const lenSq = dx * dx + dy * dy;
+      let t = 0;
+      if (lenSq > 1e-6) {
+        t = Math.max(0, Math.min(1, ((worldPt.x - w.x1) * dx + (worldPt.y - w.y1) * dy) / lenSq));
+      }
+      const px = w.x1 + t * dx;
+      const py = w.y1 + t * dy;
+      const d = Math.hypot(worldPt.x - px, worldPt.y - py);
+      if (d < bestDist) {
+        bestDist = d;
+        best = w;
+      }
+    }
+    return best;
   }
 
   // ---------- Relative Location Helper (from YOU to any Mesh Node) ----------
@@ -459,7 +757,6 @@
 
   function compassDirection(dx, dy) {
     if (Math.hypot(dx, dy) < 0.45) return "Center";
-    // Screen/floor coords: -Y is North (back), +Y is South (front), +X is East (right), -X is West (left)
     const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
     if (deg >= -22.5 && deg < 22.5) return "E";
     if (deg >= 22.5 && deg < 67.5) return "SE";
@@ -493,14 +790,19 @@
   }
 
   function is2DMode() {
-    return state.camPreset === "top" || state.cam.pitch >= 1.38 || (!state.layers.above && !state.layers.below);
+    if (state.camPreset === "top" || (!state.layers.above && !state.layers.below)) {
+      return true;
+    }
+    return !state.camTarget && state.cam.pitch >= 1.48;
   }
 
   function syncLayerButtons() {
     document.querySelectorAll("#layer-group .layer-btn").forEach((b) => {
       const k = b.dataset.layer;
       if (k in state.layers) {
-        b.classList.toggle("active", Boolean(state.layers[k]));
+        const active = Boolean(state.layers[k]);
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
       }
     });
   }
@@ -512,9 +814,6 @@
   }
 
   // ---------- Distinct 3D vs 2D Marker Shapes ----------
-  // 3D Mode: Dark Red Pyramid (YOU), Shaded 3D Cubes (Wi-Fi / Mesh), Glowing 3D Orbs (Targets)
-  // 2D Mode: Dark Red Triangle (YOU), Flat Squares (Wi-Fi / Mesh), Flat Circles (Targets)
-
   const CUBE_PALETTES = {
     primary: { top: "rgba(56, 189, 248, 0.94)", front: "rgba(14, 165, 233, 0.92)", side: "rgba(2, 132, 199, 0.92)", back: "rgba(3, 105, 161, 0.9)", stroke: "#e0f2fe", glow: "rgba(56, 189, 248, 0.7)" },
     above:   { top: "rgba(192, 132, 252, 0.94)", front: "rgba(168, 85, 247, 0.92)", side: "rgba(147, 51, 234, 0.92)", back: "rgba(107, 33, 168, 0.9)", stroke: "#f3e8ff", glow: "rgba(168, 85, 247, 0.55)" },
@@ -580,14 +879,14 @@
 
   function draw3DCube(ctx, cam, wx, wy, wz, halfM, pal, isPrimary) {
     const v = [
-      cam.project(wx - halfM, wy - halfM, wz - halfM), // 0: bnw
-      cam.project(wx + halfM, wy - halfM, wz - halfM), // 1: bne
-      cam.project(wx + halfM, wy + halfM, wz - halfM), // 2: bse
-      cam.project(wx - halfM, wy + halfM, wz - halfM), // 3: bsw
-      cam.project(wx - halfM, wy - halfM, wz + halfM), // 4: tnw
-      cam.project(wx + halfM, wy - halfM, wz + halfM), // 5: tne
-      cam.project(wx + halfM, wy + halfM, wz + halfM), // 6: tse
-      cam.project(wx - halfM, wy + halfM, wz + halfM), // 7: tsw
+      cam.project(wx - halfM, wy - halfM, wz - halfM),
+      cam.project(wx + halfM, wy - halfM, wz - halfM),
+      cam.project(wx + halfM, wy + halfM, wz - halfM),
+      cam.project(wx - halfM, wy + halfM, wz - halfM),
+      cam.project(wx - halfM, wy - halfM, wz + halfM),
+      cam.project(wx + halfM, wy - halfM, wz + halfM),
+      cam.project(wx + halfM, wy + halfM, wz + halfM),
+      cam.project(wx - halfM, wy + halfM, wz + halfM),
     ];
     const quad = (a, b, c, d, fill) => ({
       pts: [v[a], v[b], v[c], v[d]],
@@ -595,12 +894,12 @@
       depth: (v[a].depth + v[b].depth + v[c].depth + v[d].depth) * 0.25,
     });
     const faces = [
-      quad(0, 1, 2, 3, pal.back),  // bottom
-      quad(0, 1, 5, 4, pal.back),  // north
-      quad(3, 0, 4, 7, pal.side),  // west
-      quad(1, 2, 6, 5, pal.side),  // east
-      quad(2, 3, 7, 6, pal.front), // south
-      quad(4, 5, 6, 7, pal.top),   // top
+      quad(0, 1, 2, 3, pal.back),
+      quad(0, 1, 5, 4, pal.back),
+      quad(3, 0, 4, 7, pal.side),
+      quad(1, 2, 6, 5, pal.side),
+      quad(2, 3, 7, 6, pal.front),
+      quad(4, 5, 6, 7, pal.top),
     ];
     faces.sort((a, b) => b.depth - a.depth);
 
@@ -642,11 +941,11 @@
   }
 
   const TARGET_PALETTES = [
-    { highlight: "#fdf2f8", mid: "#f472b6", core: "#ec4899", deep: "#831843", rgb: "236, 72, 153", badge: "#fbcfe8" }, // Hot Pink
-    { highlight: "#f7fee7", mid: "#a3e635", core: "#84cc16", deep: "#365314", rgb: "163, 230, 53", badge: "#d9f99d" }, // Electric Lime
-    { highlight: "#fff7ed", mid: "#fdba74", core: "#fb923c", deep: "#7c2d12", rgb: "251, 146, 60", badge: "#fed7aa" }, // Coral Orange
-    { highlight: "#f0fdfa", mid: "#5eead4", core: "#2dd4bf", deep: "#134e4a", rgb: "45, 212, 191", badge: "#99f6e4" }, // Bright Mint
-    { highlight: "#fefce8", mid: "#fde047", core: "#facc15", deep: "#713f12", rgb: "250, 204, 21", badge: "#fef08a" }, // Vivid Gold
+    { highlight: "#fdf2f8", mid: "#f472b6", core: "#ec4899", deep: "#831843", rgb: "236, 72, 153", badge: "#fbcfe8" },
+    { highlight: "#f7fee7", mid: "#a3e635", core: "#84cc16", deep: "#365314", rgb: "163, 230, 53", badge: "#d9f99d" },
+    { highlight: "#fff7ed", mid: "#fdba74", core: "#fb923c", deep: "#7c2d12", rgb: "251, 146, 60", badge: "#fed7aa" },
+    { highlight: "#f0fdfa", mid: "#5eead4", core: "#2dd4bf", deep: "#134e4a", rgb: "45, 212, 191", badge: "#99f6e4" },
+    { highlight: "#fefce8", mid: "#fde047", core: "#facc15", deep: "#713f12", rgb: "250, 204, 21", badge: "#fef08a" },
   ];
 
   function getTargetPalette(target, fallbackIdx) {
@@ -657,7 +956,6 @@
 
   function draw3DOrb(ctx, sx, sy, radius, pal) {
     ctx.save();
-    // Outer volumetric glow aura
     const aura = ctx.createRadialGradient(sx, sy, radius * 0.4, sx, sy, radius * 2.15);
     aura.addColorStop(0, `rgba(${pal.rgb}, 0.42)`);
     aura.addColorStop(1, `rgba(${pal.rgb}, 0)`);
@@ -666,7 +964,6 @@
     ctx.fillStyle = aura;
     ctx.fill();
 
-    // 3D shaded sphere body with top-left specular highlight
     const grad = ctx.createRadialGradient(
       sx - radius * 0.34,
       sy - radius * 0.36,
@@ -687,7 +984,6 @@
     ctx.lineWidth = 1.25;
     ctx.stroke();
 
-    // Subtle 3D equatorial meridian arc
     ctx.beginPath();
     ctx.ellipse(sx, sy, radius * 0.9, radius * 0.3, -0.25, 0, Math.PI);
     ctx.strokeStyle = "rgba(255, 255, 255, 0.48)";
@@ -716,7 +1012,7 @@
     ctx.restore();
   }
 
-  // ---------- Main 3D Scene Renderer ----------
+  // ---------- Main 2D/3D Scene Renderer ----------
   function render3DScene() {
     const fp = state.floorplan;
     const snap = state.telemetry;
@@ -724,6 +1020,8 @@
 
     const dpr = window.devicePixelRatio || 1;
     const rect = floorCanvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+
     const targetW = Math.floor(rect.width * dpr);
     const targetH = Math.floor(rect.height * dpr);
     if (floorCanvas.width !== targetW || floorCanvas.height !== targetH) {
@@ -740,11 +1038,11 @@
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, rect.width, rect.height);
 
-    // 1. BELOW Stratum (-3.0m Lower Floor Wireframe + Heatmap, 3D mode only)
+    // 1. BELOW Stratum (-3.0m Lower Floor, 3D mode only)
     if (!mode2d && state.layers.below && snap?.below_grid?.values) {
       drawTopographyStratum(ctx, cam, fp, snap.below_grid, {
         baseZ: -3.0,
-        label: "BELOW (-3.0m) | LOWER FLOOR RF SCAN",
+        label: "BELOW (-3.0m) | LOWER FLOOR",
         labelColor: "#fbbf24",
         sampleValue: (c, r, cols) => snap.below_grid.values[r * cols + c] || 0,
         avgVal: (a, b, c, d) => (a + b + c + d) * 0.25,
@@ -755,12 +1053,12 @@
       });
     }
 
-    // 2. CURRENT ROOM Stratum (0.0m Floor Wireframe Terrain + Signal/Motion Heatmap; flat in 2D mode)
+    // 2. CURRENT ROOM Stratum (0.0m Floor Heatmap & Terrain; flat in 2D mode)
     if (state.layers.room && snap?.motion_grid?.values && snap?.coverage_grid?.values) {
       drawTopographyStratum(ctx, cam, fp, snap.motion_grid, {
         baseZ: 0.0,
         label: mode2d
-          ? `2D ROOM MAP | ${fp.width_m.toFixed(0)}m x ${fp.height_m.toFixed(0)}m`
+          ? `2D MOVEMENT MAP | ${fp.width_m.toFixed(0)}m x ${fp.height_m.toFixed(0)}m`
           : `CURRENT ROOM (0.0m) | ${fp.width_m.toFixed(0)}m x ${fp.height_m.toFixed(0)}m`,
         labelColor: "#38bdf8",
         sampleValue: (c, r, cols) => {
@@ -774,27 +1072,34 @@
           sigNorm: (a.sigNorm + b.sigNorm + c.sigNorm + d.sigNorm) * 0.25,
           mot: (a.mot + b.mot + c.mot + d.mot) * 0.25,
         }),
-        heightFn: (v) => {
-          if (mode2d) return 0;
-          if (state.reliefMode === "motion") return v.mot * 2.25;
-          if (state.reliefMode === "signal") return v.sigNorm * 1.45;
-          return v.sigNorm * 0.85 + v.mot * 1.85;
-        },
-        fillFn: (v) => roomHeatFill(v.sigNorm, v.mot, 0.34),
+        heightFn: (v) => (mode2d ? 0 : v.sigNorm * 0.85 + v.mot * 1.85),
+        fillFn: (v) => roomHeatFill(v.sigNorm, v.mot, mode2d ? 0.30 : 0.34),
         wireFn: (v) => {
-          if (v.mot > 0.22 && state.reliefMode !== "signal") {
+          if (v.mot > 0.22) {
             return `rgba(251, 113, 133, ${(0.35 + v.mot * 0.6).toFixed(2)})`;
           }
-          return `rgba(56, 189, 248, ${(0.18 + v.sigNorm * 0.45).toFixed(2)})`;
+          return mode2d
+            ? `rgba(56, 189, 248, ${(0.08 + v.sigNorm * 0.16).toFixed(2)})`
+            : `rgba(56, 189, 248, ${(0.18 + v.sigNorm * 0.42).toFixed(2)})`;
         },
-        wireWidth: 0.85,
+        wireWidth: mode2d ? 0.65 : 0.85,
       });
     }
 
-    // 3. Single-Room Architectural Wireframe Box (2D perimeter when in 2D mode)
+    // 3. Room Perimeter Wireframe & Static Floorplan Walls
     drawRoomWireframeBox(ctx, cam, fp, mode2d);
 
-    // 4. Animated Volumetric Z-Scan Sweep Slice (3D mode only)
+    // 4. Movement-Inferred Walls (2D blueprint strokes or 3D translucent z=0..2.8m planes)
+    const inferredWalls = Array.isArray(snap?.inferred_walls) ? snap.inferred_walls : [];
+    if (state.layers.walls && inferredWalls.length > 0) {
+      if (mode2d) {
+        drawInferredWalls2D(ctx, cam, inferredWalls);
+      } else {
+        drawInferredWalls3D(ctx, cam, inferredWalls);
+      }
+    }
+
+    // 5. Animated Volumetric Z-Scan Sweep Slice (3D mode only)
     if (!mode2d && state.layers.sweep) {
       const minZ = state.layers.below ? -3.0 : 0.0;
       const maxZ = state.layers.above ? 3.6 : 3.2;
@@ -812,20 +1117,19 @@
       ctx.lineTo(s2.x, s2.y);
       ctx.lineTo(s3.x, s3.y);
       ctx.closePath();
-      ctx.fillStyle = "rgba(6, 182, 212, 0.045)";
+      ctx.fillStyle = "rgba(6, 182, 212, 0.04)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(103, 232, 249, 0.48)";
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = "rgba(103, 232, 249, 0.44)";
+      ctx.lineWidth = 1.1;
       ctx.stroke();
       ctx.restore();
     }
 
-    // 5. 3D RF Mesh Links (Sensing Beams & Backhaul Topology)
+    // 6. RF Mesh Sensing Links
     if (state.layers.links && snap?.links) {
       for (const lk of snap.links) {
         const z1 = lk.z1 ?? 1.6;
         const z2 = lk.z2 ?? 1.1;
-        // Skip links connected exclusively to hidden vertical strata
         if (!state.layers.above && (z1 > 3.2 || z2 > 3.2)) continue;
         if (!state.layers.below && (z1 < -0.5 || z2 < -0.5)) continue;
 
@@ -840,28 +1144,28 @@
 
         if (lk.kind === "backhaul") {
           ctx.setLineDash([4, 4]);
-          ctx.strokeStyle = "rgba(168, 85, 247, 0.34)";
-          ctx.lineWidth = 1.15;
+          ctx.strokeStyle = "rgba(168, 85, 247, 0.3)";
+          ctx.lineWidth = 1.1;
         } else if (m > 0.32) {
           ctx.strokeStyle = `rgba(244, 63, 94, ${(0.5 + m * 0.48).toFixed(2)})`;
-          ctx.lineWidth = 2.4;
+          ctx.lineWidth = 2.3;
         } else if (m > 0.15) {
           ctx.strokeStyle = `rgba(245, 158, 11, ${(0.38 + m * 0.42).toFixed(2)})`;
-          ctx.lineWidth = 1.7;
+          ctx.lineWidth = 1.65;
         } else {
-          ctx.strokeStyle = "rgba(6, 182, 212, 0.32)";
-          ctx.lineWidth = 1.1;
+          ctx.strokeStyle = "rgba(6, 182, 212, 0.28)";
+          ctx.lineWidth = 1.05;
         }
         ctx.stroke();
         ctx.restore();
       }
     }
 
-    // 6. ABOVE Stratum (+3.6m Upper Floor Wireframe + Heatmap, 3D mode only)
+    // 7. ABOVE Stratum (+3.6m Upper Floor, 3D mode only)
     if (!mode2d && state.layers.above && snap?.above_grid?.values) {
       drawTopographyStratum(ctx, cam, fp, snap.above_grid, {
         baseZ: 3.6,
-        label: "ABOVE (+3.4m) | UPPER FLOOR RF SCAN",
+        label: "ABOVE (+3.4m) | UPPER FLOOR",
         labelColor: "#c084fc",
         sampleValue: (c, r, cols) => snap.above_grid.values[r * cols + c] || 0,
         avgVal: (a, b, c, d) => (a + b + c + d) * 0.25,
@@ -872,26 +1176,10 @@
       });
     }
 
-    // 7. Survey Fingerprints on Room Floor
-    for (const pt of fp.fingerprints || []) {
-      const s = cam.project(pt.x, pt.y, 0.08);
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, 4.8, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(232, 121, 249, 0.9)";
-      ctx.fill();
-      ctx.strokeStyle = "#fdf4ff";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-      ctx.font = "10px ui-monospace, monospace";
-      ctx.fillStyle = "#f5d0fe";
-      ctx.fillText(`${pt.mean_rssi.toFixed(0)}dBm`, s.x + 7, s.y + 3);
-    }
-
-    // 8. Center Computer Marker ("YOU" = Dark Red Triangle) + Approx Range Ring + Direct Vector to Connected Wi-Fi
+    // 8. YOU Marker (Dark Red Triangle in 2D, Pyramid in 3D) + Router Vector
     const primaryMesh = (snap?.mesh_nodes || []).find((n) => n.is_primary) || (snap?.mesh_nodes || [])[0] || null;
     const youAnchor = getYouAnchor();
 
-    // Draw approximate distance range circle on floor plane around YOU when connected Wi-Fi is known
     if (primaryMesh && state.layers.room) {
       const ringR = Math.max(0.8, Math.min(Math.min(fp.width_m, fp.height_m) * 0.46, primaryMesh.est_distance_m));
       ctx.save();
@@ -904,13 +1192,12 @@
         else ctx.lineTo(rp.x, rp.y);
       }
       ctx.setLineDash([5, 4]);
-      ctx.strokeStyle = "rgba(220, 38, 38, 0.5)";
-      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = "rgba(220, 38, 38, 0.42)";
+      ctx.lineWidth = 1.2;
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.restore();
 
-      // Highlighted YOU <-> Connected Wi-Fi Range Vector Line
       const youPos = cam.project(youAnchor.x, youAnchor.y, mode2d ? 0 : 1.1);
       const apPos = cam.project(primaryMesh.x, primaryMesh.y, mode2d ? 0 : primaryMesh.z);
       ctx.save();
@@ -918,9 +1205,9 @@
       ctx.moveTo(youPos.x, youPos.y);
       ctx.lineTo(apPos.x, apPos.y);
       ctx.strokeStyle = "#ef4444";
-      ctx.lineWidth = 2.6;
-      ctx.shadowColor = "rgba(220, 38, 38, 0.7)";
-      ctx.shadowBlur = 9;
+      ctx.lineWidth = 2.4;
+      ctx.shadowColor = "rgba(220, 38, 38, 0.65)";
+      ctx.shadowBlur = 8;
       ctx.stroke();
       ctx.shadowBlur = 0;
       ctx.restore();
@@ -945,16 +1232,15 @@
       }
 
       if (isYou) {
-        // Dark red pulsing floor locator rings + dark red triangle for YOU
-        const pulse = 6 + 3.8 * (0.5 + 0.5 * Math.sin(state.sweepPhase * 2.2));
+        const pulse = 6 + 3.5 * (0.5 + 0.5 * Math.sin(state.sweepPhase * 2.2));
         ctx.beginPath();
         ctx.arc(foot.x, foot.y, pulse, 0, Math.PI * 2);
-        ctx.strokeStyle = "rgba(220, 38, 38, 0.6)";
-        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = "rgba(220, 38, 38, 0.55)";
+        ctx.lineWidth = 1.3;
         ctx.stroke();
 
         ctx.beginPath();
-        ctx.arc(foot.x, foot.y, 3.8, 0, Math.PI * 2);
+        ctx.arc(foot.x, foot.y, 3.6, 0, Math.PI * 2);
         ctx.fillStyle = "#991b1b";
         ctx.fill();
 
@@ -964,18 +1250,17 @@
           drawDarkRedPyramid3D(ctx, cam, a.x, a.y, az, 0.34, 0.72);
         }
       } else {
-        // Manually pinned Wi-Fi APs: 3D cube in 3D mode, square in 2D mode
         if (mode2d) {
           draw2DWifiSquare(ctx, pos.x, pos.y, 11, "rgba(14, 165, 233, 0.88)", "#e0f2fe", false);
         } else {
           draw3DCube(ctx, cam, a.x, a.y, az, 0.21, CUBE_PALETTES.primary, false);
         }
-        drawBadge(ctx, pos.x + 12, pos.y - 4, a.label || "AP", "#7dd3fc");
+        drawBadge(ctx, pos.x + 12, pos.y - 4, a.label || "AP", "#7dd3fc", rect.width);
       }
       ctx.restore();
     }
 
-    // 9. Auto-Mapped 3D Mesh Wi-Fi Nodes (Squares with Approx Location from YOU)
+    // 9. Static Auto-Mapped Mesh Wi-Fi Nodes (Squares in 2D, Shaded Cubes in 3D)
     if (snap?.mesh_nodes) {
       const sortedNodes = [...snap.mesh_nodes].sort(
         (a, b) => cam.project(b.x, b.y, b.z).depth - cam.project(a.x, a.y, a.z).depth
@@ -992,7 +1277,6 @@
 
         ctx.save();
         if (!mode2d) {
-          // Elevation plumb line connecting node to room floor plane (0m)
           ctx.beginPath();
           ctx.moveTo(foot.x, foot.y);
           ctx.lineTo(pos.x, pos.y);
@@ -1008,11 +1292,10 @@
           ctx.stroke();
           ctx.setLineDash([]);
 
-          // Floor shadow footprint square
           ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
           ctx.fillRect(foot.x - 2.5, foot.y - 2.5, 5, 5);
         }
-        // Pulsing beacon ring when identifying Router with Mesh OFF
+
         if (mn.is_primary && !state.autoMesh) {
           const rPulse = (mode2d ? 11 : 7) + 4 * (0.5 + 0.5 * Math.sin(state.sweepPhase * 2.0));
           ctx.beginPath();
@@ -1062,15 +1345,15 @@
           : mn.layer === "below"
           ? "#fcd34d"
           : "#67e8f9";
-        drawBadge(ctx, pos.x + 11, pos.y - 2, tag, textCol);
+        drawBadge(ctx, pos.x + 11, pos.y - 2, tag, textCol, rect.width);
         ctx.restore();
       }
     }
 
-    // 9b. Foreground Callouts for YOU (Dark Red Triangle Badge) & Connected Wi-Fi / Router Range Pill
+    // 9b. Foreground Callouts for YOU & Connected Router Distance Pill
     {
       const youPos = cam.project(youAnchor.x, youAnchor.y, mode2d ? 0 : 1.1);
-      drawFramedBadge(ctx, youPos.x - 18, youPos.y - 20, "YOU", "#fee2e2", "rgba(127, 29, 29, 0.96)", "#f87171", true);
+      drawFramedBadge(ctx, youPos.x, youPos.y - 22, "YOU", "#fee2e2", "rgba(127, 29, 29, 0.96)", "#f87171", true);
       if (primaryMesh) {
         const apPos = cam.project(primaryMesh.x, primaryMesh.y, mode2d ? 0 : primaryMesh.z);
         const loc = describeMeshLocation(primaryMesh, youAnchor);
@@ -1078,11 +1361,20 @@
         const my = (youPos.y + apPos.y) * 0.5 + 22;
         const wifiShort = (primaryMesh.ssid || "Wi-Fi").length > 14 ? primaryMesh.ssid.slice(0, 13) + ".." : (primaryMesh.ssid || "Wi-Fi");
         const destLabel = !state.autoMesh ? `Router (${wifiShort})` : wifiShort;
-        drawFramedBadge(ctx, mx, my, `~${primaryMesh.est_distance_m.toFixed(1)}m ${loc.dir} -> ${destLabel}`, "#fee2e2", "rgba(127, 29, 29, 0.95)", "#fca5a5", true);
+        drawFramedBadge(
+          ctx,
+          mx,
+          my,
+          `~${primaryMesh.est_distance_m.toFixed(1)}m ${loc.dir} -> ${destLabel}`,
+          "#fee2e2",
+          "rgba(127, 29, 29, 0.94)",
+          "#fca5a5",
+          true
+        );
       }
     }
 
-    // 10. 3D/2D Tracked Movement Targets (Distinct Per-Target Colors + 10-Minute Dotted Movement Trails)
+    // 10. Tracked Movement Targets (Circles in 2D, Orbs in 3D + 10-Minute Dotted Trails)
     if (snap?.targets) {
       const nowMs = Date.parse(snap.timestamp) || Date.now();
       snap.targets.forEach((tg, tgIdx) => {
@@ -1091,7 +1383,6 @@
         const tz = mode2d ? 0 : (tg.z ?? 1.2);
         const trailZ = mode2d ? 0 : tz * 0.65;
 
-        // Dotted movement trail retained for 10 minutes before disappearing
         let latestPt = null;
         if (tg.trail && tg.trail.length > 1) {
           ctx.save();
@@ -1121,7 +1412,6 @@
         }
 
         if (!isActive) {
-          // Departed target: keep its 10-minute dotted trail and show a subtle faded last-seen ring
           const endPt = latestPt || (tg.trail && tg.trail.length > 0 ? tg.trail[tg.trail.length - 1] : null);
           if (endPt) {
             const ageMs = endPt.ts > 0 ? Math.max(0, nowMs - endPt.ts) : 0;
@@ -1141,7 +1431,7 @@
               ctx.lineWidth = 1.6;
               ctx.stroke();
               ctx.globalAlpha = Math.max(0.45, fade);
-              drawBadge(ctx, ep.x + 8, ep.y + 3, `${tg.label} (${remTag})`, pal.badge);
+              drawBadge(ctx, ep.x + 8, ep.y + 3, `${tg.label} (${remTag})`, pal.badge, rect.width);
               ctx.restore();
             }
           }
@@ -1151,7 +1441,6 @@
         const p = cam.project(tg.x, tg.y, tz);
         const foot = cam.project(tg.x, tg.y, 0);
 
-        // Dotted heading projection arrow when target is moving
         if (tg.speed_mps > 0.12) {
           const lead = cam.project(tg.x + tg.vx * 0.75, tg.y + tg.vy * 0.75, tz);
           ctx.save();
@@ -1179,41 +1468,35 @@
           ctx.setLineDash([]);
         }
 
-        // 3D Mode: glowing 3D orb; 2D Mode: flat circle (each in its unique target color)
         if (mode2d) {
           draw2DTargetCircle(ctx, p.x, p.y, 7, pal);
         } else {
           draw3DOrb(ctx, p.x, p.y, 9.5, pal);
         }
 
-        drawBadge(ctx, p.x + 13, p.y + 3, `${tg.label} [${(tg.layer || "room").toUpperCase()}]`, pal.badge);
+        const labelText = mode2d
+          ? tg.label
+          : `${tg.label} [${(tg.layer || "room").toUpperCase()}]`;
+        drawBadge(ctx, p.x + 12, p.y + 3, labelText, pal.badge, rect.width);
         ctx.restore();
       });
-    }
-
-    // 11. Hover Floor Reticle (when picking Survey / Pin AP)
-    if (state.hoverWorld && state.tool !== "orbit") {
-      const hp = cam.project(state.hoverWorld.x, state.hoverWorld.y, 0.05);
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(hp.x, hp.y, 8, 0, Math.PI * 2);
-      ctx.strokeStyle = "#67e8f9";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.restore();
     }
 
     ctx.restore();
   }
 
-  function drawBadge(ctx, x, y, text, color) {
+  function drawBadge(ctx, x, y, text, color, maxCanvasW) {
     ctx.save();
     ctx.font = "600 10px ui-monospace, monospace";
     const w = ctx.measureText(text).width + 8;
-    ctx.fillStyle = "rgba(6, 10, 18, 0.78)";
-    ctx.fillRect(x - 3, y - 10, w, 14);
+    let bx = x - 3;
+    if (maxCanvasW && bx + w > maxCanvasW - 8) {
+      bx = Math.max(8, maxCanvasW - w - 8);
+    }
+    ctx.fillStyle = "rgba(6, 10, 18, 0.8)";
+    ctx.fillRect(bx, y - 10, w, 14);
     ctx.fillStyle = color;
-    ctx.fillText(text, x + 1, y);
+    ctx.fillText(text, bx + 4, y);
     ctx.restore();
   }
 
@@ -1222,8 +1505,17 @@
     ctx.font = "700 11px ui-monospace, monospace";
     const w = ctx.measureText(text).width + 12;
     const h = 18;
-    const bx = centered ? x - w / 2 : x;
-    const by = y - h / 2;
+    const dpr = window.devicePixelRatio || 1;
+    const maxW = (ctx.canvas.width || 0) / dpr;
+    const maxH = (ctx.canvas.height || 0) / dpr;
+    let bx = centered ? x - w / 2 : x;
+    let by = y - h / 2;
+    if (maxW > 0) {
+      bx = Math.max(8, Math.min(maxW - w - 8, bx));
+    }
+    if (maxH > 0) {
+      by = Math.max(46, Math.min(maxH - h - 8, by));
+    }
     ctx.fillStyle = bgColor;
     ctx.strokeStyle = borderColor;
     ctx.lineWidth = 1.2;
@@ -1238,24 +1530,49 @@
     ctx.restore();
   }
 
-  // ---------- 60 FPS Animation Loop for Smooth 3D Z-Scan Sweep ----------
+  // ---------- Smooth Animation Loop (Camera Transitions + Subtle Pulse + 3D Z-Scan) ----------
   function animLoop() {
-    if (state.layers.sweep) {
-      state.sweepPhase += 0.025;
-      if (state.floorplan) {
-        render3DScene();
+    state.frameTick += 1;
+    let needsRender = false;
+
+    if (state.camTarget) {
+      const k = 0.3;
+      const dy = state.camTarget.yaw - state.cam.yaw;
+      const dp = state.camTarget.pitch - state.cam.pitch;
+      const dz = state.camTarget.zoom - state.cam.zoom;
+      if (Math.abs(dy) < 0.004 && Math.abs(dp) < 0.004 && Math.abs(dz) < 0.004) {
+        state.cam.yaw = state.camTarget.yaw;
+        state.cam.pitch = state.camTarget.pitch;
+        state.cam.zoom = state.camTarget.zoom;
+        state.camTarget = null;
+      } else {
+        state.cam.yaw += dy * k;
+        state.cam.pitch += dp * k;
+        state.cam.zoom += dz * k;
       }
+      needsRender = true;
+    }
+
+    if (state.layers.sweep && state.frameTick % 2 === 0) {
+      state.sweepPhase += 0.045;
+      needsRender = true;
+    }
+
+    if (needsRender && state.floorplan) {
+      render3DScene();
     }
     requestAnimationFrame(animLoop);
   }
   requestAnimationFrame(animLoop);
 
-  // ---------- Waveform & CSI Mini Charts ----------
+  // ---------- Live Motion Waveform & Optional CSI Chart ----------
   function renderWaveform() {
     const snap = state.telemetry;
     if (!snap?.history) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = waveCanvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+
     const w = Math.floor(rect.width * dpr);
     const h = Math.floor(rect.height * dpr);
     if (waveCanvas.width !== w || waveCanvas.height !== h) {
@@ -1270,7 +1587,7 @@
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, cw, ch);
 
-    ctx.strokeStyle = "rgba(148,163,184,0.1)";
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.1)";
     ctx.lineWidth = 1;
     for (let i = 1; i <= 3; i++) {
       const y = (ch / 4) * i;
@@ -1281,14 +1598,19 @@
     }
 
     const thresh = state.floorplan?.calibration?.motion_threshold || 0.26;
-    const ty = ch - thresh * (ch - 14) - 7;
+    const ty = ch - thresh * (ch - 16) - 8;
     ctx.save();
     ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = "rgba(245, 158, 11, 0.65)";
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.72)";
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.moveTo(0, ty);
     ctx.lineTo(cw, ty);
     ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = "600 9.5px ui-monospace, monospace";
+    ctx.fillStyle = "rgba(251, 191, 36, 0.9)";
+    ctx.fillText(`Thresh ${thresh.toFixed(2)}`, 6, Math.max(11, ty - 4));
     ctx.restore();
 
     const pts = snap.history;
@@ -1297,36 +1619,36 @@
       ctx.beginPath();
       ctx.moveTo(0, ch);
       for (let i = 0; i < pts.length; i++) {
-        ctx.lineTo(i * step, ch - pts[i].motion * (ch - 14) - 7);
+        ctx.lineTo(i * step, ch - pts[i].motion * (ch - 16) - 8);
       }
       ctx.lineTo(cw, ch);
       ctx.closePath();
       const grad = ctx.createLinearGradient(0, 0, 0, ch);
-      grad.addColorStop(0, "rgba(244, 63, 94, 0.42)");
-      grad.addColorStop(1, "rgba(6, 182, 212, 0.04)");
+      grad.addColorStop(0, "rgba(244, 63, 94, 0.44)");
+      grad.addColorStop(1, "rgba(6, 182, 212, 0.03)");
       ctx.fillStyle = grad;
       ctx.fill();
 
       ctx.beginPath();
       for (let i = 0; i < pts.length; i++) {
         const x = i * step;
-        const y = ch - pts[i].motion * (ch - 14) - 7;
+        const y = ch - pts[i].motion * (ch - 16) - 8;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
       ctx.strokeStyle = "#f43f5e";
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.9;
       ctx.stroke();
 
       ctx.beginPath();
       for (let i = 0; i < pts.length; i++) {
         const x = i * step;
-        const y = ch - pts[i].csi * (ch - 14) - 7;
+        const y = ch - pts[i].csi * (ch - 16) - 8;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
       ctx.strokeStyle = "#06b6d4";
-      ctx.lineWidth = 1.2;
+      ctx.lineWidth = 1.15;
       ctx.stroke();
 
       el.chartRssiVal.textContent = `${pts[pts.length - 1].rssi.toFixed(1)} dBm`;
@@ -1335,10 +1657,12 @@
   }
 
   function renderCSISpectrum() {
-    if (!UDP_CSI_UI_ENABLED) return;
+    if (!UDP_CSI_UI_ENABLED || !csiCanvas || !csiCtx) return;
     const bins = state.telemetry?.csi_spectrum || [];
     const dpr = window.devicePixelRatio || 1;
     const rect = csiCanvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+
     const w = Math.floor(rect.width * dpr);
     const h = Math.floor(rect.height * dpr);
     if (csiCanvas.width !== w || csiCanvas.height !== h) {
@@ -1375,6 +1699,24 @@
   }
 
   // ---------- DOM Dashboard Updates ----------
+  function wifiGenBadgeClass(gen) {
+    const g = String(gen || "");
+    if (g.includes("7")) return "gen-7";
+    if (g.includes("6")) return "gen-6";
+    if (g.includes("4")) return "gen-4";
+    return "";
+  }
+
+  function syncMeshToggleUI() {
+    el.btnMeshToggle.classList.toggle("active", state.autoMesh);
+    el.btnMeshToggle.textContent = state.autoMesh ? "AUTO: ON" : "AUTO: OFF";
+    if (el.meshToggleDesc) {
+      el.meshToggleDesc.textContent = state.autoMesh
+        ? "Auto-mapping nearby mesh APs"
+        : "Showing connected router only";
+    }
+  }
+
   function updateDashboardDOM() {
     const snap = state.telemetry;
     if (!snap) return;
@@ -1385,36 +1727,55 @@
       Date.now() > (state.meshToggleLockUntil || 0)
     ) {
       state.autoMesh = snap.auto_mesh;
-      el.btnMeshToggle.classList.toggle("active", state.autoMesh);
-      el.btnMeshToggle.textContent = state.autoMesh ? "AUTO: ON" : "AUTO: OFF";
+      syncMeshToggleUI();
     }
 
     const ms = snap.motion_state || "calm";
     el.motionPill.className = `motion-pill state-${ms}`;
     el.motionLabel.textContent = ms === "active" ? "ACTIVE MOVEMENT" : ms === "subtle" ? "SUBTLE MOTION" : "CALM";
     el.motionVal.textContent = (snap.motion_index || 0).toFixed(2);
-    el.headerRate.textContent = `${(snap.capture.sample_rate_hz || 0).toFixed(1)} Hz`;
-    if (el.headerMeshLabel) {
-      el.headerMeshLabel.textContent = state.autoMesh ? "MESH" : "ROUTER";
-    }
-    el.headerMesh.textContent = String((snap.mesh_nodes || []).length);
-    el.headerLinks.textContent = String((snap.links || []).length);
+
     const activeTargets = (snap.targets || []).filter((t) => t.active !== false);
     el.headerTargets.textContent = String(activeTargets.length);
+    el.headerRate.textContent = `${(snap.capture.sample_rate_hz || 0).toFixed(1)} Hz`;
+
+    // Inferred Walls counters & HUD badge
+    const inferredWalls = Array.isArray(snap.inferred_walls) ? snap.inferred_walls : [];
+    const solidWalls = inferredWalls.filter((w) => (w.confidence || 0) >= 0.5).length;
+    el.headerWalls.textContent = String(inferredWalls.length);
+    if (el.headerWallsChip) {
+      el.headerWallsChip.classList.toggle("has-walls", inferredWalls.length > 0);
+    }
+    if (el.wallsHud && el.wallsHudText) {
+      el.wallsHud.classList.toggle("hidden", !state.layers.walls);
+      el.wallsHud.classList.toggle("has-walls", inferredWalls.length > 0);
+      if (inferredWalls.length === 0) {
+        el.wallsHudText.textContent = "Walls: learning...";
+      } else if (solidWalls > 0) {
+        el.wallsHudText.textContent = `Walls: ${inferredWalls.length} (${solidWalls} solid)`;
+      } else {
+        el.wallsHudText.textContent = `Walls: ${inferredWalls.length} tentative`;
+      }
+    }
 
     const backendName = snap.capture.backend ? `${snap.capture.backend} | ` : "";
     const osName = snap.capture.os || "linux";
     el.osBadge.textContent = `${backendName}${osName}`;
+    if (el.captureModePill) {
+      const modeLabel = snap.capture.mode === "simulator" ? "simulator" : (snap.capture.interface || "live");
+      el.captureModePill.textContent = modeLabel;
+    }
+
     const firstWifi = snap.capture.available_ifaces?.[0];
     el.sourceIface.placeholder = firstWifi
       ? `${firstWifi} (auto Wi-Fi)`
-      : (osName === "macos" || osName === "darwin") ? "auto (Wi-Fi)" : "auto (Wi-Fi)";
-    const surveyTotal = String(snap.fingerprint_count || 0);
-    el.surveyCount.textContent = surveyTotal;
-    if (el.surveyCount2d) el.surveyCount2d.textContent = surveyTotal;
+      : "auto (Wi-Fi)";
 
     el.sourceHealth.textContent = snap.capture.status_message || "";
     el.sourceHealth.className = `status-banner ${snap.capture.healthy ? "healthy" : "unhealthy"}`;
+    if (el.settingsHealthDot) {
+      el.settingsHealthDot.className = `settings-dot ${snap.capture.healthy ? "healthy" : "unhealthy"}`;
+    }
 
     if (snap.capture.available_ifaces?.length > 0) {
       el.ifaceList.innerHTML = snap.capture.available_ifaces
@@ -1422,7 +1783,6 @@
         .join("");
     }
 
-    // Populate Base Station Wi-Fi Name input & known SSIDs datalist (don't overwrite while user types)
     if (snap.capture.known_ssids?.length > 0) {
       el.knownSsidList.innerHTML = snap.capture.known_ssids
         .map((name) => `<option value="${escapeHTML(name)}"></option>`)
@@ -1437,17 +1797,11 @@
       el.calWrap.classList.remove("hidden");
       el.calBar.style.width = `${snap.capture.calibrate_pct}%`;
       el.btnCalibrate.textContent = `Calibrating... ${snap.capture.calibrate_pct}%`;
+      el.topbarCalLabel.textContent = `${snap.capture.calibrate_pct}%`;
     } else {
       el.calWrap.classList.add("hidden");
-      el.btnCalibrate.textContent = "Calibrate Calm Baseline (3s)";
-    }
-
-    if (snap.capture.recording) {
-      el.btnRecordToggle.textContent = "Stop Recording";
-      el.btnRecordToggle.classList.add("btn-danger");
-    } else {
-      el.btnRecordToggle.textContent = "Start Recording";
-      el.btnRecordToggle.classList.remove("btn-danger");
+      el.btnCalibrate.textContent = "Calibrate Calm (3s)";
+      el.topbarCalLabel.textContent = "Calibrate";
     }
 
     const simActive = snap.simulator && snap.simulator.active;
@@ -1461,9 +1815,17 @@
       });
     }
 
-    // Live YOU (Computer) <-> Connected Wi-Fi / Router Proximity HUD + Approx Mesh / Router Locations HUD
+    // Live YOU <-> Connected Router Proximity HUD + Mesh / Router Location HUD
     const youAnchor = getYouAnchor();
     const nodes = snap.mesh_nodes || [];
+    if (el.drawerMeshCount) {
+      el.drawerMeshCount.textContent = `${nodes.length} ${nodes.length === 1 ? "node" : "nodes"}`;
+    }
+    if (el.drawerLinksTag) {
+      const linkCount = (snap.links || []).length;
+      el.drawerLinksTag.textContent = `${linkCount} ${linkCount === 1 ? "link" : "links"}`;
+    }
+
     const primary = nodes.find((n) => n.is_primary) || nodes[0];
     if (primary) {
       const pLoc = describeMeshLocation(primary, youAnchor);
@@ -1472,7 +1834,7 @@
         ? (primary.ssid || "Connected Wi-Fi")
         : `Router: ${primary.ssid || "Connected Wi-Fi"}`;
       el.proxDist.textContent = `~${primary.est_distance_m.toFixed(1)}m ${pLoc.dir}`;
-      el.proxRssi.textContent = `${primary.rssi.toFixed(1)} dBm | ${pLoc.floorLong} | Ch${primary.channel || "-"} ${primary.band}${genTag}`;
+      el.proxRssi.textContent = `${primary.rssi.toFixed(0)} dBm | Ch${primary.channel || "-"} ${primary.band}${genTag}`;
     } else {
       el.proxWifi.textContent = snap.capture.connected_ssid || "Scanning Wi-Fi...";
       el.proxDist.textContent = "-- m";
@@ -1523,9 +1885,9 @@
           <div style="color:#64748b;">Scanning for satellite mesh nodes...</div>
         `;
       } else if (satellites.length === 0) {
-        el.meshHudRows.innerHTML = `<div style="color:#64748b;">Waiting for satellite mesh nodes...</div>`;
+        el.meshHudRows.innerHTML = `<div style="color:#64748b;">Waiting for mesh nodes...</div>`;
       } else {
-        el.meshHudRows.innerHTML = satellites.map((mn, idx) => {
+        el.meshHudRows.innerHTML = satellites.slice(0, 5).map((mn, idx) => {
           const loc = describeMeshLocation(mn, youAnchor);
           const sqCol = mn.layer === "above" ? "#a855f7" : mn.layer === "below" ? "#f59e0b" : "#06b6d4";
           const label = `Mesh #${idx + 1} (Ch${mn.channel || "-"})`;
@@ -1539,7 +1901,7 @@
       }
     }
 
-    // 3D Vertical Scan Strata Cards (Above / Room / Below)
+    // Vertical Strata Cards (inside Settings Drawer)
     const layers = snap.layers || [];
     el.strataList.innerHTML = layers.map((ly) => {
       const pct = Math.min(100, Math.round((ly.motion_level || 0) * 100));
@@ -1562,7 +1924,7 @@
       `;
     }).join("");
 
-    // Auto-Mapped Mesh Wi-Fi Nodes / Primary Router List (with explicit Approx Location + Up / Room / Down override pills)
+    // Mesh Nodes List (inside Settings Drawer)
     el.meshList.innerHTML = nodes.length === 0
       ? `<div class="hint">Waiting for Wi-Fi signals to locate router...</div>`
       : nodes.map((mn) => {
@@ -1589,7 +1951,7 @@
         `;
         }).join("");
 
-    // Detected Wi-Fi Signals Table (showing Base Station Wi-Fi Name prominently when available)
+    // Detected Wi-Fi Signals Table with Wi-Fi 4-7 Badges (inside Settings Drawer)
     const sigs = snap.signals || [];
     el.signalCountTag.textContent = String(sigs.length);
     const sigSorted = [...sigs].sort((a, b) => {
@@ -1599,21 +1961,26 @@
       if (b.motion_score !== a.motion_score) return b.motion_score - a.motion_score;
       return b.filtered_rssi - a.filtered_rssi;
     });
-    el.signalTbody.innerHTML = sigSorted.slice(0, 22).map((sg) => {
+    el.signalTbody.innerHTML = sigSorted.slice(0, 26).map((sg) => {
       const mPct = Math.min(100, Math.round((sg.motion_score || 0) * 100));
       const mCol = sg.motion_score > 0.35 ? "#f43f5e" : sg.motion_score > 0.16 ? "#f59e0b" : "#10b981";
       const isRealMac = sg.bssid && !sg.bssid.startsWith("mac:") && !sg.bssid.startsWith("proc:");
       const band = sg.freq_mhz >= 5925 ? "6G" : (sg.freq_mhz >= 5000 || sg.channel > 14) ? "5G" : "2.4G";
-      const genPart = sg.wifi_gen ? ` ${sg.wifi_gen}` : "";
+      const genBadge = sg.wifi_gen
+        ? `<span class="wifi-gen-badge mono ${wifiGenBadgeClass(sg.wifi_gen)}">${escapeHTML(sg.wifi_gen)}</span>`
+        : "";
       const subText = isRealMac
-        ? `${sg.bssid.slice(0, 11)}.. | ${band}${genPart} | ~${sg.est_distance_m.toFixed(0)}m`
-        : `ch${sg.channel || "-"} ${band}${genPart} | ~${sg.est_distance_m.toFixed(0)}m`;
+        ? `${sg.bssid.slice(0, 11)}.. | ${band} ch${sg.channel || "-"} | ~${sg.est_distance_m.toFixed(0)}m`
+        : `ch${sg.channel || "-"} ${band} | ~${sg.est_distance_m.toFixed(0)}m`;
       const isConn = sg.bssid.includes(":connected") || (sg.ssid || "").toLowerCase().includes("(connected)");
       const nameStyle = isConn ? 'style="color:#38bdf8;"' : "";
       return `
         <tr>
           <td>
-            <div class="sig-name" ${nameStyle} title="${escapeHTML(sg.ssid)} (${escapeHTML(sg.bssid)})">${escapeHTML(sg.ssid || sg.bssid)}</div>
+            <div class="sig-name-row">
+              <div class="sig-name" ${nameStyle} title="${escapeHTML(sg.ssid)} (${escapeHTML(sg.bssid)})">${escapeHTML(sg.ssid || sg.bssid)}</div>
+              ${genBadge}
+            </div>
             <div class="sig-sub mono">${escapeHTML(subText)}</div>
           </td>
           <td class="mono">${sg.filtered_rssi.toFixed(1)}</td>
@@ -1625,11 +1992,14 @@
       `;
     }).join("");
 
-    // Movement Event Log
+    // Movement Activity Feed
     const evs = snap.events || [];
+    if (el.eventCountTag) {
+      el.eventCountTag.textContent = String(evs.length);
+    }
     el.eventList.innerHTML = evs.length === 0
-      ? `<div class="hint">Waiting for movement events...</div>`
-      : evs.slice(0, 12).map((ev) => {
+      ? `<div class="hint">Room is calm. Movement detections will appear here.</div>`
+      : evs.slice(0, 16).map((ev) => {
           const ts = new Date(ev.timestamp).toLocaleTimeString([], { hour12: false });
           return `
             <div class="event-item sev-${ev.severity}">
@@ -1648,19 +2018,10 @@
       .replace(/"/g, "&quot;");
   }
 
-  async function saveFloorplan() {
-    if (!state.floorplan) return;
-    try {
-      state.floorplan = await api("PUT", "/api/floorplan", state.floorplan);
-      render3DScene();
-    } catch (err) {
-      showToast(`Save error: ${err.message}`);
-    }
-  }
-
-  // ---------- Camera Presets & Tool Switching ----------
-  function setCameraPreset(preset) {
+  // ---------- Camera Presets & Smooth 2D/3D Switching ----------
+  function setCameraPreset(preset, immediate) {
     state.camPreset = preset;
+    let target;
     if (preset === "side") {
       state.last3DCamPreset = "side";
       state.auto2DFromLayers = false;
@@ -1669,7 +2030,7 @@
         state.layers.below = true;
         syncLayerButtons();
       }
-      state.cam = { yaw: -0.18, pitch: 0.19, zoom: 1.15 };
+      target = { yaw: -0.18, pitch: 0.19, zoom: 0.84 };
     } else if (preset === "iso") {
       state.last3DCamPreset = "iso";
       state.auto2DFromLayers = false;
@@ -1678,31 +2039,33 @@
         state.layers.below = true;
         syncLayerButtons();
       }
-      state.cam = { yaw: -0.62, pitch: 0.48, zoom: 1.12 };
-    } else if (preset === "top") {
-      state.cam = { yaw: 0.0, pitch: Math.PI / 2, zoom: 1.16 };
+      target = { yaw: -0.58, pitch: 0.46, zoom: 0.80 };
+    } else {
+      state.camPreset = "top";
+      state.layers.above = false;
+      state.layers.below = false;
+      state.auto2DFromLayers = true;
+      syncLayerButtons();
+      target = { yaw: 0.0, pitch: Math.PI / 2, zoom: 1.0 };
     }
-    document.querySelectorAll(".cam-btn[data-cam]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.cam === preset);
+
+    if (immediate) {
+      state.cam = { ...target };
+      state.camTarget = null;
+    } else {
+      state.camTarget = target;
+    }
+
+    document.querySelectorAll("#camera-group .cam-btn[data-cam]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.cam === state.camPreset);
     });
     render3DScene();
   }
 
-  function setTool(tool) {
-    // Survey Pt, Pin AP, and Erase modes are removed/disabled in UI; stay in orbit mode.
-    const effective = tool === "orbit" ? "orbit" : "orbit";
-    state.tool = effective;
-    document.querySelectorAll(".tool-btn").forEach((b) => {
-      b.classList.toggle("active", !b.disabled && b.dataset.tool === effective);
-    });
-    floorCanvas.classList.remove("tool-pick");
-    const orbitHint = document.getElementById("opt-orbit-hint");
-    if (orbitHint) orbitHint.classList.remove("hidden");
-  }
-
-  // ---------- 3D Canvas Pointer & Wheel Interaction ----------
+  // ---------- Canvas Pointer & Wheel Interaction ----------
   floorCanvas.addEventListener("pointerdown", (e) => {
     if (!state.floorplan) return;
+    state.camTarget = null;
     state.orbitDrag = {
       x: e.clientX,
       y: e.clientY,
@@ -1724,14 +2087,13 @@
       if (Math.hypot(dx, dy) > 3) state.orbitDrag.moved = true;
       state.cam.yaw = state.orbitDrag.yaw + dx * 0.008;
       if (!state.layers.above && !state.layers.below) {
-        // Keep flat 2D plan view while both Above and Below layers are disabled
         state.cam.pitch = Math.PI / 2;
       } else {
         state.cam.pitch = Math.max(0.05, Math.min(Math.PI / 2, state.orbitDrag.pitch + dy * 0.008));
         if (state.camPreset === "top" && state.cam.pitch < 1.38) {
           state.camPreset = "iso";
           state.last3DCamPreset = "iso";
-          document.querySelectorAll(".cam-btn[data-cam]").forEach((b) => {
+          document.querySelectorAll("#camera-group .cam-btn[data-cam]").forEach((b) => {
             b.classList.toggle("active", b.dataset.cam === "iso");
           });
         }
@@ -1744,9 +2106,15 @@
     const w = cam.unprojectFloor(e.clientX - rect.left, e.clientY - rect.top);
     state.hoverWorld = w;
 
+    const snap = state.telemetry;
+    const prevWallId = state.hoveredWall?.id || null;
+    state.hoveredWall = findHoveredWall(w, snap?.inferred_walls);
+    if ((state.hoveredWall?.id || null) !== prevWallId) {
+      render3DScene();
+    }
+
     let covStr = "--";
     let motStr = "--";
-    const snap = state.telemetry;
     if (snap?.coverage_grid?.cols > 0) {
       const c = Math.min(snap.coverage_grid.cols - 1, Math.max(0, Math.floor((w.x / state.floorplan.width_m) * snap.coverage_grid.cols)));
       const r = Math.min(snap.coverage_grid.rows - 1, Math.max(0, Math.floor((w.y / state.floorplan.height_m) * snap.coverage_grid.rows)));
@@ -1754,7 +2122,18 @@
       covStr = snap.coverage_grid.values[idx].toFixed(1);
       motStr = snap.motion_grid.values[idx].toFixed(2);
     }
-    el.cursorReadout.textContent = `${is2DMode() ? "2D" : "3D"} Floor: (${w.x.toFixed(2)}m, ${w.y.toFixed(2)}m) | Signal: ${covStr} dBm | Motion: ${motStr}`;
+
+    const wallNote = state.hoveredWall
+      ? ` | Wall [${state.hoveredWall.kind || "boundary"}] ${Math.round((state.hoveredWall.confidence || 0) * 100)}% (${state.hoveredWall.samples || 0} samples)`
+      : "";
+    el.cursorReadout.textContent = `${is2DMode() ? "2D" : "3D"} (${w.x.toFixed(1)}m, ${w.y.toFixed(1)}m) | Signal: ${covStr} dBm | Motion: ${motStr}${wallNote}`;
+  });
+
+  floorCanvas.addEventListener("pointerleave", () => {
+    if (state.hoveredWall) {
+      state.hoveredWall = null;
+      render3DScene();
+    }
   });
 
   floorCanvas.addEventListener("pointerup", async (e) => {
@@ -1763,7 +2142,7 @@
     state.orbitDrag = null;
     floorCanvas.classList.remove("dragging");
 
-    // In Simulator mode, a quick click (without drag) guides Walker A to that 3D floor spot!
+    // In Simulator mode, a quick click guides Walker A to that floor point
     if (wasClick && state.telemetry?.simulator?.active) {
       const rect = floorCanvas.getBoundingClientRect();
       const w = makeCamera(rect).unprojectFloor(e.clientX - rect.left, e.clientY - rect.top);
@@ -1776,6 +2155,7 @@
 
   floorCanvas.addEventListener("wheel", (e) => {
     e.preventDefault();
+    state.camTarget = null;
     const factor = e.deltaY > 0 ? 0.92 : 1.08;
     state.cam.zoom = Math.max(0.55, Math.min(2.2, state.cam.zoom * factor));
     render3DScene();
@@ -1783,25 +2163,20 @@
 
   // ---------- Event Bindings ----------
   document.getElementById("camera-group").addEventListener("click", (e) => {
-    const btn = e.target.closest(".cam-btn");
-    if (!btn) return;
-    if (btn.id === "btn-zoom-in") {
-      state.cam.zoom = Math.min(2.4, state.cam.zoom * 1.15);
-      render3DScene();
-      return;
-    }
-    if (btn.id === "btn-zoom-out") {
-      state.cam.zoom = Math.max(0.55, state.cam.zoom * 0.87);
-      render3DScene();
-      return;
-    }
-    if (btn.dataset.cam) setCameraPreset(btn.dataset.cam);
+    const btn = e.target.closest(".cam-btn[data-cam]");
+    if (btn) setCameraPreset(btn.dataset.cam, false);
   });
 
-  document.getElementById("tool-group").addEventListener("click", (e) => {
-    const btn = e.target.closest(".tool-btn");
-    if (!btn || btn.disabled) return;
-    setTool(btn.dataset.tool);
+  document.getElementById("btn-zoom-in").addEventListener("click", () => {
+    state.camTarget = null;
+    state.cam.zoom = Math.min(2.4, state.cam.zoom * 1.15);
+    render3DScene();
+  });
+
+  document.getElementById("btn-zoom-out").addEventListener("click", () => {
+    state.camTarget = null;
+    state.cam.zoom = Math.max(0.55, state.cam.zoom * 0.87);
+    render3DScene();
   });
 
   document.getElementById("layer-group").addEventListener("click", (e) => {
@@ -1809,49 +2184,66 @@
     if (!btn) return;
     const key = btn.dataset.layer;
     state.layers[key] = !state.layers[key];
-    btn.classList.toggle("active", state.layers[key]);
+    syncLayerButtons();
 
-    // Disabling both top (Above) and bottom (Below) layers switches cleanly into 2D mode
     if (key === "above" || key === "below") {
       if (!state.layers.above && !state.layers.below) {
         if (state.camPreset !== "top") {
           state.last3DCamPreset = state.camPreset;
         }
         state.auto2DFromLayers = true;
-        setCameraPreset("top");
-        showToast("Above & Below layers disabled - switched to 2D mode");
+        setCameraPreset("top", false);
+        showToast("Above & Below off - switched to 2D view");
         return;
       }
       if (state.layers[key] && (state.auto2DFromLayers || state.camPreset === "top")) {
         state.auto2DFromLayers = false;
-        setCameraPreset(state.last3DCamPreset || "side");
-        showToast("Vertical layer enabled - switched back to 3D mode");
+        setCameraPreset(state.last3DCamPreset || "iso", false);
+        showToast("Vertical stratum enabled - switched to 3D view");
         return;
       }
+    }
+
+    if (key === "walls") {
+      updateDashboardDOM();
+      showToast(state.layers.walls ? "Inferred walls overlay shown" : "Inferred walls overlay hidden");
     }
     render3DScene();
   });
 
-  el.reliefMode.addEventListener("change", () => {
-    state.reliefMode = el.reliefMode.value;
-    render3DScene();
+  // Settings & Signals Drawer Bindings
+  el.btnSettingsDrawer.addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
+  el.btnCloseDrawer.addEventListener("click", () => setDrawerOpen(false));
+  el.drawerBackdrop.addEventListener("click", () => setDrawerOpen(false));
+  document.querySelectorAll(".drawer-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setDrawerTab(btn.dataset.tab));
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-    if (e.key === "1") setTool("orbit");
+    if (e.key === "Escape" && state.drawerOpen) {
+      setDrawerOpen(false);
+      return;
+    }
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
+    if (e.key === "2") setCameraPreset("top", false);
+    if (e.key === "3") setCameraPreset("iso", false);
+    if (e.key === "w" || e.key === "W") {
+      state.layers.walls = !state.layers.walls;
+      syncLayerButtons();
+      updateDashboardDOM();
+      render3DScene();
+    }
   });
 
   // Mesh Auto-Map Toggle, Base Station Name, Max Nodes & Per-Node Elevation Override
   el.btnMeshToggle.addEventListener("click", async () => {
     state.autoMesh = !state.autoMesh;
     state.meshToggleLockUntil = Date.now() + 700;
-    el.btnMeshToggle.classList.toggle("active", state.autoMesh);
-    el.btnMeshToggle.textContent = state.autoMesh ? "AUTO: ON" : "AUTO: OFF";
+    syncMeshToggleUI();
     await api("POST", "/api/mesh/config", { auto_mesh: state.autoMesh });
     updateDashboardDOM();
     render3DScene();
-    showToast(state.autoMesh ? "Mesh Wi-Fi auto-mapping enabled" : "Mesh auto-mapping off - showing Router location");
+    showToast(state.autoMesh ? "Mesh auto-mapping enabled" : "Mesh auto-mapping off - showing Router location");
   });
 
   el.meshBaseSsid.addEventListener("input", () => {
@@ -1910,11 +2302,16 @@
   });
 
   el.sliderThreshold.addEventListener("input", () => {
-    el.valThreshold.textContent = Number(el.sliderThreshold.value).toFixed(2);
+    const val = parseFloat(el.sliderThreshold.value);
+    el.valThreshold.textContent = val.toFixed(2);
+    if (state.floorplan?.calibration) {
+      state.floorplan.calibration.motion_threshold = val;
+      renderWaveform();
+    }
   });
   el.sliderThreshold.addEventListener("change", async () => {
     const val = parseFloat(el.sliderThreshold.value);
-    if (state.floorplan) state.floorplan.calibration.motion_threshold = val;
+    if (state.floorplan?.calibration) state.floorplan.calibration.motion_threshold = val;
     await api("POST", "/api/source", { motion_threshold: val });
   });
 
@@ -1923,18 +2320,20 @@
   });
   el.sliderPathloss.addEventListener("change", async () => {
     const val = parseFloat(el.sliderPathloss.value);
-    if (state.floorplan) state.floorplan.calibration.path_loss_exponent = val;
+    if (state.floorplan?.calibration) state.floorplan.calibration.path_loss_exponent = val;
     await api("POST", "/api/source", { path_loss_exponent: val });
   });
 
-  el.btnCalibrate.addEventListener("click", async () => {
+  async function triggerCalibration() {
     try {
       await api("POST", "/api/calibration/baseline", { duration_sec: 3.0 });
       showToast("Calibrating calm room baseline for 3 seconds...");
     } catch (err) {
       showToast(err.message);
     }
-  });
+  }
+  el.btnCalibrate.addEventListener("click", triggerCalibration);
+  el.btnTopbarCalibrate.addEventListener("click", triggerCalibration);
 
   el.btnSimPause.addEventListener("click", async () => {
     await api("POST", "/api/simulator/control", { paused: !(state.telemetry?.simulator?.paused) });
@@ -1953,95 +2352,12 @@
     await api("POST", "/api/simulator/control", { speed_scale: parseFloat(el.sliderSimSpeed.value) });
   });
 
-  document.getElementById("preset-select").addEventListener("change", async (e) => {
-    const preset = e.target.value;
-    if (!preset) return;
-    try {
-      state.floorplan = await api("POST", "/api/floorplan/preset", { preset });
-      render3DScene();
-      showToast(`Loaded "${state.floorplan.name}"`);
-    } catch (err) {
-      showToast(err.message);
-    }
-    e.target.value = "";
-  });
-
-  document.getElementById("btn-export-fp").addEventListener("click", () => {
-    if (!state.floorplan) return;
-    const blob = new Blob([JSON.stringify(state.floorplan, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "wavemap-3d-room.json";
-    a.click();
-    URL.revokeObjectURL(url);
-  });
-
-  document.getElementById("input-import-fp").addEventListener("change", async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    try {
-      state.floorplan = await api("PUT", "/api/floorplan", JSON.parse(await file.text()));
-      render3DScene();
-      showToast(`Imported "${state.floorplan.name}"`);
-    } catch (err) {
-      showToast(`Import failed: ${err.message}`);
-    }
-    e.target.value = "";
-  });
-
-  function populateRecordings(list) {
-    if (!list || list.length === 0) {
-      el.recordingSelect.innerHTML = `<option value="">No recordings yet</option>`;
-      return;
-    }
-    el.recordingSelect.innerHTML = list
-      .map((r) => `<option value="${escapeHTML(r.name)}">${escapeHTML(r.name)} (${Math.max(1, Math.round(r.size_bytes / 1024))} KB)</option>`)
-      .join("");
-  }
-
-  el.btnRecordToggle.addEventListener("click", async () => {
-    try {
-      if (state.telemetry?.capture?.recording) {
-        const res = await api("POST", "/api/recordings/stop");
-        populateRecordings(res.recordings);
-        showToast(`Saved recording ${res.stopped}`);
-      } else {
-        const res = await api("POST", "/api/recordings/start", { label: "room3d" });
-        showToast(`Recording RF frames to ${res.name}`);
-      }
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  document.getElementById("btn-replay").addEventListener("click", async () => {
-    const name = el.recordingSelect.value;
-    if (!name) return;
-    try {
-      const res = await api("POST", "/api/recordings/replay", { name });
-      showToast(`Replaying ${name} (${res.frames} frames)`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  document.getElementById("btn-clear-survey").addEventListener("click", async () => {
-    try {
-      state.floorplan = await api("DELETE", "/api/fingerprints");
-      render3DScene();
-      showToast("Cleared all RF survey points");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  // SSE Telemetry Stream
+  // ---------- SSE Telemetry Stream ----------
   function connectSSE() {
     const es = new EventSource("/api/stream");
     es.onopen = () => {
       el.sseBadge.className = "sse-badge connected";
-      el.sseText.textContent = "Live SSE";
+      el.sseText.textContent = "Live";
     };
     es.onerror = () => {
       el.sseBadge.className = "sse-badge disconnected";
@@ -2079,11 +2395,11 @@
     applyUdpCsiUiState();
     syncLayerButtons();
     syncLegendMode();
+    syncMeshToggleUI();
     try {
       const data = await api("GET", "/api/state");
       state.floorplan = data.floorplan;
       state.telemetry = data.telemetry;
-      populateRecordings(data.recordings);
 
       if (state.telemetry?.capture?.mode && (UDP_CSI_UI_ENABLED || state.telemetry.capture.mode !== "udp_csi")) {
         el.sourceMode.value = state.telemetry.capture.mode;

@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
 
 use crate::model::{
-    Anchor, CaptureStatus, Fingerprint, Floorplan, HeatmapGrid, HistoryPoint, LayerSummary,
-    LinkState, MeshNode, MotionEvent, Point2D, RoomStatus, SignalFrame, SimulatorState,
-    TelemetrySnapshot, TrackedSignal, TrackedTarget, now_ms,
+    Anchor, CaptureStatus, Fingerprint, Floorplan, HeatmapGrid, HistoryPoint, InferredWall,
+    LayerSummary, LinkState, MeshNode, MotionEvent, Point2D, RoomStatus, SignalFrame,
+    SimulatorState, TelemetrySnapshot, TrackedSignal, TrackedTarget, now_ms,
 };
 use crate::rfmath::{
     band_from_freq_channel, band_tx_power_1m, clamp, dist, estimate_distance_m, find_room,
@@ -110,6 +110,8 @@ struct TargetState {
     id: String,
     label: String,
     tracker: Tracker2D,
+    prev_vx: f64,
+    prev_vy: f64,
     confidence: f64,
     method: String,
     trail: Vec<Point2D>,
@@ -159,6 +161,13 @@ struct MapperInner {
     obstruction_grid: HeatmapGrid,
     above_grid: HeatmapGrid,
     below_grid: HeatmapGrid,
+    walk_grid: HeatmapGrid,
+    stop_grid: HeatmapGrid,
+    rf_atten_grid: HeatmapGrid,
+    inferred_walls: Vec<InferredWall>,
+    walk_samples: usize,
+    wall_extract_ticks: u64,
+    next_wall_seq: u64,
     room_states: HashMap<String, RoomStatus>,
     history: Vec<HistoryPoint>,
     events: Vec<MotionEvent>,
@@ -201,6 +210,13 @@ impl Mapper {
             obstruction_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
             above_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
             below_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
+            walk_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
+            stop_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
+            rf_atten_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
+            inferred_walls: Vec::new(),
+            walk_samples: 0,
+            wall_extract_ticks: 0,
+            next_wall_seq: 0,
             room_states: HashMap::new(),
             history: Vec::new(),
             events: Vec::new(),
@@ -277,6 +293,7 @@ impl Mapper {
         for v in &mut inner.below_grid.values {
             *v = 0.0;
         }
+        inner.clear_wall_inference();
     }
 
     pub fn update_mesh_config(
@@ -343,6 +360,7 @@ impl Mapper {
         inner.cal_counts.clear();
         inner.cal_csi_sums.clear();
         inner.cal_csi_counts.clear();
+        inner.clear_wall_inference();
         inner.push_event("info", "System", "Baseline calibration started (keep rooms still)", 0.0);
     }
 
@@ -690,6 +708,7 @@ impl Mapper {
         inner.update_motion_grid(&links, global_motion);
         inner.update_vertical_grids();
         inner.update_targets(now, dt, &links);
+        inner.update_wall_inference(dt, &links, global_motion);
         inner.update_rooms_and_events(now);
 
         inner.history.push(HistoryPoint {
@@ -892,6 +911,7 @@ impl Mapper {
             links,
             targets,
             rooms,
+            inferred_walls: inner.inferred_walls.clone(),
             motion_grid: inner.motion_grid.clone(),
             coverage_grid: inner.coverage_grid.clone(),
             obstruction_grid: inner.obstruction_grid.clone(),
@@ -919,6 +939,10 @@ impl MapperInner {
         self.obstruction_grid = HeatmapGrid::new(cols, rows, 0.0, 1.0);
         self.above_grid = HeatmapGrid::new(cols, rows, 0.0, 1.0);
         self.below_grid = HeatmapGrid::new(cols, rows, 0.0, 1.0);
+        self.walk_grid = HeatmapGrid::new(cols, rows, 0.0, 1.0);
+        self.stop_grid = HeatmapGrid::new(cols, rows, 0.0, 1.0);
+        self.rf_atten_grid = HeatmapGrid::new(cols, rows, 0.0, 1.0);
+        self.clear_wall_inference();
     }
 
     fn rebuild_static_grids(&mut self) {
@@ -1894,6 +1918,8 @@ impl MapperInner {
             if let Some(pi) = best_idx {
                 let pk = peaks[pi];
                 used_peak[pi] = true;
+                tg.prev_vx = tg.tracker.vx;
+                tg.prev_vy = tg.tracker.vy;
                 tg.tracker.update(pk.0, pk.1, dt);
                 tg.confidence = 0.6 * tg.confidence + 0.4 * pk.2;
                 tg.method = pk.3.to_string();
@@ -1955,6 +1981,8 @@ impl MapperInner {
                 id: format!("target-{seq}"),
                 label: format!("Target {seq}"),
                 tracker: Tracker2D::new(pk.0, pk.1),
+                prev_vx: 0.0,
+                prev_vy: 0.0,
                 confidence: pk.2,
                 method: pk.3.to_string(),
                 trail: vec![Point2D { x: pk.0, y: pk.1, ts_ms: now_ms }],
@@ -2215,6 +2243,1061 @@ impl MapperInner {
         );
         self.events.truncate(40);
     }
+
+    fn clear_wall_inference(&mut self) {
+        for v in &mut self.walk_grid.values {
+            *v = 0.0;
+        }
+        for v in &mut self.stop_grid.values {
+            *v = 0.0;
+        }
+        for v in &mut self.rf_atten_grid.values {
+            *v = 0.0;
+        }
+        self.inferred_walls.clear();
+        self.walk_samples = 0;
+        self.wall_extract_ticks = 0;
+        self.next_wall_seq = 0;
+    }
+
+    fn find_signal_for_link(&self, link_key: &str) -> Option<&SignalTracker> {
+        if let Some(st) = self.signals.get(link_key) {
+            return Some(st);
+        }
+        let bssid_hint = link_key
+            .strip_prefix("mesh-sense|")
+            .or_else(|| link_key.split_once('|').map(|(_, b)| b))
+            .unwrap_or("");
+        if bssid_hint.is_empty() {
+            return None;
+        }
+        let mut best: Option<&SignalTracker> = None;
+        for st in self.signals.values() {
+            if st.bssid != bssid_hint {
+                continue;
+            }
+            match best {
+                None => best = Some(st),
+                Some(cur) => {
+                    if st.last_seen_ms > cur.last_seen_ms
+                        || (st.last_seen_ms == cur.last_seen_ms && st.key < cur.key)
+                    {
+                        best = Some(st);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn update_wall_inference(&mut self, dt: f64, links: &[LinkState], global_motion: f64) {
+        if self.calibrating {
+            return;
+        }
+        let cols = self.walk_grid.cols;
+        let rows = self.walk_grid.rows;
+        if cols == 0 || rows == 0 || self.walk_grid.values.len() != cols * rows {
+            return;
+        }
+        let width = self.floorplan.width_m;
+        let height = self.floorplan.height_m;
+        let cell_w = width / cols as f64;
+        let cell_h = height / rows as f64;
+        let thresh = self.floorplan.calibration.motion_threshold.max(0.1);
+
+        // 1. Gentle long-term decay (~7 minute constant) so recent walking shapes the room.
+        let walk_decay = (-dt / 420.0).exp();
+        for i in 0..self.walk_grid.values.len() {
+            let w = self.walk_grid.values[i] * walk_decay;
+            self.walk_grid.values[i] = if w < 0.01 { 0.0 } else { w };
+            let s = self.stop_grid.values[i] * walk_decay;
+            self.stop_grid.values[i] = if s < 0.01 { 0.0 } else { s };
+        }
+
+        // 2. Accumulate active local RTI motion peaks (not broad link streaks) into walk_grid.
+        let mut frame_motion_hits = 0usize;
+        if self.motion_grid.values.len() == cols * rows {
+            let grid_peak = self
+                .motion_grid
+                .values
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            let peak_floor = thresh.max(grid_peak * 0.78);
+            if grid_peak >= thresh {
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let idx = r * cols + c;
+                        let mv = self.motion_grid.values[idx];
+                        if mv < peak_floor {
+                            continue;
+                        }
+                        let mut is_local_peak = true;
+                        for dr in -1_isize..=1 {
+                            for dc in -1_isize..=1 {
+                                if dr == 0 && dc == 0 {
+                                    continue;
+                                }
+                                let nr = r as isize + dr;
+                                let nc = c as isize + dc;
+                                if nr >= 0 && (nr as usize) < rows && nc >= 0 && (nc as usize) < cols {
+                                    if self.motion_grid.values[nr as usize * cols + nc as usize] > mv + 0.04 {
+                                        is_local_peak = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !is_local_peak {
+                                break;
+                            }
+                        }
+                        if is_local_peak {
+                            self.walk_grid.values[idx] =
+                                clamp(self.walk_grid.values[idx] + mv * 0.22, 0.0, 1.0);
+                            frame_motion_hits = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Accumulate tracked target presence, trail traversal, and turn/boundary stops.
+        let mut moving_targets = 0usize;
+        let target_snaps: Vec<(f64, f64, f64, f64, f64, f64, f64, i32, bool, Option<(Point2D, Point2D)>)> =
+            self.targets
+                .iter()
+                .map(|tg| {
+                    let seg = if tg.trail.len() >= 2 {
+                        Some((tg.trail[tg.trail.len() - 2], tg.trail[tg.trail.len() - 1]))
+                    } else {
+                        None
+                    };
+                    (
+                        tg.tracker.x,
+                        tg.tracker.y,
+                        tg.tracker.vx,
+                        tg.tracker.vy,
+                        tg.prev_vx,
+                        tg.prev_vy,
+                        tg.confidence,
+                        tg.missed,
+                        tg.method == "rti",
+                        seg,
+                    )
+                })
+                .collect();
+
+        for (tx, ty, vx, vy, prev_vx, prev_vy, conf, missed, is_rti, last_seg) in target_snaps {
+            let cur_spd = vx.hypot(vy);
+            let prev_spd = prev_vx.hypot(prev_vy);
+
+            if missed == 1 && cur_spd >= 0.25 {
+                let dx = vx / cur_spd;
+                let dy = vy / cur_spd;
+                let ax = tx + dx * cell_w.max(0.4) * 0.85;
+                let ay = ty + dy * cell_h.max(0.4) * 0.85;
+                stamp_grid_cell(&mut self.stop_grid, width, height, ax, ay, 0.42);
+                stamp_grid_cell(&mut self.stop_grid, width, height, tx, ty, 0.22);
+                continue;
+            }
+            if missed != 0 {
+                continue;
+            }
+
+            let is_moving = is_rti || global_motion >= thresh * 0.52 || cur_spd >= 0.15;
+            if !is_moving {
+                continue;
+            }
+            moving_targets += 1;
+            let conf_w = clamp(conf, 0.35, 1.0);
+
+            let tc = (tx / cell_w).floor() as isize;
+            let tr = (ty / cell_h).floor() as isize;
+            for dr in -1_isize..=1 {
+                for dc in -1_isize..=1 {
+                    let nr = tr + dr;
+                    let nc = tc + dc;
+                    if nr >= 0 && (nr as usize) < rows && nc >= 0 && (nc as usize) < cols {
+                        let cx = (nc as f64 + 0.5) * cell_w;
+                        let cy = (nr as f64 + 0.5) * cell_h;
+                        let d = dist(cx, cy, tx, ty);
+                        if d <= 0.65 {
+                            let gain = (1.0 - d / 0.72) * 0.28 * conf_w;
+                            let idx = nr as usize * cols + nc as usize;
+                            self.walk_grid.values[idx] =
+                                clamp(self.walk_grid.values[idx] + gain, 0.0, 1.0);
+                        }
+                    }
+                }
+            }
+
+            if let Some((p1, p2)) = last_seg {
+                let seg_d = dist(p1.x, p1.y, p2.x, p2.y);
+                if (0.15..=2.5).contains(&seg_d) {
+                    let steps = (seg_d / 0.25).ceil().max(2.0) as usize;
+                    for s in 0..=steps {
+                        let t = s as f64 / steps as f64;
+                        let px = p1.x + (p2.x - p1.x) * t;
+                        let py = p1.y + (p2.y - p1.y) * t;
+                        stamp_grid_cell(&mut self.walk_grid, width, height, px, py, 0.16 * conf_w);
+                    }
+                }
+            }
+
+            if prev_spd >= 0.25 {
+                let reversed = cur_spd >= 0.18
+                    && (prev_vx * vx + prev_vy * vy) / (prev_spd * cur_spd) < 0.25;
+                let stalled = cur_spd < prev_spd * 0.48;
+                if reversed || stalled {
+                    let dx = prev_vx / prev_spd;
+                    let dy = prev_vy / prev_spd;
+                    let ax = tx + dx * cell_w.max(0.4) * 0.85;
+                    let ay = ty + dy * cell_h.max(0.4) * 0.85;
+                    stamp_grid_cell(&mut self.stop_grid, width, height, ax, ay, 0.42);
+                    stamp_grid_cell(&mut self.stop_grid, width, height, tx, ty, 0.22);
+                }
+            }
+        }
+
+        if moving_targets > 0 {
+            self.walk_samples += moving_targets;
+        } else if frame_motion_hits > 0 {
+            self.walk_samples += 1;
+        }
+
+        // 4. Static excess RF link attenuation (baseline RSSI vs band-calibrated free-space loss).
+        let default_tx = self.floorplan.calibration.default_tx_power_1m;
+        let mut frame_atten = vec![0.0_f64; cols * rows];
+        for lk in links {
+            if lk.kind == "backhaul" || (lk.z1 - lk.z2).abs() >= 1.8 {
+                continue;
+            }
+            let d = dist(lk.x1, lk.y1, lk.x2, lk.y2);
+            if d < 1.2 {
+                continue;
+            }
+            let Some(st) = self.find_signal_for_link(&lk.key) else {
+                continue;
+            };
+            let tx = band_tx_power_1m(default_tx, st.freq_mhz, st.channel);
+            let free_space = predict_rssi(tx, 2.2, d, 0.0);
+            let excess = free_space - st.baseline_rssi;
+            if excess <= 6.0 {
+                continue;
+            }
+            let intensity = clamp((excess - 6.0) / 14.0, 0.0, 1.0);
+            let step_m = cell_w.min(cell_h).max(0.2) * 0.6;
+            let steps = (d / step_m).ceil().max(6.0) as usize;
+            for s in 1..steps {
+                let t = 0.15 + 0.70 * (s as f64 / steps as f64);
+                let px = lk.x1 + (lk.x2 - lk.x1) * t;
+                let py = lk.y1 + (lk.y2 - lk.y1) * t;
+                let c = (px / cell_w).floor() as isize;
+                let r = (py / cell_h).floor() as isize;
+                if c >= 0 && (c as usize) < cols && r >= 0 && (r as usize) < rows {
+                    let idx = r as usize * cols + c as usize;
+                    if intensity > frame_atten[idx] {
+                        frame_atten[idx] = intensity;
+                    }
+                }
+            }
+        }
+        for i in 0..self.rf_atten_grid.values.len() {
+            let blended = 0.78 * self.rf_atten_grid.values[i] + 0.22 * frame_atten[i];
+            self.rf_atten_grid.values[i] = if blended < 0.015 { 0.0 } else { blended };
+        }
+
+        // 5. Require sufficient movement coverage before inferring walls (zero phantom walls when calm).
+        let walked_cells = self.walk_grid.values.iter().filter(|&&v| v >= 0.20).count();
+        if walked_cells < 6 || self.walk_samples < 10 {
+            if !self.inferred_walls.is_empty() {
+                self.inferred_walls.clear();
+            }
+            return;
+        }
+
+        // 6. Periodically extract and temporally smooth clean axis-aligned wall segments.
+        self.wall_extract_ticks += 1;
+        if !self.inferred_walls.is_empty() && self.wall_extract_ticks < 3 {
+            return;
+        }
+        self.wall_extract_ticks = 0;
+
+        self.extract_inferred_walls();
+    }
+
+    fn extract_inferred_walls(&mut self) {
+        let cols = self.walk_grid.cols;
+        let rows = self.walk_grid.rows;
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let width = self.floorplan.width_m;
+        let height = self.floorplan.height_m;
+        let cell_w = width / cols as f64;
+        let cell_h = height / rows as f64;
+
+        let mut walk_val = self.walk_grid.values.clone();
+        let mut walked: Vec<bool> = walk_val.iter().map(|&v| v >= 0.20).collect();
+
+        // Close isolated 1-cell interior holes (surrounded on >= 3 sides by walked cells)
+        // unless RF attenuation or turn/stop evidence indicates an obstacle.
+        let orig_walked = walked.clone();
+        for r in 1..rows.saturating_sub(1) {
+            for c in 1..cols.saturating_sub(1) {
+                let idx = r * cols + c;
+                if orig_walked[idx] {
+                    continue;
+                }
+                if self.rf_atten_grid.values[idx] >= 0.25 || self.stop_grid.values[idx] >= 0.25 {
+                    continue;
+                }
+                let mut n_cnt = 0usize;
+                let mut n_sum = 0.0;
+                for (nr, nc) in [(r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)] {
+                    let nidx = nr * cols + nc;
+                    if orig_walked[nidx] {
+                        n_cnt += 1;
+                        n_sum += self.walk_grid.values[nidx];
+                    }
+                }
+                if n_cnt >= 3 {
+                    walked[idx] = true;
+                    walk_val[idx] = (n_sum / n_cnt as f64) * 0.75;
+                }
+            }
+        }
+
+        let mut raw_segs: Vec<RawWallSeg> = Vec::new();
+
+        // Scan horizontal grid lines (constant y = row_line * cell_h).
+        for row_line in 0..=rows {
+            let mut edges: Vec<Option<EdgeCell>> = vec![None; cols];
+            let mut doorways: Vec<bool> = vec![false; cols];
+            for c in 0..cols {
+                let b_up = row_line > 0 && walked[(row_line - 1) * cols + c];
+                let b_dn = row_line < rows && walked[row_line * cols + c];
+                doorways[c] = b_up && b_dn;
+                edges[c] = eval_horizontal_edge(
+                    row_line,
+                    c,
+                    cols,
+                    rows,
+                    &walk_val,
+                    &walked,
+                    &self.stop_grid.values,
+                    &self.rf_atten_grid.values,
+                );
+            }
+            extract_line_segments(
+                true,
+                row_line as f64 * cell_h,
+                cell_w,
+                &edges,
+                &doorways,
+                self.walk_samples,
+                &mut raw_segs,
+            );
+        }
+
+        // Scan vertical grid lines (constant x = col_line * cell_w).
+        for col_line in 0..=cols {
+            let mut edges: Vec<Option<EdgeCell>> = vec![None; rows];
+            let mut doorways: Vec<bool> = vec![false; rows];
+            for r in 0..rows {
+                let b_left = col_line > 0 && walked[r * cols + (col_line - 1)];
+                let b_right = col_line < cols && walked[r * cols + col_line];
+                doorways[r] = b_left && b_right;
+                edges[r] = eval_vertical_edge(
+                    col_line,
+                    r,
+                    cols,
+                    rows,
+                    &walk_val,
+                    &walked,
+                    &self.stop_grid.values,
+                    &self.rf_atten_grid.values,
+                );
+            }
+            extract_line_segments(
+                false,
+                col_line as f64 * cell_w,
+                cell_h,
+                &edges,
+                &doorways,
+                self.walk_samples,
+                &mut raw_segs,
+            );
+        }
+
+        let merged = dedup_raw_walls(raw_segs, cell_w, cell_h);
+
+        // Temporally smooth candidates against previous inferred walls.
+        let prev_walls = std::mem::take(&mut self.inferred_walls);
+        let mut used_prev = vec![false; prev_walls.len()];
+        let mut next_walls: Vec<InferredWall> = Vec::new();
+
+        for cand in merged {
+            let mut best_idx: Option<usize> = None;
+            let mut best_err = f64::INFINITY;
+            for (pi, pw) in prev_walls.iter().enumerate() {
+                if used_prev[pi] {
+                    continue;
+                }
+                let pw_horiz = (pw.y1 - pw.y2).abs() <= (pw.x1 - pw.x2).abs();
+                if pw_horiz != cand.horiz {
+                    continue;
+                }
+                let (p_coord, p_start, p_end) = if pw_horiz {
+                    (pw.y1, pw.x1.min(pw.x2), pw.x1.max(pw.x2))
+                } else {
+                    (pw.x1, pw.y1.min(pw.y2), pw.y1.max(pw.y2))
+                };
+                let perp_err = (p_coord - cand.coord).abs();
+                if perp_err > 0.85 {
+                    continue;
+                }
+                let span_overlap = p_end.min(cand.end) - p_start.max(cand.start);
+                if span_overlap < -0.5 {
+                    continue;
+                }
+                let err = perp_err
+                    + 0.25 * ((p_start - cand.start).abs() + (p_end - cand.end).abs());
+                if err < best_err {
+                    best_err = err;
+                    best_idx = Some(pi);
+                }
+            }
+
+            let kind_str = wall_kind_str(cand.kind_code).to_string();
+            let (max_perp, max_along) = if cand.horiz {
+                (height, width)
+            } else {
+                (width, height)
+            };
+
+            let wall = if let Some(pi) = best_idx {
+                used_prev[pi] = true;
+                let pw = &prev_walls[pi];
+                let (p_coord, p_start, p_end) = if cand.horiz {
+                    (pw.y1, pw.x1.min(pw.x2), pw.x1.max(pw.x2))
+                } else {
+                    (pw.x1, pw.y1.min(pw.y2), pw.y1.max(pw.y2))
+                };
+                let coord = round2(clamp(0.55 * p_coord + 0.45 * cand.coord, 0.0, max_perp));
+                let start = round2(clamp(0.45 * p_start + 0.55 * cand.start, 0.0, max_along));
+                let end = round2(clamp(0.45 * p_end + 0.55 * cand.end, 0.0, max_along));
+                let conf = round2(clamp(0.60 * pw.confidence + 0.40 * cand.confidence, 0.25, 1.0));
+                let samples = if cand.samples >= pw.samples {
+                    cand.samples.max(1)
+                } else {
+                    ((pw.samples + cand.samples) / 2).max(1)
+                };
+                let (x1, y1, x2, y2) = if cand.horiz {
+                    (start, coord, end, coord)
+                } else {
+                    (coord, start, coord, end)
+                };
+                InferredWall {
+                    id: pw.id.clone(),
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    confidence: conf,
+                    kind: kind_str,
+                    samples,
+                }
+            } else {
+                self.next_wall_seq += 1;
+                let prefix = if cand.horiz { "iw-h" } else { "iw-v" };
+                let coord = round2(clamp(cand.coord, 0.0, max_perp));
+                let start = round2(clamp(cand.start, 0.0, max_along));
+                let end = round2(clamp(cand.end, 0.0, max_along));
+                let conf = round2(clamp(0.25 * 0.45 + cand.confidence * 0.55, 0.25, 1.0));
+                let (x1, y1, x2, y2) = if cand.horiz {
+                    (start, coord, end, coord)
+                } else {
+                    (coord, start, coord, end)
+                };
+                InferredWall {
+                    id: format!("{prefix}-{}", self.next_wall_seq),
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    confidence: conf,
+                    kind: kind_str,
+                    samples: cand.samples.max(1),
+                }
+            };
+
+            if dist(wall.x1, wall.y1, wall.x2, wall.y2) >= 0.60 {
+                next_walls.push(wall);
+            }
+        }
+
+        // Retain unmatched previous walls briefly with smooth decay unless walked through or superseded.
+        for (pi, pw) in prev_walls.into_iter().enumerate() {
+            if used_prev[pi] {
+                continue;
+            }
+            if wall_walked_through(&pw, cols, rows, cell_w, cell_h, &walked) {
+                continue;
+            }
+            if wall_overlaps_any(&pw, &next_walls, 0.85) {
+                continue;
+            }
+            let decayed = round2(pw.confidence - 0.06);
+            if decayed >= 0.25 && dist(pw.x1, pw.y1, pw.x2, pw.y2) >= 0.60 {
+                next_walls.push(InferredWall {
+                    confidence: decayed,
+                    ..pw
+                });
+            }
+        }
+
+        next_walls.sort_by(|a, b| {
+            let la = dist(a.x1, a.y1, a.x2, a.y2);
+            let lb = dist(b.x1, b.y1, b.x2, b.y2);
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| lb.total_cmp(&la))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        next_walls.truncate(12);
+        self.inferred_walls = next_walls;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EdgeCell {
+    strength: f64,
+    kind_code: u8, // 0 = boundary, 1 = partition, 2 = attenuation
+    samples: usize,
+    side_dir: i8, // +1 = walked on up/left side, -1 = walked on down/right side, 0 = gap/merged
+}
+
+struct RawWallSeg {
+    horiz: bool,
+    coord: f64,
+    start: f64,
+    end: f64,
+    confidence: f64,
+    kind_code: u8,
+    samples: usize,
+    side_dir: i8,
+}
+
+fn wall_kind_str(code: u8) -> &'static str {
+    match code {
+        2 => "attenuation",
+        1 => "partition",
+        _ => "boundary",
+    }
+}
+
+fn stamp_grid_cell(grid: &mut HeatmapGrid, width: f64, height: f64, x: f64, y: f64, amount: f64) {
+    if grid.cols == 0 || grid.rows == 0 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let c = ((x / width) * grid.cols as f64).floor() as isize;
+    let r = ((y / height) * grid.rows as f64).floor() as isize;
+    if c >= 0 && (c as usize) < grid.cols && r >= 0 && (r as usize) < grid.rows {
+        let idx = r as usize * grid.cols + c as usize;
+        grid.values[idx] = clamp(grid.values[idx] + amount, 0.0, 1.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_horizontal_edge(
+    row_line: usize,
+    c: usize,
+    cols: usize,
+    rows: usize,
+    walk_val: &[f64],
+    walked: &[bool],
+    stop_vals: &[f64],
+    atten_vals: &[f64],
+) -> Option<EdgeCell> {
+    let b_up = row_line > 0 && walked[(row_line - 1) * cols + c];
+    let b_dn = row_line < rows && walked[row_line * cols + c];
+    let w_up = if row_line > 0 { walk_val[(row_line - 1) * cols + c] } else { 0.0 };
+    let w_dn = if row_line < rows { walk_val[row_line * cols + c] } else { 0.0 };
+
+    if b_up != b_dn {
+        let side_dir: i8 = if b_up { 1 } else { -1 };
+        let w_in = if b_up { w_up } else { w_dn };
+        let w_out = if b_up { w_dn } else { w_up };
+        let contrast = w_in - w_out;
+        if contrast < 0.15 {
+            return None;
+        }
+        let walked_r = if b_up { (row_line - 1) as isize } else { row_line as isize };
+        let unwalked_r = if b_up { row_line as isize } else { row_line as isize - 1 };
+        let step_dir: isize = if b_up { 1 } else { -1 };
+
+        let stop_unwalked = if unwalked_r >= 0 && (unwalked_r as usize) < rows {
+            stop_vals[unwalked_r as usize * cols + c]
+        } else {
+            0.0
+        };
+        let stop_score = stop_unwalked.max(stop_vals[walked_r as usize * cols + c] * 0.7);
+
+        let atten_unwalked = if unwalked_r >= 0 && (unwalked_r as usize) < rows {
+            atten_vals[unwalked_r as usize * cols + c]
+        } else {
+            0.0
+        };
+        let atten_score = atten_unwalked.max(atten_vals[walked_r as usize * cols + c] * 0.6);
+
+        let mut is_partition = false;
+        for off in 2_isize..=4 {
+            let probe_r = walked_r + step_dir * off;
+            if probe_r >= 0 && (probe_r as usize) < rows && walked[probe_r as usize * cols + c] {
+                is_partition = true;
+                break;
+            }
+        }
+
+        let kind_code = if atten_score >= 0.30 {
+            2
+        } else if is_partition {
+            1
+        } else {
+            0
+        };
+        let strength = clamp(contrast * 0.72 + stop_score * 0.38 + atten_score * 0.42, 0.0, 1.0);
+        let samples = 1
+            + (w_in * 4.0).round() as usize
+            + if stop_score >= 0.15 { 2 } else { 0 }
+            + if atten_score >= 0.25 { 2 } else { 0 };
+        return Some(EdgeCell {
+            strength,
+            kind_code,
+            samples,
+            side_dir,
+        });
+    }
+
+    if !b_up && !b_dn && row_line > 0 && row_line < rows {
+        let atten_score = atten_vals[(row_line - 1) * cols + c].max(atten_vals[row_line * cols + c]);
+        if atten_score >= 0.30 {
+            let mut walked_up = false;
+            for off in 2_isize..=4 {
+                let pr = row_line as isize - off;
+                if pr >= 0 && (pr as usize) < rows && walked[pr as usize * cols + c] {
+                    walked_up = true;
+                    break;
+                }
+            }
+            let mut walked_dn = false;
+            for off in 1_isize..=3 {
+                let pr = row_line as isize + off;
+                if pr >= 0 && (pr as usize) < rows && walked[pr as usize * cols + c] {
+                    walked_dn = true;
+                    break;
+                }
+            }
+            if walked_up && walked_dn {
+                let strength = clamp(0.32 + atten_score * 0.65, 0.0, 1.0);
+                let samples = 2 + (atten_score * 5.0).round() as usize;
+                return Some(EdgeCell {
+                    strength,
+                    kind_code: 2,
+                    samples,
+                    side_dir: 0,
+                });
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_vertical_edge(
+    col_line: usize,
+    r: usize,
+    cols: usize,
+    rows: usize,
+    walk_val: &[f64],
+    walked: &[bool],
+    stop_vals: &[f64],
+    atten_vals: &[f64],
+) -> Option<EdgeCell> {
+    let b_left = col_line > 0 && walked[r * cols + (col_line - 1)];
+    let b_right = col_line < cols && walked[r * cols + col_line];
+    let w_left = if col_line > 0 { walk_val[r * cols + (col_line - 1)] } else { 0.0 };
+    let w_right = if col_line < cols { walk_val[r * cols + col_line] } else { 0.0 };
+
+    if b_left != b_right {
+        let side_dir: i8 = if b_left { 1 } else { -1 };
+        let w_in = if b_left { w_left } else { w_right };
+        let w_out = if b_left { w_right } else { w_left };
+        let contrast = w_in - w_out;
+        if contrast < 0.15 {
+            return None;
+        }
+        let walked_c = if b_left { (col_line - 1) as isize } else { col_line as isize };
+        let unwalked_c = if b_left { col_line as isize } else { col_line as isize - 1 };
+        let step_dir: isize = if b_left { 1 } else { -1 };
+
+        let stop_unwalked = if unwalked_c >= 0 && (unwalked_c as usize) < cols {
+            stop_vals[r * cols + unwalked_c as usize]
+        } else {
+            0.0
+        };
+        let stop_score = stop_unwalked.max(stop_vals[r * cols + walked_c as usize] * 0.7);
+
+        let atten_unwalked = if unwalked_c >= 0 && (unwalked_c as usize) < cols {
+            atten_vals[r * cols + unwalked_c as usize]
+        } else {
+            0.0
+        };
+        let atten_score = atten_unwalked.max(atten_vals[r * cols + walked_c as usize] * 0.6);
+
+        let mut is_partition = false;
+        for off in 2_isize..=4 {
+            let probe_c = walked_c + step_dir * off;
+            if probe_c >= 0 && (probe_c as usize) < cols && walked[r * cols + probe_c as usize] {
+                is_partition = true;
+                break;
+            }
+        }
+
+        let kind_code = if atten_score >= 0.30 {
+            2
+        } else if is_partition {
+            1
+        } else {
+            0
+        };
+        let strength = clamp(contrast * 0.72 + stop_score * 0.38 + atten_score * 0.42, 0.0, 1.0);
+        let samples = 1
+            + (w_in * 4.0).round() as usize
+            + if stop_score >= 0.15 { 2 } else { 0 }
+            + if atten_score >= 0.25 { 2 } else { 0 };
+        return Some(EdgeCell {
+            strength,
+            kind_code,
+            samples,
+            side_dir,
+        });
+    }
+
+    if !b_left && !b_right && col_line > 0 && col_line < cols && r < rows {
+        let atten_score = atten_vals[r * cols + (col_line - 1)].max(atten_vals[r * cols + col_line]);
+        if atten_score >= 0.30 {
+            let mut walked_left = false;
+            for off in 2_isize..=4 {
+                let pc = col_line as isize - off;
+                if pc >= 0 && (pc as usize) < cols && walked[r * cols + pc as usize] {
+                    walked_left = true;
+                    break;
+                }
+            }
+            let mut walked_right = false;
+            for off in 1_isize..=3 {
+                let pc = col_line as isize + off;
+                if pc >= 0 && (pc as usize) < cols && walked[r * cols + pc as usize] {
+                    walked_right = true;
+                    break;
+                }
+            }
+            if walked_left && walked_right {
+                let strength = clamp(0.32 + atten_score * 0.65, 0.0, 1.0);
+                let samples = 2 + (atten_score * 5.0).round() as usize;
+                return Some(EdgeCell {
+                    strength,
+                    kind_code: 2,
+                    samples,
+                    side_dir: 0,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn extract_line_segments(
+    horiz: bool,
+    coord: f64,
+    step_m: f64,
+    edges: &[Option<EdgeCell>],
+    doorways: &[bool],
+    walk_samples: usize,
+    out: &mut Vec<RawWallSeg>,
+) {
+    let n = edges.len();
+    if n < 2 {
+        return;
+    }
+
+    // Bridge single-cell unwalked notches along collinear runs without crossing walked doorways.
+    let mut bridged = edges.to_vec();
+    for i in 1..(n - 1) {
+        if bridged[i].is_none() && !doorways[i] {
+            if let (Some(left), Some(right)) = (edges[i - 1], edges[i + 1]) {
+                if left.side_dir == right.side_dir || left.side_dir == 0 || right.side_dir == 0 {
+                    let sd = if left.side_dir != 0 { left.side_dir } else { right.side_dir };
+                    bridged[i] = Some(EdgeCell {
+                        strength: (left.strength + right.strength) * 0.42,
+                        kind_code: left.kind_code.max(right.kind_code),
+                        samples: 1,
+                        side_dir: sd,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    while i < n {
+        let Some(first) = bridged[i] else {
+            i += 1;
+            continue;
+        };
+        let start_idx = i;
+        let mut run_dir = first.side_dir;
+        let mut str_sum = first.strength;
+        let mut samp_sum = first.samples;
+        let mut n_atten = usize::from(first.kind_code == 2);
+        let mut n_part = usize::from(first.kind_code == 1);
+        i += 1;
+
+        while i < n {
+            let Some(e) = bridged[i] else {
+                break;
+            };
+            if run_dir != 0 && e.side_dir != 0 && run_dir != e.side_dir {
+                break;
+            }
+            if run_dir == 0 {
+                run_dir = e.side_dir;
+            }
+            str_sum += e.strength;
+            samp_sum += e.samples;
+            if e.kind_code == 2 {
+                n_atten += 1;
+            } else if e.kind_code == 1 {
+                n_part += 1;
+            }
+            i += 1;
+        }
+
+        let run_len = i - start_idx;
+        if run_len < 2 {
+            continue;
+        }
+        let start_m = start_idx as f64 * step_m;
+        let end_m = i as f64 * step_m;
+        let seg_len_m = end_m - start_m;
+        let avg_strength = str_sum / run_len as f64;
+        let kind_code = if n_atten >= 2 || n_atten * 2 >= run_len {
+            2
+        } else if n_part >= 2 || n_part * 2 >= run_len {
+            1
+        } else {
+            0
+        };
+        let length_factor = clamp((seg_len_m - 0.6) / 3.0, 0.10, 1.0);
+        let coverage_factor = clamp(walk_samples as f64 / 45.0, 0.20, 1.0);
+        let kind_bonus = match kind_code {
+            2 => 0.10,
+            1 => 0.08,
+            _ => 0.0,
+        };
+        let confidence = clamp(
+            0.18 + avg_strength * 0.38 + length_factor * 0.22 + coverage_factor * 0.18 + kind_bonus,
+            0.25,
+            0.98,
+        );
+        out.push(RawWallSeg {
+            horiz,
+            coord,
+            start: start_m,
+            end: end_m,
+            confidence,
+            kind_code,
+            samples: samp_sum.max(1),
+            side_dir: run_dir,
+        });
+    }
+}
+
+fn dedup_raw_walls(mut raw: Vec<RawWallSeg>, cell_w: f64, cell_h: f64) -> Vec<RawWallSeg> {
+    raw.sort_by(|a, b| {
+        let sa = a.confidence * (a.end - a.start).max(0.1).sqrt();
+        let sb = b.confidence * (b.end - b.start).max(0.1).sqrt();
+        sb.total_cmp(&sa)
+            .then_with(|| a.horiz.cmp(&b.horiz))
+            .then_with(|| a.coord.total_cmp(&b.coord))
+            .then_with(|| a.start.total_cmp(&b.start))
+    });
+
+    let mut merged: Vec<RawWallSeg> = Vec::new();
+    for seg in raw {
+        let cell_perp = if seg.horiz { cell_h } else { cell_w };
+        let mut matched_idx: Option<usize> = None;
+        let mut merge_mode: u8 = 0; // 1 = divider collapse, 2 = touch merge, 3 = overlap dedup
+        for (idx, kept) in merged.iter().enumerate() {
+            if kept.horiz != seg.horiz {
+                continue;
+            }
+            let perp_diff = (kept.coord - seg.coord).abs();
+            let ov = kept.end.min(seg.end) - kept.start.max(seg.start);
+            let min_len = (kept.end - kept.start).min(seg.end - seg.start).max(0.1);
+
+            // Collapse opposite faces of a narrow unwalked divider strip (1..2 cells thick)
+            // onto a single centerline partition wall; never collapse across a walked corridor.
+            if kept.side_dir != 0
+                && seg.side_dir != 0
+                && kept.side_dir == -seg.side_dir
+                && (seg.coord - kept.coord) * (kept.side_dir as f64) > 0.0
+                && perp_diff <= 2.1 * cell_perp
+                && ov >= 0.45 * min_len
+            {
+                matched_idx = Some(idx);
+                merge_mode = 1;
+                break;
+            }
+
+            if perp_diff > 1.25 * cell_perp {
+                continue;
+            }
+
+            if ov >= 0.45 * min_len
+                && (kept.side_dir == 0 || seg.side_dir == 0 || kept.side_dir == seg.side_dir)
+            {
+                matched_idx = Some(idx);
+                merge_mode = 3;
+                break;
+            }
+
+            // Merge 1-cell stairstepped collinear segments on the same side when they touch end-to-end.
+            if kept.side_dir != 0
+                && kept.side_dir == seg.side_dir
+                && perp_diff <= 1.05 * cell_perp
+                && ov >= -0.05
+            {
+                matched_idx = Some(idx);
+                merge_mode = 2;
+                break;
+            }
+        }
+        if let Some(idx) = matched_idx {
+            let kept = &mut merged[idx];
+            if merge_mode == 1 {
+                kept.coord = 0.5 * (kept.coord + seg.coord);
+                kept.start = kept.start.min(seg.start);
+                kept.end = kept.end.max(seg.end);
+                kept.side_dir = 0;
+                if kept.kind_code == 0 {
+                    kept.kind_code = 1;
+                }
+                if seg.kind_code == 2 {
+                    kept.kind_code = 2;
+                }
+                kept.confidence = clamp(kept.confidence.max(seg.confidence) + 0.06, 0.25, 0.98);
+                kept.samples += seg.samples;
+            } else if merge_mode == 2 {
+                let lk = (kept.end - kept.start).max(0.1);
+                let ls = (seg.end - seg.start).max(0.1);
+                kept.coord = (kept.coord * lk + seg.coord * ls) / (lk + ls);
+                kept.start = kept.start.min(seg.start);
+                kept.end = kept.end.max(seg.end);
+                if seg.kind_code > kept.kind_code {
+                    kept.kind_code = seg.kind_code;
+                }
+                kept.confidence = clamp(kept.confidence.max(seg.confidence) + 0.04, 0.25, 0.98);
+                kept.samples += seg.samples;
+            } else {
+                if seg.kind_code == 2 {
+                    kept.kind_code = 2;
+                }
+                kept.confidence = clamp(kept.confidence.max(seg.confidence) + 0.03, 0.25, 0.98);
+                kept.samples += (seg.samples / 2).max(1);
+            }
+        } else {
+            merged.push(seg);
+        }
+    }
+    merged
+}
+
+fn wall_walked_through(
+    w: &InferredWall,
+    cols: usize,
+    rows: usize,
+    cell_w: f64,
+    cell_h: f64,
+    walked: &[bool],
+) -> bool {
+    let horiz = (w.y1 - w.y2).abs() <= (w.x1 - w.x2).abs();
+    if horiz {
+        let row_line = (w.y1 / cell_h).round() as isize;
+        if row_line <= 0 || row_line >= rows as isize {
+            return false;
+        }
+        let rl = row_line as usize;
+        let c_start = ((w.x1.min(w.x2) / cell_w).floor() as isize).clamp(0, cols as isize - 1) as usize;
+        let c_end = ((w.x1.max(w.x2) / cell_w).ceil() as isize).clamp(0, cols as isize) as usize;
+        let mut total = 0usize;
+        let mut both = 0usize;
+        for c in c_start..c_end {
+            total += 1;
+            if walked[(rl - 1) * cols + c] && walked[rl * cols + c] {
+                both += 1;
+            }
+        }
+        total > 0 && both * 10 >= total * 4
+    } else {
+        let col_line = (w.x1 / cell_w).round() as isize;
+        if col_line <= 0 || col_line >= cols as isize {
+            return false;
+        }
+        let cl = col_line as usize;
+        let r_start = ((w.y1.min(w.y2) / cell_h).floor() as isize).clamp(0, rows as isize - 1) as usize;
+        let r_end = ((w.y1.max(w.y2) / cell_h).ceil() as isize).clamp(0, rows as isize) as usize;
+        let mut total = 0usize;
+        let mut both = 0usize;
+        for r in r_start..r_end {
+            total += 1;
+            if walked[r * cols + (cl - 1)] && walked[r * cols + cl] {
+                both += 1;
+            }
+        }
+        total > 0 && both * 10 >= total * 4
+    }
+}
+
+fn wall_overlaps_any(w: &InferredWall, others: &[InferredWall], perp_tol: f64) -> bool {
+    let horiz = (w.y1 - w.y2).abs() <= (w.x1 - w.x2).abs();
+    let (wc, ws, we) = if horiz {
+        (w.y1, w.x1.min(w.x2), w.x1.max(w.x2))
+    } else {
+        (w.x1, w.y1.min(w.y2), w.y1.max(w.y2))
+    };
+    for o in others {
+        let oh = (o.y1 - o.y2).abs() <= (o.x1 - o.x2).abs();
+        if oh != horiz {
+            continue;
+        }
+        let (oc, os, oe) = if oh {
+            (o.y1, o.x1.min(o.x2), o.x1.max(o.x2))
+        } else {
+            (o.x1, o.y1.min(o.y2), o.y1.max(o.y2))
+        };
+        if (wc - oc).abs() > perp_tol {
+            continue;
+        }
+        let ov = we.min(oe) - ws.max(os);
+        let min_len = (we - ws).min(oe - os).max(0.1);
+        if ov >= 0.45 * min_len {
+            return true;
+        }
+    }
+    false
 }
 
 fn layer_elevation_z(layer: &str, is_primary: bool, bssid: &str) -> f64 {
@@ -2714,6 +3797,299 @@ mod tests {
         assert!(
             walk24.targets.iter().any(|t| t.active),
             "expected active target on 2.4 GHz Wi-Fi 4 walking dip"
+        );
+    }
+
+    fn synth_two_room_frame(
+        ts_ms: i64,
+        fp: &Floorplan,
+        walkers: &[(f64, f64, f64)],
+        phase: f64,
+    ) -> SignalFrame {
+        let aps: Vec<&Anchor> = fp.anchors.iter().filter(|a| a.role != "sensor").collect();
+        let sensors: Vec<&Anchor> = fp.anchors.iter().filter(|a| a.role == "sensor").collect();
+        let mut samples = Vec::new();
+        for (ai, ap) in aps.iter().enumerate() {
+            for (si, rx) in sensors.iter().enumerate() {
+                let d = dist(ap.x, ap.y, rx.x, rx.y);
+                let wloss = wall_attenuation_along_ray(ap.x, ap.y, rx.x, rx.y, &fp.walls);
+                let mut rssi = predict_rssi(ap.tx_power_1m, fp.calibration.path_loss_exponent, d, wloss);
+                let mut body_drop = 0.0;
+                let mut doppler = 0.0;
+                for &(wx, wy, spd) in walkers {
+                    let ex = fresnel_excess_path(ap.x, ap.y, rx.x, rx.y, wx, wy);
+                    let inf = (-ex / 0.30).exp();
+                    if inf > 0.05 && spd > 0.05 {
+                        body_drop += inf * (5.5 + 2.0 * (phase + (ai + si) as f64).sin().abs());
+                        doppler += inf * spd;
+                    }
+                }
+                rssi = clamp(rssi - body_drop, -98.0, -20.0);
+                let csi: Vec<f64> = (0..8)
+                    .map(|k| {
+                        let base = 22.0 + (k as f64) * 0.4;
+                        let dyn_mod = doppler * 6.5 * ((k as f64) * 1.1 + phase).sin();
+                        round2((base + dyn_mod).max(1.0))
+                    })
+                    .collect();
+                samples.push(SignalSample {
+                    source_node: rx.node_id.clone(),
+                    bssid: ap.bssid.clone(),
+                    ssid: ap.label.clone(),
+                    channel: 36 + (ai as i32) * 8,
+                    freq_mhz: 5180 + (ai as i32) * 40,
+                    wifi_gen: "Wi-Fi 6".into(),
+                    rssi: round1(rssi),
+                    noise: -95.0,
+                    link_quality: 0.8,
+                    csi,
+                });
+            }
+        }
+        SignalFrame {
+            timestamp_ms: ts_ms,
+            source_mode: SourceMode::Simulator,
+            interface: "sim0".into(),
+            samples,
+        }
+    }
+
+    #[test]
+    fn test_movement_wall_inference_calm_active_and_reset() {
+        let mut fp = test_floorplan();
+        fp.anchors.push(Anchor {
+            id: "rx3".into(),
+            label: "Node-East".into(),
+            role: "sensor".into(),
+            bssid: String::new(),
+            node_id: "node-3".into(),
+            x: 9.0,
+            y: 7.0,
+            tx_power_1m: 0.0,
+        });
+        fp.anchors.push(Anchor {
+            id: "ap3".into(),
+            label: "AP-Center".into(),
+            role: "ap".into(),
+            bssid: "aa:bb:cc:00:00:03".into(),
+            node_id: String::new(),
+            x: 5.0,
+            y: 1.0,
+            tx_power_1m: -38.0,
+        });
+
+        let m = Mapper::new(fp.clone());
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // 1. Calm idle frames must produce 0 inferred_walls (even with static wall attenuation).
+        for i in 0..12 {
+            m.process_frame(synth_two_room_frame(t0 + i * 150, &fp, &[], 0.0));
+        }
+        let calm = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(calm.motion_state, "calm");
+        assert!(
+            calm.inferred_walls.is_empty(),
+            "expected 0 inferred_walls during calm idle, got {:?}",
+            calm.inferred_walls
+        );
+        let calm_json = calm.to_json().to_json_string();
+        assert!(
+            calm_json.contains("\"inferred_walls\":[]"),
+            "expected empty JSON array for calm inferred_walls"
+        );
+
+        // 2. Multi-frame target movement inside both rooms separated by x=5 divider.
+        let path_west = [
+            (2.0, 2.2),
+            (3.6, 2.2),
+            (4.0, 3.8),
+            (3.8, 5.6),
+            (2.0, 5.6),
+            (1.8, 3.8),
+        ];
+        let path_east = [
+            (6.2, 2.2),
+            (8.0, 2.2),
+            (8.2, 4.0),
+            (8.0, 5.8),
+            (6.2, 5.6),
+            (6.0, 3.8),
+        ];
+        for i in 0..36 {
+            let p1 = path_west[i % path_west.len()];
+            let p2 = path_east[i % path_east.len()];
+            let frame = synth_two_room_frame(
+                t0 + (12 + i as i64) * 150,
+                &fp,
+                &[(p1.0, p1.1, 1.2), (p2.0, p2.1, 1.2)],
+                i as f64 * 0.9,
+            );
+            m.process_frame(frame);
+        }
+
+        let moved = m.snapshot(cs.clone(), ss.clone());
+        assert!(
+            !moved.inferred_walls.is_empty(),
+            "expected non-empty inferred_walls after sustained movement"
+        );
+        assert!(
+            moved.inferred_walls.len() <= 12,
+            "expected inferred_walls capped at 12, got {}",
+            moved.inferred_walls.len()
+        );
+        for w in &moved.inferred_walls {
+            assert!(!w.id.is_empty());
+            assert!(w.x1 >= 0.0 && w.x1 <= fp.width_m && w.x2 >= 0.0 && w.x2 <= fp.width_m);
+            assert!(w.y1 >= 0.0 && w.y1 <= fp.height_m && w.y2 >= 0.0 && w.y2 <= fp.height_m);
+            let axis_aligned = (w.x1 - w.x2).abs() < 1e-6 || (w.y1 - w.y2).abs() < 1e-6;
+            assert!(axis_aligned, "wall {:?} must be axis-aligned", w);
+            assert!(dist(w.x1, w.y1, w.x2, w.y2) >= 0.60, "wall {:?} too short", w);
+            assert!(
+                (0.25..=1.0).contains(&w.confidence),
+                "confidence out of range: {:?}",
+                w
+            );
+            assert!(
+                matches!(w.kind.as_str(), "boundary" | "partition" | "attenuation"),
+                "unexpected wall kind: {:?}",
+                w
+            );
+            assert!(w.samples >= 1, "samples must be >= 1: {:?}", w);
+        }
+
+        let moved_json = moved.to_json().to_json_string();
+        for key in ["\"inferred_walls\"", "\"x1\"", "\"y1\"", "\"x2\"", "\"y2\"", "\"confidence\"", "\"kind\"", "\"samples\""] {
+            assert!(moved_json.contains(key), "missing key {key} in snapshot JSON");
+        }
+
+        // 3. Walls remain stable for several calm frames after movement stops.
+        for i in 0..5 {
+            m.process_frame(synth_two_room_frame(t0 + (48 + i) * 150, &fp, &[], 0.0));
+        }
+        let settled = m.snapshot(cs.clone(), ss.clone());
+        assert!(
+            !settled.inferred_walls.is_empty(),
+            "inferred_walls should persist stably after movement pauses"
+        );
+
+        // 4. start_calibration() clears inferred_walls immediately.
+        m.start_calibration(3000);
+        let cal_snap = m.snapshot(cs.clone(), ss.clone());
+        assert!(
+            cal_snap.inferred_walls.is_empty(),
+            "start_calibration must clear inferred_walls"
+        );
+
+        // 5. reset_signals() clears inferred_walls immediately on a fresh run (2 walkers, 5s @ 1.0x speed).
+        let m2 = Mapper::new(crate::store::preset_floorplan("room"));
+        let room_fp = m2.get_floorplan();
+        let sim = crate::capture::SimulatorController::new();
+        sim.update_controls(Some(false), Some(true), Some(1.0), Some(2));
+        for i in 0..40 {
+            let fr = sim.step_and_synthesize(t0 + i * 125, 0.125, &room_fp);
+            m2.process_frame(fr);
+        }
+        let sim_snap = m2.snapshot(cs.clone(), ss.clone());
+        assert!(
+            !sim_snap.inferred_walls.is_empty(),
+            "expected simulator 2-walker 5s run to infer walls"
+        );
+        for w in &sim_snap.inferred_walls {
+            assert!((0.25..=1.0).contains(&w.confidence));
+            assert!(w.x1 >= 0.0 && w.x1 <= room_fp.width_m && w.x2 >= 0.0 && w.x2 <= room_fp.width_m);
+            assert!(w.y1 >= 0.0 && w.y1 <= room_fp.height_m && w.y2 >= 0.0 && w.y2 <= room_fp.height_m);
+        }
+        m2.reset_signals();
+        let reset_snap = m2.snapshot(cs, ss);
+        assert!(
+            reset_snap.inferred_walls.is_empty(),
+            "reset_signals must clear inferred_walls"
+        );
+    }
+
+    #[test]
+    fn test_inferred_interior_partition_and_rf_attenuation_wall() {
+        let fp = Floorplan {
+            name: "Two Separated Rooms".into(),
+            width_m: 12.0,
+            height_m: 8.0,
+            rooms: vec![
+                Room { id: "r1".into(), name: "West Room".into(), x: 0.0, y: 0.0, w: 6.0, h: 8.0, color: "#0ea5e9".into() },
+                Room { id: "r2".into(), name: "East Room".into(), x: 6.0, y: 0.0, w: 6.0, h: 8.0, color: "#10b981".into() },
+            ],
+            walls: vec![Wall {
+                id: "w-div".into(),
+                x1: 6.0,
+                y1: 0.0,
+                x2: 6.0,
+                y2: 8.0,
+                material: "concrete".into(),
+                attenuation_db: 12.0,
+            }],
+            anchors: vec![
+                Anchor { id: "ap-w".into(), label: "AP-West".into(), role: "ap".into(), bssid: "aa:bb:cc:10:00:01".into(), node_id: String::new(), x: 1.2, y: 1.2, tx_power_1m: -38.0 },
+                Anchor { id: "ap-e".into(), label: "AP-East".into(), role: "ap".into(), bssid: "aa:bb:cc:10:00:02".into(), node_id: String::new(), x: 10.8, y: 1.2, tx_power_1m: -38.0 },
+                Anchor { id: "rx-w1".into(), label: "RX-W1".into(), role: "sensor".into(), bssid: String::new(), node_id: "rx-w1".into(), x: 1.2, y: 6.8, tx_power_1m: 0.0 },
+                Anchor { id: "rx-w2".into(), label: "RX-W2".into(), role: "sensor".into(), bssid: String::new(), node_id: "rx-w2".into(), x: 4.0, y: 6.8, tx_power_1m: 0.0 },
+                Anchor { id: "rx-e1".into(), label: "RX-E1".into(), role: "sensor".into(), bssid: String::new(), node_id: "rx-e1".into(), x: 10.8, y: 6.8, tx_power_1m: 0.0 },
+                Anchor { id: "rx-e2".into(), label: "RX-E2".into(), role: "sensor".into(), bssid: String::new(), node_id: "rx-e2".into(), x: 8.0, y: 6.8, tx_power_1m: 0.0 },
+            ],
+            fingerprints: Vec::new(),
+            calibration: CalibrationConfig {
+                path_loss_exponent: 2.6,
+                default_tx_power_1m: -38.0,
+                motion_threshold: 0.25,
+                baseline_alpha: 0.01,
+                grid_resolution_m: 0.5,
+            },
+            updated_at_ms: now_ms(),
+        };
+
+        let m = Mapper::new(fp.clone());
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // Calm baseline first (must infer 0 walls even with 12 dB cross-wall attenuation).
+        for i in 0..10 {
+            m.process_frame(synth_two_room_frame(t0 + i * 150, &fp, &[], 0.0));
+        }
+        assert!(m.snapshot(cs.clone(), ss.clone()).inferred_walls.is_empty());
+
+        // Walk in West Room, then walk in East Room, without crossing the x=6 divider.
+        let west_pts = [(2.0, 2.0), (3.4, 2.6), (3.6, 5.2), (2.2, 5.8), (1.8, 3.8)];
+        let east_pts = [(8.6, 2.0), (10.0, 2.6), (10.2, 5.2), (8.8, 5.8), (8.4, 3.8)];
+        for i in 0..24 {
+            let pw = west_pts[i % west_pts.len()];
+            m.process_frame(synth_two_room_frame(
+                t0 + (10 + i as i64) * 150,
+                &fp,
+                &[(pw.0, pw.1, 1.2)],
+                i as f64 * 0.85,
+            ));
+        }
+        for i in 0..24 {
+            let pe = east_pts[i % east_pts.len()];
+            m.process_frame(synth_two_room_frame(
+                t0 + (34 + i as i64) * 150,
+                &fp,
+                &[(pe.0, pe.1, 1.2)],
+                i as f64 * 0.85,
+            ));
+        }
+
+        let snap = m.snapshot(cs, ss);
+        assert!(!snap.inferred_walls.is_empty());
+        let has_divider = snap.inferred_walls.iter().any(|w| {
+            (w.kind == "partition" || w.kind == "attenuation")
+                && (w.x1 - w.x2).abs() < 1e-6
+                && w.x1 >= 3.5
+                && w.x1 <= 8.5
+        });
+        assert!(
+            has_divider,
+            "expected an inferred vertical partition/attenuation wall near the x=6 divider, got {:?}",
+            snap.inferred_walls
         );
     }
 }
