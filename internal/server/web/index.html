@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap 3D - Wi-Fi Mesh Topography &amp; Volumetric Movement Scanner</title>
-  <link rel="stylesheet" href="/styles.css?v=3d12" />
+  <link rel="stylesheet" href="/styles.css?v=3d13" />
 </head>
 <body>
   <div class="app-shell">
@@ -225,9 +225,7 @@
 
           <div class="tool-group" id="tool-group" role="toolbar" aria-label="Interaction tools">
             <button class="tool-btn active" data-tool="orbit" title="Drag to orbit 3D view, scroll to zoom (1)">1 Orbit</button>
-            <button class="tool-btn" data-tool="survey" title="Click room floor to record RF fingerprint and refine Mesh coordinates (2)">2 Survey Pt</button>
-            <button class="tool-btn" data-tool="anchor" title="Click floor to pin a Wi-Fi AP or Sensor node (3)">3 Pin AP</button>
-            <button class="tool-btn" data-tool="erase" title="Click an object to remove it (4)">4 Erase</button>
+            <button class="tool-btn" data-tool="erase" disabled aria-disabled="true" title="Erase mode disabled">Erase</button>
           </div>
 
           <div class="layer-group" id="layer-group">
@@ -252,22 +250,6 @@
               </select>
             </label>
             <span id="opt-orbit-hint" class="hint-inline">Drag to orbit 3D wireframe | Scroll to zoom | Auto-mapped Mesh Wi-Fi spans Above (+3.4m), Room (0m), and Below (-3.0m).</span>
-
-            <span id="opt-survey" class="tool-inline hidden">
-              <label>Waypoint: <input id="new-survey-label" type="text" placeholder="e.g. Desk Corner" /></label>
-              <span class="hint-inline">Click anywhere on the 3D room floor to record live RSSI and refine Mesh node triangulation.</span>
-            </span>
-
-            <span id="opt-anchor" class="tool-inline hidden">
-              <label>Role:
-                <select id="new-anchor-role">
-                  <option value="ap">Wi-Fi AP</option>
-                  <option value="sensor">Sensor Node</option>
-                </select>
-              </label>
-              <label>Label: <input id="new-anchor-label" type="text" value="Mesh-Node" /></label>
-              <label>BSSID / ID: <input id="new-anchor-id" type="text" placeholder="optional" /></label>
-            </span>
           </div>
         </div>
 
@@ -377,11 +359,10 @@
             <table class="signal-table">
               <thead>
                 <tr>
-                  <th style="width:45%;">Base Station / AP</th>
-                  <th style="width:16%;">RSSI</th>
-                  <th style="width:12%;">&Delta;dB</th>
+                  <th style="width:52%;">Base Station / AP</th>
+                  <th style="width:18%;">RSSI</th>
+                  <th style="width:13%;">&Delta;dB</th>
                   <th style="width:17%;">Motion</th>
-                  <th style="width:10%;"></th>
                 </tr>
               </thead>
               <tbody id="signal-tbody"></tbody>
@@ -399,6 +380,6 @@
     </main>
   </div>
 
-  <script src="/app.js?v=3d12"></script>
+  <script src="/app.js?v=3d13"></script>
 </body>
 </html>

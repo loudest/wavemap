@@ -1621,9 +1621,6 @@
           <td>
             <div class="meter"><div class="meter-fill" style="width:${mPct}%;background:${mCol};"></div></div>
           </td>
-          <td>
-            <button class="bind-btn" data-bind-bssid="${escapeHTML(sg.bssid)}" data-bind-ssid="${escapeHTML(sg.ssid || "AP")}" title="Pin AP on room floor">+</button>
-          </td>
         </tr>
       `;
     }).join("");
@@ -1692,76 +1689,29 @@
   }
 
   function setTool(tool) {
-    state.tool = tool;
+    // Survey Pt, Pin AP, and Erase modes are removed/disabled in UI; stay in orbit mode.
+    const effective = tool === "orbit" ? "orbit" : "orbit";
+    state.tool = effective;
     document.querySelectorAll(".tool-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.tool === tool);
+      b.classList.toggle("active", !b.disabled && b.dataset.tool === effective);
     });
-    floorCanvas.classList.toggle("tool-pick", tool !== "orbit");
-    document.getElementById("opt-orbit-hint").classList.toggle("hidden", tool !== "orbit");
-    document.getElementById("opt-survey").classList.toggle("hidden", tool !== "survey");
-    document.getElementById("opt-anchor").classList.toggle("hidden", tool !== "anchor");
+    floorCanvas.classList.remove("tool-pick");
+    const orbitHint = document.getElementById("opt-orbit-hint");
+    if (orbitHint) orbitHint.classList.remove("hidden");
   }
 
   // ---------- 3D Canvas Pointer & Wheel Interaction ----------
-  floorCanvas.addEventListener("pointerdown", async (e) => {
+  floorCanvas.addEventListener("pointerdown", (e) => {
     if (!state.floorplan) return;
-    const rect = floorCanvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-
-    if (state.tool === "orbit" || e.button === 2) {
-      state.orbitDrag = {
-        x: e.clientX,
-        y: e.clientY,
-        yaw: state.cam.yaw,
-        pitch: state.cam.pitch,
-        moved: false,
-      };
-      floorCanvas.classList.add("dragging");
-      floorCanvas.setPointerCapture(e.pointerId);
-      return;
-    }
-
-    const cam = makeCamera(rect);
-    const w = cam.unprojectFloor(sx, sy);
-
-    if (state.tool === "survey") {
-      const label = document.getElementById("new-survey-label").value.trim();
-      try {
-        const res = await api("POST", "/api/fingerprints", { x: w.x, y: w.y, label });
-        state.floorplan = res.floorplan;
-        render3DScene();
-        showToast(`Surveyed (${w.x.toFixed(1)}m, ${w.y.toFixed(1)}m): ${res.fingerprint.mean_rssi} dBm`);
-      } catch (err) {
-        showToast(err.message);
-      }
-      return;
-    }
-
-    if (state.tool === "anchor") {
-      const role = document.getElementById("new-anchor-role").value;
-      const label = document.getElementById("new-anchor-label").value.trim() || (role === "sensor" ? "Host" : "AP");
-      const rawId = document.getElementById("new-anchor-id").value.trim();
-      const id = `${role}-${Date.now()}`;
-      state.floorplan.anchors = state.floorplan.anchors || [];
-      state.floorplan.anchors.push({
-        id,
-        label,
-        role,
-        bssid: role === "ap" ? rawId.toLowerCase() : "",
-        node_id: role === "sensor" ? (rawId || id) : "",
-        x: w.x,
-        y: w.y,
-        tx_power_1m: -38,
-      });
-      await saveFloorplan();
-      showToast(`Pinned ${role.toUpperCase()} "${label}" at (${w.x.toFixed(1)}m, ${w.y.toFixed(1)}m)`);
-      return;
-    }
-
-    if (state.tool === "erase") {
-      await eraseNear(w.x, w.y);
-    }
+    state.orbitDrag = {
+      x: e.clientX,
+      y: e.clientY,
+      yaw: state.cam.yaw,
+      pitch: state.cam.pitch,
+      moved: false,
+    };
+    floorCanvas.classList.add("dragging");
+    floorCanvas.setPointerCapture(e.pointerId);
   });
 
   floorCanvas.addEventListener("pointermove", (e) => {
@@ -1831,27 +1781,6 @@
     render3DScene();
   }, { passive: false });
 
-  async function eraseNear(wx, wy) {
-    const fp = state.floorplan;
-    const hitRadius = 0.7;
-    for (let i = (fp.anchors || []).length - 1; i >= 0; i--) {
-      if (Math.hypot(fp.anchors[i].x - wx, fp.anchors[i].y - wy) < hitRadius) {
-        const removed = fp.anchors.splice(i, 1)[0];
-        await saveFloorplan();
-        showToast(`Removed "${removed.label}"`);
-        return;
-      }
-    }
-    for (let i = (fp.fingerprints || []).length - 1; i >= 0; i--) {
-      if (Math.hypot(fp.fingerprints[i].x - wx, fp.fingerprints[i].y - wy) < hitRadius) {
-        state.floorplan = await api("DELETE", `/api/fingerprints?id=${encodeURIComponent(fp.fingerprints[i].id)}`);
-        render3DScene();
-        showToast("Removed survey point");
-        return;
-      }
-    }
-  }
-
   // ---------- Event Bindings ----------
   document.getElementById("camera-group").addEventListener("click", (e) => {
     const btn = e.target.closest(".cam-btn");
@@ -1871,7 +1800,8 @@
 
   document.getElementById("tool-group").addEventListener("click", (e) => {
     const btn = e.target.closest(".tool-btn");
-    if (btn) setTool(btn.dataset.tool);
+    if (!btn || btn.disabled) return;
+    setTool(btn.dataset.tool);
   });
 
   document.getElementById("layer-group").addEventListener("click", (e) => {
@@ -1909,8 +1839,7 @@
 
   window.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-    const map = { "1": "orbit", "2": "survey", "3": "anchor", "4": "erase" };
-    if (map[e.key]) setTool(map[e.key]);
+    if (e.key === "1") setTool("orbit");
   });
 
   // Mesh Auto-Map Toggle, Base Station Name, Max Nodes & Per-Node Elevation Override
@@ -1958,16 +1887,6 @@
     } catch (err) {
       showToast(err.message);
     }
-  });
-
-  el.signalTbody.addEventListener("click", (e) => {
-    const btn = e.target.closest(".bind-btn");
-    if (!btn) return;
-    document.getElementById("new-anchor-role").value = "ap";
-    document.getElementById("new-anchor-label").value = btn.dataset.bindSsid || "Mesh-AP";
-    document.getElementById("new-anchor-id").value = btn.dataset.bindBssid || "";
-    setTool("anchor");
-    showToast(`Click room floor to pin ${btn.dataset.bindSsid}`);
   });
 
   document.getElementById("btn-apply-source").addEventListener("click", async () => {

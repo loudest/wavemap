@@ -647,6 +647,14 @@ input[type="range"] {
   color: #67e8f9;
 }
 
+.tool-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  color: var(--text-muted);
+  border-color: var(--border);
+  background: var(--bg-input);
+}
+
 .layer-btn.active {
   background: rgba(16, 185, 129, 0.15);
   border-color: rgba(16, 185, 129, 0.55);
