@@ -556,9 +556,19 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		st.deltaDB = math.Abs(st.filteredRSSI - st.baselineRSSI)
 
 		// Combine body shadowing (deltaDB), multipath variance (stdDev), and CSI subcarrier energy.
-		deltaTerm := rfmath.Clamp((st.deltaDB-0.85)/6.2, 0, 1)
-		varTerm := rfmath.Clamp((st.stdDev-0.55)/2.4, 0, 1)
-		rawMotion := rfmath.Clamp(deltaTerm*0.44+varTerm*0.26+st.csiEnergy*0.42, 0, 1)
+		var rawMotion float64
+		if len(sm.CSI) == 0 && st.csiEnergy < 0.01 {
+			// RSSI-only capture (Linux iw/proc, macOS Wi-Fi): re-normalize weights across
+			// delta and variance so walking perturbations (2-6 dB) use the full 0..1 range
+			// while staying calm under idle +/- 1 dB quantization noise.
+			deltaTerm := rfmath.Clamp((st.deltaDB-0.9)/4.2, 0, 1)
+			varTerm := rfmath.Clamp((st.stdDev-0.65)/1.85, 0, 1)
+			rawMotion = rfmath.Clamp(deltaTerm*0.62+varTerm*0.38, 0, 1)
+		} else {
+			deltaTerm := rfmath.Clamp((st.deltaDB-0.85)/6.2, 0, 1)
+			varTerm := rfmath.Clamp((st.stdDev-0.55)/2.4, 0, 1)
+			rawMotion = rfmath.Clamp(deltaTerm*0.44+varTerm*0.26+st.csiEnergy*0.42, 0, 1)
+		}
 		st.motionScore = 0.45*st.motionScore + 0.55*rawMotion
 
 		// Slowly adapt calm baseline; recover upward faster when signal strengthens after body leaves beam.
@@ -1445,7 +1455,7 @@ func (m *Mapper) buildLinksLocked(now time.Time) []model.LinkState {
 	covered := make(map[string]bool)
 
 	for _, st := range m.signals {
-		if now.Sub(st.lastSeen) > 10*time.Second {
+		if now.Sub(st.lastSeen) > 15*time.Second {
 			continue
 		}
 		ap, hasAP := aps[st.bssid]
@@ -1568,6 +1578,76 @@ func (m *Mapper) updateMotionGridLocked(links []model.LinkState, globalMotion fl
 		return
 	}
 
+	// Count active sensing links to distinguish multi-link RTI intersections from
+	// single-link motion (e.g. Single-Router mode or fast connected-link perturbation).
+	var disturbedSensing []model.LinkState
+	for _, lk := range links {
+		if lk.Kind != "backhaul" && lk.MotionScore >= 0.14 {
+			disturbedSensing = append(disturbedSensing, lk)
+		}
+	}
+
+	if len(disturbedSensing) == 1 {
+		activeLk := disturbedSensing[0]
+		dx := activeLk.X2 - activeLk.X1
+		dy := activeLk.Y2 - activeLk.Y1
+		lenSq := dx*dx + dy*dy
+
+		bssidHint := ""
+		if strings.HasPrefix(activeLk.Key, "mesh-sense|") {
+			bssidHint = strings.TrimPrefix(activeLk.Key, "mesh-sense|")
+		} else if idx := strings.IndexByte(activeLk.Key, '|'); idx >= 0 {
+			bssidHint = activeLk.Key[idx+1:]
+		}
+		signedDelta := 0.0
+		for _, st := range m.signals {
+			if st.key == activeLk.Key || (bssidHint != "" && st.bssid == bssidHint) {
+				signedDelta = st.filteredRSSI - st.baselineRSSI
+				break
+			}
+		}
+		tFocus := rfmath.Clamp(0.5+signedDelta*0.04, 0.24, 0.76)
+
+		for r := 0; r < rows; r++ {
+			cy := (float64(r) + 0.5) * cellH
+			for c := 0; c < cols; c++ {
+				cx := (float64(c) + 0.5) * cellW
+				idx := r*cols + c
+
+				excess := rfmath.FresnelExcessPath(activeLk.X1, activeLk.Y1, activeLk.X2, activeLk.Y2, cx, cy)
+				val := 0.0
+				if excess <= 1.35 {
+					w := math.Exp(-excess / 0.28)
+					projT := 0.5
+					if lenSq > 1e-6 {
+						projT = rfmath.Clamp(((cx-activeLk.X1)*dx+(cy-activeLk.Y1)*dy)/lenSq, 0, 1)
+					}
+					dtFocus := projT - tFocus
+					alongFocus := 0.78 + 0.22*math.Exp(-(dtFocus*dtFocus)/0.16)
+
+					calmDen := 0.0
+					for _, lk := range links {
+						if lk.Kind == "backhaul" || lk.Key == activeLk.Key {
+							continue
+						}
+						cEx := rfmath.FresnelExcessPath(lk.X1, lk.Y1, lk.X2, lk.Y2, cx, cy)
+						if cEx <= 1.35 {
+							calmDen += math.Exp(-cEx / 0.28)
+						}
+					}
+					calmFactor := 1.0 / (1.0 + 0.10*calmDen)
+					val = rfmath.Clamp(activeLk.MotionScore*w*alongFocus*calmFactor, 0, 1)
+				}
+				blended := 0.48*m.motionGrid.Values[idx] + 0.52*val
+				if blended < 0.025 {
+					blended = 0
+				}
+				m.motionGrid.Values[idx] = math.Round(blended*1000) / 1000
+			}
+		}
+		return
+	}
+
 	for r := 0; r < rows; r++ {
 		cy := (float64(r) + 0.5) * cellH
 		for c := 0; c < cols; c++ {
@@ -1632,7 +1712,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	var peaks []peakCandidate
 
 	// Method A: Device-free RTI peak detection across the 2D motion grid.
-	if len(links) >= 2 {
+	if len(links) >= 1 {
 		cols := m.motionGrid.Cols
 		rows := m.motionGrid.Rows
 		cellW := m.floorplan.WidthM / float64(cols)
@@ -1832,7 +1912,7 @@ func (m *Mapper) localizeByKNNLocked(now time.Time) (float64, float64, float64, 
 	}
 	live := make(map[string]float64)
 	for _, st := range m.signals {
-		if now.Sub(st.lastSeen) <= 10*time.Second {
+		if now.Sub(st.lastSeen) <= 15*time.Second {
 			live[st.bssid] = st.filteredRSSI
 		}
 	}
@@ -1889,7 +1969,7 @@ func (m *Mapper) localizeByTrilaterationLocked(now time.Time) (float64, float64,
 	var wx, wy, wSum float64
 	matched := 0
 	for _, st := range m.signals {
-		if now.Sub(st.lastSeen) > 10*time.Second {
+		if now.Sub(st.lastSeen) > 15*time.Second {
 			continue
 		}
 		ap, ok := aps[st.bssid]
@@ -2015,7 +2095,7 @@ func (m *Mapper) computeGlobalMetricsLocked(now time.Time) (motionIndex, meanRSS
 	var activeCount int
 	var topScores []float64
 	for _, st := range m.signals {
-		if now.Sub(st.lastSeen) > 10*time.Second {
+		if now.Sub(st.lastSeen) > 15*time.Second {
 			continue
 		}
 		rssiSum += st.filteredRSSI
@@ -2030,15 +2110,20 @@ func (m *Mapper) computeGlobalMetricsLocked(now time.Time) (motionIndex, meanRSS
 	}
 	meanRSSI = rssiSum / float64(activeCount)
 	sort.Slice(topScores, func(i, j int) bool { return topScores[i] > topScores[j] })
-	// Average top 3 link motion scores so localized movement in one room stands out clearly.
-	n := 3
-	if len(topScores) < n {
-		n = len(topScores)
+	// Average up to top 3 disturbed links so one moving link is not diluted by idle neighbor APs.
+	var activeSum float64
+	activeN := 0
+	for _, s := range topScores {
+		if s >= 0.08 && activeN < 3 {
+			activeSum += s
+			activeN++
+		}
 	}
-	for i := 0; i < n; i++ {
-		motionIndex += topScores[i]
+	if activeN == 0 {
+		motionIndex = topScores[0]
+	} else {
+		motionIndex = activeSum / float64(activeN)
 	}
-	motionIndex /= float64(n)
 	return rfmath.Clamp(motionIndex, 0, 1), meanRSSI, maxCSI
 }
 

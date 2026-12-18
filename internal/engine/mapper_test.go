@@ -198,3 +198,82 @@ func TestMeshOffKeepsPrimaryRouterAnd10mTrailRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestRSSIOnlySingleLinkAndMeshMovementCreatesTarget(t *testing.T) {
+	fp := model.Floorplan{
+		Name:    "Single Room",
+		WidthM:  10,
+		HeightM: 8,
+		Rooms:   []model.Room{{ID: "rm-main", Name: "Current Room", X: 0.4, Y: 0.4, W: 9.2, H: 7.2}},
+		Calibration: model.CalibrationConfig{
+			PathLossExponent: 2.65,
+			DefaultTxPower1m: -38,
+			MotionThreshold:  0.26,
+			BaselineAlpha:    0.008,
+			GridResolutionM:  0.4,
+		},
+	}
+	m := NewMapper(fp)
+	t0 := time.Now()
+
+	for i := 0; i < 8; i++ {
+		jitter := 0.0
+		if i%2 == 1 {
+			jitter = -0.5
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceLinuxIW,
+			Interface:  "wlp0s20f3",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "5a:04:4f:23:ff:4d", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, RSSI: -44.0 + jitter},
+				{SourceNode: "local", BSSID: "5a:04:4f:53:ff:4c", SSID: "applicant", Channel: 2, FreqMHz: 2417, RSSI: -41.0},
+				{SourceNode: "local", BSSID: "2a:64:1f:10:bb:2d", SSID: "Soundbar", Channel: 161, FreqMHz: 5805, RSSI: -55.0},
+			},
+		})
+	}
+	calm := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if calm.MotionState != "calm" || len(calm.Targets) != 0 {
+		t.Fatalf("expected calm with 0 targets, got state=%q targets=%+v", calm.MotionState, calm.Targets)
+	}
+
+	for i := 8; i < 16; i++ {
+		drop := -3.5
+		if i%2 == 1 {
+			drop = -6.0
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceLinuxIW,
+			Interface:  "wlp0s20f3",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "5a:04:4f:23:ff:4d", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, RSSI: -44.0 + drop},
+			},
+		})
+	}
+	activeMesh := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if activeMesh.MotionState != "active" || len(activeMesh.Targets) == 0 {
+		t.Fatalf("expected active target with auto_mesh=true, got state=%q targets=%+v", activeMesh.MotionState, activeMesh.Targets)
+	}
+
+	off := false
+	m.UpdateMeshConfig(&off, nil, nil, "", "")
+	for i := 16; i < 24; i++ {
+		drop := -4.0
+		if i%2 == 1 {
+			drop = -6.5
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceLinuxIW,
+			Interface:  "wlp0s20f3",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "5a:04:4f:23:ff:4d", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, RSSI: -44.0 + drop},
+			},
+		})
+	}
+	activeSingle := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if len(activeSingle.Links) != 1 || activeSingle.MotionState != "active" || len(activeSingle.Targets) == 0 {
+		t.Fatalf("expected active target with auto_mesh=false (1 link), got links=%d state=%q targets=%+v", len(activeSingle.Links), activeSingle.MotionState, activeSingle.Targets)
+	}
+}

@@ -604,13 +604,22 @@ impl Mapper {
             }
 
             st.delta_db = (st.filtered_rssi - st.baseline_rssi).abs();
-            let delta_term = clamp((st.delta_db - 0.85) / 6.2, 0.0, 1.0);
-            let var_term = clamp((st.std_dev - 0.55) / 2.4, 0.0, 1.0);
-            let raw_motion = clamp(
-                delta_term * 0.44 + var_term * 0.26 + st.csi_energy * 0.42,
-                0.0,
-                1.0,
-            );
+            let raw_motion = if sm.csi.is_empty() && st.csi_energy < 0.01 {
+                // RSSI-only capture (Linux iw/proc, macOS Wi-Fi): re-normalize weights across
+                // delta and variance so walking perturbations (2-6 dB) use the full 0..1 range
+                // while staying calm under idle +/- 1 dB quantization noise.
+                let delta_term = clamp((st.delta_db - 0.9) / 4.2, 0.0, 1.0);
+                let var_term = clamp((st.std_dev - 0.65) / 1.85, 0.0, 1.0);
+                clamp(delta_term * 0.62 + var_term * 0.38, 0.0, 1.0)
+            } else {
+                let delta_term = clamp((st.delta_db - 0.85) / 6.2, 0.0, 1.0);
+                let var_term = clamp((st.std_dev - 0.55) / 2.4, 0.0, 1.0);
+                clamp(
+                    delta_term * 0.44 + var_term * 0.26 + st.csi_energy * 0.42,
+                    0.0,
+                    1.0,
+                )
+            };
             st.motion_score = 0.45 * st.motion_score + 0.55 * raw_motion;
 
             // Asymmetric calm baseline recovery: recover upward when human body leaves beam.
@@ -1509,7 +1518,7 @@ impl MapperInner {
         let mut covered_bssids: HashSet<String> = HashSet::new();
 
         for st in self.signals.values() {
-            if now_ms - st.last_seen_ms > 10_000 {
+            if now_ms - st.last_seen_ms > 15_000 {
                 continue;
             }
             let Some(ap) = aps.get(&st.bssid) else {
@@ -1636,6 +1645,77 @@ impl MapperInner {
             return;
         }
 
+        // Count active sensing links to distinguish multi-link RTI intersections from
+        // single-link motion (e.g. Single-Router mode or fast connected-link perturbation).
+        let mut disturbed_sensing: Vec<&LinkState> = Vec::new();
+        for lk in links {
+            if lk.kind != "backhaul" && lk.motion_score >= 0.14 {
+                disturbed_sensing.push(lk);
+            }
+        }
+
+        if disturbed_sensing.len() == 1 {
+            let active_lk = disturbed_sensing[0];
+            let dx = active_lk.x2 - active_lk.x1;
+            let dy = active_lk.y2 - active_lk.y1;
+            let len_sq = dx * dx + dy * dy;
+
+            // Shift focus gently along the beam using signed RSSI deviation when available.
+            let bssid_hint = active_lk
+                .key
+                .strip_prefix("mesh-sense|")
+                .or_else(|| active_lk.key.split_once('|').map(|(_, b)| b))
+                .unwrap_or("");
+            let signed_delta = self
+                .signals
+                .values()
+                .find(|st| st.key == active_lk.key || (!bssid_hint.is_empty() && st.bssid == bssid_hint))
+                .map(|st| st.filtered_rssi - st.baseline_rssi)
+                .unwrap_or(0.0);
+            let t_focus = clamp(0.5 + signed_delta * 0.04, 0.24, 0.76);
+
+            for r in 0..rows {
+                let cy = (r as f64 + 0.5) * cell_h;
+                for c in 0..cols {
+                    let cx = (c as f64 + 0.5) * cell_w;
+                    let idx = r * cols + c;
+
+                    let excess = fresnel_excess_path(active_lk.x1, active_lk.y1, active_lk.x2, active_lk.y2, cx, cy);
+                    let mut val = 0.0;
+                    if excess <= 1.35 {
+                        let w = (-excess / 0.28).exp();
+                        let proj_t = if len_sq > 1e-6 {
+                            clamp(((cx - active_lk.x1) * dx + (cy - active_lk.y1) * dy) / len_sq, 0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let dt_focus = proj_t - t_focus;
+                        let along_focus = 0.78 + 0.22 * (-(dt_focus * dt_focus) / 0.16).exp();
+
+                        let mut calm_den = 0.0;
+                        for lk in links {
+                            if lk.kind == "backhaul" || lk.key == active_lk.key {
+                                continue;
+                            }
+                            let c_ex = fresnel_excess_path(lk.x1, lk.y1, lk.x2, lk.y2, cx, cy);
+                            if c_ex <= 1.35 {
+                                calm_den += (-c_ex / 0.28).exp();
+                            }
+                        }
+                        let calm_factor = 1.0 / (1.0 + 0.10 * calm_den);
+                        val = clamp(active_lk.motion_score * w * along_focus * calm_factor, 0.0, 1.0);
+                    }
+
+                    let mut blended = 0.48 * self.motion_grid.values[idx] + 0.52 * val;
+                    if blended < 0.025 {
+                        blended = 0.0;
+                    }
+                    self.motion_grid.values[idx] = round3(blended);
+                }
+            }
+            return;
+        }
+
         for r in 0..rows {
             let cy = (r as f64 + 0.5) * cell_h;
             for c in 0..cols {
@@ -1688,7 +1768,7 @@ impl MapperInner {
         let thresh = self.floorplan.calibration.motion_threshold.max(0.1);
         let mut peaks: Vec<(f64, f64, f64, &'static str)> = Vec::new();
 
-        if links.len() >= 2 {
+        if !links.is_empty() {
             let cols = self.motion_grid.cols;
             let rows = self.motion_grid.rows;
             let cell_w = self.floorplan.width_m / cols as f64;
@@ -1854,7 +1934,7 @@ impl MapperInner {
         }
         let mut live = HashMap::new();
         for st in self.signals.values() {
-            if now_ms - st.last_seen_ms <= 10_000 {
+            if now_ms - st.last_seen_ms <= 15_000 {
                 live.insert(st.bssid.clone(), st.filtered_rssi);
             }
         }
@@ -1903,7 +1983,7 @@ impl MapperInner {
         let mut w_sum = 0.0;
         let mut matched = 0usize;
         for st in self.signals.values() {
-            if now_ms - st.last_seen_ms > 10_000 {
+            if now_ms - st.last_seen_ms > 15_000 {
                 continue;
             }
             let Some(ap) = aps.get(&st.bssid) else {
@@ -2037,7 +2117,7 @@ impl MapperInner {
         let mut max_csi = 0.0_f64;
 
         for st in self.signals.values() {
-            if now_ms - st.last_seen_ms > 10_000 {
+            if now_ms - st.last_seen_ms > 15_000 {
                 continue;
             }
             rssi_sum += st.filtered_rssi;
@@ -2049,8 +2129,17 @@ impl MapperInner {
             return (0.0, -90.0, 0.0);
         }
         top_scores.sort_by(|a, b| b.total_cmp(a));
-        let n = top_scores.len().min(3);
-        let motion_index: f64 = top_scores[..n].iter().sum::<f64>() / n as f64;
+        let active_scores: Vec<f64> = top_scores
+            .iter()
+            .copied()
+            .filter(|&s| s >= 0.08)
+            .take(3)
+            .collect();
+        let motion_index = if active_scores.is_empty() {
+            top_scores[0]
+        } else {
+            active_scores.iter().sum::<f64>() / active_scores.len() as f64
+        };
         (clamp(motion_index, 0.0, 1.0), rssi_sum / active_count as f64, max_csi)
     }
 
@@ -2370,5 +2459,70 @@ mod tests {
         let snap2 = m.snapshot(cs, ss);
         assert!(snap2.targets.iter().any(|t| t.id == "target-99" && !t.active && t.trail.len() == 2));
         assert!(!snap2.targets.iter().any(|t| t.id == "target-98"));
+    }
+
+    #[test]
+    fn test_rssi_only_single_link_and_mesh_movement_creates_target() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // 1. Calm RSSI-only frames with connected router + idle neighbor APs stay calm with 0 targets.
+        for i in 0..8 {
+            let jitter = if i % 2 == 0 { 0.0 } else { -0.5 };
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::LinuxIW,
+                interface: "wlp0s20f3".into(),
+                samples: vec![
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + jitter, noise: -95.0, link_quality: 0.9, csi: Vec::new() },
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:53:ff:4c".into(), ssid: "applicant".into(), channel: 2, freq_mhz: 2417, rssi: -41.0, noise: -95.0, link_quality: 0.9, csi: Vec::new() },
+                    SignalSample { source_node: "local".into(), bssid: "2a:64:1f:10:bb:2d".into(), ssid: "Soundbar".into(), channel: 161, freq_mhz: 5805, rssi: -55.0, noise: -95.0, link_quality: 0.7, csi: Vec::new() },
+                ],
+            });
+        }
+        let calm = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(calm.motion_state, "calm");
+        assert!(calm.targets.is_empty(), "expected 0 targets when calm");
+
+        // 2. Walking perturbation on the connected RSSI-only link with auto_mesh=true spawns a target.
+        for i in 8..16 {
+            let drop = if i % 2 == 0 { -3.5 } else { -6.0 };
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::LinuxIW,
+                interface: "wlp0s20f3".into(),
+                samples: vec![
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + drop, noise: -95.0, link_quality: 0.8, csi: Vec::new() },
+                ],
+            });
+        }
+        let active_mesh = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(active_mesh.motion_state, "active");
+        assert!(
+            active_mesh.targets.iter().any(|t| t.active),
+            "expected active target during RSSI-only walking with auto_mesh=true"
+        );
+
+        // 3. Single-Router mode (auto_mesh=false, only 1 sensing link) also tracks movement targets.
+        m.update_mesh_config(Some(false), None, None, None, None);
+        for i in 16..24 {
+            let drop = if i % 2 == 0 { -4.0 } else { -6.5 };
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::LinuxIW,
+                interface: "wlp0s20f3".into(),
+                samples: vec![
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + drop, noise: -95.0, link_quality: 0.78, csi: Vec::new() },
+                ],
+            });
+        }
+        let active_single = m.snapshot(cs, ss);
+        assert_eq!(active_single.links.len(), 1);
+        assert_eq!(active_single.motion_state, "active");
+        assert!(
+            active_single.targets.iter().any(|t| t.active),
+            "expected active target during RSSI-only walking with auto_mesh=false"
+        );
     }
 }

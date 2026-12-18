@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::model::{
     Anchor, Floorplan, Point2D, SignalFrame, SignalSample, SimPerson, SimulatorState, SourceMode,
@@ -126,8 +126,8 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
         };
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("freq:") {
-            if let Ok(freq) = v.trim().split_whitespace().next().unwrap_or("").parse::<i32>() {
-                s.freq_mhz = freq;
+            if let Ok(freq) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                s.freq_mhz = freq.round() as i32;
             }
         } else if let Some(v) = trimmed.strip_prefix("signal:") {
             if let Ok(sig) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
@@ -143,7 +143,7 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
         }
     }
     flush(&mut cur, &mut has_rssi, &mut samples);
-    samples
+    dedup_samples(samples)
 }
 
 /// Parses output from `iw dev <iface> link`.
@@ -177,8 +177,8 @@ pub fn parse_iw_link(raw: &str, source_node: &str) -> Result<SignalSample, Strin
         } else if let Some(v) = trimmed.strip_prefix("SSID:") {
             ssid = v.trim().to_string();
         } else if let Some(v) = trimmed.strip_prefix("freq:") {
-            if let Ok(f) = v.trim().split_whitespace().next().unwrap_or("").parse::<i32>() {
-                freq_mhz = f;
+            if let Ok(f) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                freq_mhz = f.round() as i32;
             }
         } else if let Some(v) = trimmed.strip_prefix("signal:") {
             if let Ok(sig) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
@@ -258,7 +258,46 @@ pub fn parse_nmcli(raw: &str, source_node: &str) -> Vec<SignalSample> {
             source_node: node.to_string(),
         });
     }
-    samples
+    dedup_samples(samples)
+}
+
+fn is_placeholder_ssid(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t == "<hidden>" || t == "<connected>"
+}
+
+/// Coalesces duplicate BSSID rows emitted by `iw scan dump` or `nmcli`, preserving
+/// real SSIDs over `<hidden>` placeholders and retaining valid channel/frequency metadata.
+pub fn dedup_samples(samples: Vec<SignalSample>) -> Vec<SignalSample> {
+    let mut out: Vec<SignalSample> = Vec::with_capacity(samples.len());
+    let mut idx_by_bssid: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for sm in samples {
+        let key = sm.bssid.to_lowercase();
+        if let Some(&idx) = idx_by_bssid.get(&key) {
+            let cur = &mut out[idx];
+            let cur_placeholder = is_placeholder_ssid(&cur.ssid);
+            let new_placeholder = is_placeholder_ssid(&sm.ssid);
+            if cur_placeholder && !new_placeholder {
+                cur.ssid = sm.ssid;
+            }
+            if cur.freq_mhz == 0 && sm.freq_mhz > 0 {
+                cur.freq_mhz = sm.freq_mhz;
+            }
+            if cur.channel == 0 && sm.channel > 0 {
+                cur.channel = sm.channel;
+            }
+            // Prefer stronger RSSI only when both have equal SSID quality or new has a real SSID.
+            if (!new_placeholder || cur_placeholder) && sm.rssi > cur.rssi {
+                cur.rssi = sm.rssi;
+                cur.link_quality = sm.link_quality;
+            }
+        } else {
+            let idx = out.len();
+            idx_by_bssid.insert(key, idx);
+            out.push(sm);
+        }
+    }
+    out
 }
 
 /// Parses Linux `/proc/net/wireless` into SignalSample records.
@@ -476,75 +515,127 @@ pub fn run_linux_iw_loop(
     }
 
     set_health(&health, true, &iface, &format!("scanning interface {iface}"));
-    let mut cached_scan: Vec<SignalSample> = Vec::new();
-    let mut last_scan = Instant::now() - Duration::from_secs(10);
 
-    while !stop.load(Ordering::Relaxed) {
-        if last_scan.elapsed() >= Duration::from_millis(2500) || cached_scan.is_empty() {
-            let mut result: Result<Vec<SignalSample>, String> = Err("no scanner available".into());
-            if has_iw {
-                result = scan_with_iw(&iface);
-            }
-            if (result.is_err() || result.as_ref().map(|v| v.is_empty()).unwrap_or(false))
-                && has_nmcli
-            {
-                if let Ok(nm) = scan_with_nmcli(&iface) {
-                    if !nm.is_empty() {
-                        result = Ok(nm);
+    struct BgScanState {
+        seq: u64,
+        samples: Vec<SignalSample>,
+        err: Option<String>,
+    }
+
+    // Seed immediately with a fast cached dump so APs appear right away.
+    let initial_seed = seed_cached_linux_scan(&iface, has_iw, has_nmcli);
+    let scan_state = Arc::new(Mutex::new(BgScanState {
+        seq: if initial_seed.is_empty() { 0 } else { 1 },
+        samples: initial_seed,
+        err: None,
+    }));
+
+    // Run active AP rescans asynchronously so 4 Hz connected-link polling never stalls.
+    let bg_stop = stop.clone();
+    let bg_state = scan_state.clone();
+    let bg_iface = iface.clone();
+    thread::spawn(move || {
+        let mut iw_active_permitted = has_iw;
+        while !bg_stop.load(Ordering::Relaxed) {
+            let res = active_linux_scan(&bg_iface, has_iw, has_nmcli, &mut iw_active_permitted);
+            if let Ok(mut st) = bg_state.lock() {
+                match res {
+                    Ok(samples) if !samples.is_empty() => {
+                        st.samples = samples;
+                        st.seq = st.seq.wrapping_add(1);
+                        st.err = None;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        st.err = Some(e);
                     }
                 }
             }
-            match result {
-                Ok(samples) => {
-                    set_health(
-                        &health,
-                        true,
-                        &iface,
-                        &format!("capturing {} APs on {}", samples.len(), iface),
-                    );
-                    cached_scan = samples;
-                    last_scan = Instant::now();
+            // Wait ~3.5s between active rescans in small slices for responsive stop.
+            for _ in 0..18 {
+                if bg_stop.load(Ordering::Relaxed) {
+                    return;
                 }
-                Err(e) => {
-                    set_health(&health, false, &iface, &e);
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    });
+
+    let mut last_emitted_seq: u64 = 0;
+    let mut known_ap_count: usize = 0;
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut fresh_scan: Option<Vec<SignalSample>> = None;
+        let mut scan_err: Option<String> = None;
+        if let Ok(st) = scan_state.lock() {
+            known_ap_count = st.samples.len();
+            if st.seq != last_emitted_seq && !st.samples.is_empty() {
+                fresh_scan = Some(st.samples.clone());
+                last_emitted_seq = st.seq;
+            }
+            scan_err = st.err.clone();
+        }
+
+        // Only emit scanned neighbor APs when a fresh scan arrives so their rolling windows
+        // receive genuine RF measurements instead of repeated stale copies every 250ms.
+        let mut frame_samples = fresh_scan.unwrap_or_default();
+        let mut has_live_link = false;
+
+        if has_iw {
+            if let Ok(mut link_sample) = poll_iw_link(&iface) {
+                has_live_link = true;
+                let clean_ssid = if !is_placeholder_ssid(&link_sample.ssid) {
+                    link_sample.ssid.clone()
+                } else {
+                    frame_samples
+                        .iter()
+                        .find(|s| s.bssid.eq_ignore_ascii_case(&link_sample.bssid) && !is_placeholder_ssid(&s.ssid))
+                        .map(|s| s.ssid.clone())
+                        .unwrap_or_default()
+                };
+                if !clean_ssid.is_empty() {
+                    if !clean_ssid.to_ascii_lowercase().contains("(connected)") {
+                        link_sample.ssid = format!("{clean_ssid} (connected)");
+                    } else {
+                        link_sample.ssid = clean_ssid.clone();
+                    }
+                }
+
+                // Remove any duplicate entries for the connected BSSID before pushing the live reading.
+                frame_samples.retain(|s| !s.bssid.eq_ignore_ascii_case(&link_sample.bssid));
+                frame_samples.insert(0, link_sample);
+
+                let total_aps = known_ap_count.max(frame_samples.len());
+                if let Ok(mut h) = health.write() {
+                    h.healthy = true;
+                    h.iface_name = iface.clone();
+                    h.message = format!("live link + {total_aps} APs on {iface}");
+                    if !clean_ssid.is_empty() {
+                        h.connected_ssid = clean_ssid;
+                    }
                 }
             }
         }
 
-        let mut merged = cached_scan.clone();
-        if has_iw {
-            if let Ok(link_sample) = poll_iw_link(&iface) {
-                let mut replaced = false;
-                for s in &mut merged {
-                    if s.bssid.eq_ignore_ascii_case(&link_sample.bssid) {
-                        s.rssi = link_sample.rssi;
-                        s.link_quality = link_sample.link_quality;
-                        if link_sample.freq_mhz > 0 {
-                            s.freq_mhz = link_sample.freq_mhz;
-                            s.channel = link_sample.channel;
-                        }
-                        replaced = true;
-                        break;
-                    }
-                }
-                if !replaced {
-                    merged.push(link_sample);
-                }
+        if !has_live_link {
+            if known_ap_count > 0 {
                 set_health(
                     &health,
                     true,
                     &iface,
-                    &format!("live link + {} APs on {}", merged.len(), iface),
+                    &format!("capturing {known_ap_count} APs on {iface}"),
                 );
+            } else if let Some(e) = scan_err {
+                set_health(&health, false, &iface, &e);
             }
         }
 
-        if !merged.is_empty() {
+        if !frame_samples.is_empty() {
             let _ = tx.try_send(SignalFrame {
                 timestamp_ms: now_ms(),
                 source_mode: SourceMode::LinuxIW,
                 interface: iface.clone(),
-                samples: merged,
+                samples: frame_samples,
             });
         }
 
@@ -552,27 +643,97 @@ pub fn run_linux_iw_loop(
     }
 }
 
-fn scan_with_iw(iface: &str) -> Result<Vec<SignalSample>, String> {
-    if let Ok(out) = Command::new("iw")
-        .args(["dev", iface, "scan", "dump"])
-        .output()
-    {
+fn seed_cached_linux_scan(iface: &str, has_iw: bool, has_nmcli: bool) -> Vec<SignalSample> {
+    // When `iw` is available, keep all RSSI values in true kernel dBm rather than mixing
+    // with `nmcli`'s 0..100% synthetic dBm conversion (which creates false 5-10 dB jumps).
+    if has_iw {
+        if let Ok(samples) = scan_iw_dump(iface) {
+            return samples;
+        }
+    }
+    if has_nmcli {
+        if let Ok(samples) = scan_with_nmcli(iface, false) {
+            if !samples.is_empty() {
+                return samples;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn active_linux_scan(
+    iface: &str,
+    has_iw: bool,
+    has_nmcli: bool,
+    iw_active_permitted: &mut bool,
+) -> Result<Vec<SignalSample>, String> {
+    if has_iw && *iw_active_permitted {
+        let out = Command::new("iw")
+            .args(["dev", iface, "scan"])
+            .output()
+            .map_err(|e| format!("failed to run iw: {e}"))?;
         if out.status.success() {
             let samples = parse_iw_scan(&String::from_utf8_lossy(&out.stdout), "local");
             if !samples.is_empty() {
                 return Ok(samples);
             }
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+            if stderr.contains("operation not permitted") || stderr.contains("permission denied") {
+                *iw_active_permitted = false;
+            }
         }
     }
+
+    if has_nmcli {
+        if let Ok(nm_samples) = scan_with_nmcli(iface, true) {
+            // NetworkManager rescan refreshes the kernel BSS cache; prefer `iw scan dump`
+            // for consistent true hardware dBm, filling any missing SSIDs from nmcli.
+            if has_iw {
+                if let Ok(mut iw_samples) = scan_iw_dump(iface) {
+                    if !iw_samples.is_empty() {
+                        let nm_ssids: std::collections::HashMap<String, String> = nm_samples
+                            .iter()
+                            .filter(|s| !is_placeholder_ssid(&s.ssid))
+                            .map(|s| (s.bssid.to_lowercase(), s.ssid.clone()))
+                            .collect();
+                        for s in &mut iw_samples {
+                            if is_placeholder_ssid(&s.ssid) {
+                                if let Some(real) = nm_ssids.get(&s.bssid.to_lowercase()) {
+                                    s.ssid = real.clone();
+                                }
+                            }
+                        }
+                        return Ok(iw_samples);
+                    }
+                }
+            }
+            if !nm_samples.is_empty() {
+                return Ok(nm_samples);
+            }
+        }
+    }
+
+    if has_iw {
+        let dump = scan_iw_dump(iface)?;
+        if !dump.is_empty() {
+            return Ok(dump);
+        }
+    }
+
+    Err(format!(
+        "iw/nmcli scan returned no APs on {iface} (tip: run sudo setcap cap_net_admin,cap_net_raw+eip ./wavemap)"
+    ))
+}
+
+fn scan_iw_dump(iface: &str) -> Result<Vec<SignalSample>, String> {
     let out = Command::new("iw")
-        .args(["dev", iface, "scan"])
+        .args(["dev", iface, "scan", "dump"])
         .output()
-        .map_err(|e| format!("failed to run iw: {e}"))?;
+        .map_err(|e| format!("failed to run iw scan dump: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!(
-            "iw scan failed on {iface}: {stderr} (tip: run sudo setcap cap_net_admin,cap_net_raw+eip ./wavemap)"
-        ));
+        return Err(format!("iw scan dump failed on {iface}: {stderr}"));
     }
     Ok(parse_iw_scan(&String::from_utf8_lossy(&out.stdout), "local"))
 }
@@ -588,7 +749,8 @@ fn poll_iw_link(iface: &str) -> Result<SignalSample, String> {
     parse_iw_link(&String::from_utf8_lossy(&out.stdout), "local")
 }
 
-fn scan_with_nmcli(iface: &str) -> Result<Vec<SignalSample>, String> {
+fn scan_with_nmcli(iface: &str, rescan: bool) -> Result<Vec<SignalSample>, String> {
+    let rescan_arg = if rescan { "yes" } else { "no" };
     let out = Command::new("nmcli")
         .args([
             "-t",
@@ -601,6 +763,8 @@ fn scan_with_nmcli(iface: &str) -> Result<Vec<SignalSample>, String> {
             "list",
             "ifname",
             iface,
+            "--rescan",
+            rescan_arg,
         ])
         .output()
         .map_err(|e| e.to_string())?;
@@ -1236,6 +1400,30 @@ mod tests {
         assert_eq!(link.channel, 44);
         assert_eq!(link.rssi, -51.0);
         assert!(parse_iw_link("Not connected.\n", "local").is_err());
+
+        // Verify float freq parsing (e.g. 5805.0) and duplicate BSSID deduplication.
+        let dup_raw = "BSS 5a:04:4f:23:ff:4d(on wlp0s20f3) -- associated\n\
+                       \tfreq: 5805.0\n\
+                       \tsignal: -47.00 dBm\n\
+                       \tSSID: loudest\n\
+                       \tDS Parameter set: channel 161\n\
+                       BSS 5a:04:4f:23:ff:4d(on wlp0s20f3)\n\
+                       \tfreq: 5805.0\n\
+                       \tsignal: -45.00 dBm\n\
+                       \tDS Parameter set: channel 161\n";
+        let deduped = parse_iw_scan(dup_raw, "local");
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].ssid, "loudest");
+        assert_eq!(deduped[0].freq_mhz, 5805);
+        assert_eq!(deduped[0].channel, 161);
+
+        let float_link = parse_iw_link(
+            "Connected to 5a:04:4f:23:ff:4d (on wlp0s20f3)\n\tSSID: loudest\n\tfreq: 5805.0\n\tsignal: -44 dBm\n",
+            "local",
+        )
+        .expect("float freq iw link should parse");
+        assert_eq!(float_link.freq_mhz, 5805);
+        assert_eq!(float_link.channel, 161);
     }
 
     #[test]

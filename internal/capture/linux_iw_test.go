@@ -67,3 +67,31 @@ AA:BB:CC:DD:EE:FF:My:Colon:SSID:6:2437 MHz:50
 		t.Fatalf("unexpected nmcli[1]: %+v", got[1])
 	}
 }
+
+func TestParseIWFloatFreqAndDedup(t *testing.T) {
+	dupRaw := `BSS 5a:04:4f:23:ff:4d(on wlp0s20f3) -- associated
+	freq: 5805.0
+	signal: -47.00 dBm
+	SSID: loudest
+	DS Parameter set: channel 161
+BSS 5a:04:4f:23:ff:4d(on wlp0s20f3)
+	freq: 5805.0
+	signal: -45.00 dBm
+	DS Parameter set: channel 161
+`
+	got := ParseIWScan(dupRaw, "local")
+	if len(got) != 1 {
+		t.Fatalf("expected 1 deduplicated sample, got %d (%+v)", len(got), got)
+	}
+	if got[0].SSID != "loudest" || got[0].FreqMHz != 5805 || got[0].Channel != 161 {
+		t.Fatalf("unexpected deduplicated sample: %+v", got[0])
+	}
+
+	link, err := ParseIWLink("Connected to 5a:04:4f:23:ff:4d (on wlp0s20f3)\n\tSSID: loudest\n\tfreq: 5805.0\n\tsignal: -44 dBm\n", "local")
+	if err != nil {
+		t.Fatalf("unexpected float freq iw link error: %v", err)
+	}
+	if link.FreqMHz != 5805 || link.Channel != 161 {
+		t.Fatalf("unexpected float freq link: %+v", link)
+	}
+}
