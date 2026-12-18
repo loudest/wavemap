@@ -197,21 +197,24 @@ try:
     req_json("DELETE", "/api/fingerprints")
     print("  fingerprints api ok")
 
-    # 7. Security & vulnerability checks (headers, CSRF, body cap, JSON depth, interface traversal)
+    # 7. Security & vulnerability checks (headers, DNS rebinding, CSRF, cross-site reads, body cap, JSON depth, interface traversal)
     with urllib.request.urlopen(base_url + "/", timeout=5.0) as sec_resp:
         hdrs = {k.lower(): v for k, v in sec_resp.headers.items()}
         assert "script-src 'self'" in hdrs.get("content-security-policy", ""), f"missing CSP: {hdrs}"
         assert hdrs.get("x-content-type-options", "").lower() == "nosniff", f"missing nosniff: {hdrs}"
         assert hdrs.get("x-frame-options", "").upper() == "DENY", f"missing X-Frame-Options: {hdrs}"
         assert hdrs.get("referrer-policy", "").lower() == "no-referrer", f"missing Referrer-Policy: {hdrs}"
+        assert hdrs.get("cross-origin-resource-policy", "").lower() == "same-origin", f"missing CORP: {hdrs}"
+        assert hdrs.get("cross-origin-opener-policy", "").lower() == "same-origin", f"missing COOP: {hdrs}"
 
     def expect_status(method, path, raw_body, extra_headers, expected_code):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
         try:
             hdrs = dict(extra_headers)
-            hdrs["Content-Length"] = str(len(raw_body))
+            if raw_body:
+                hdrs["Content-Length"] = str(len(raw_body))
             try:
-                conn.request(method, path, body=raw_body, headers=hdrs)
+                conn.request(method, path, body=raw_body if raw_body else None, headers=hdrs)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             resp = conn.getresponse()
@@ -221,6 +224,10 @@ try:
             conn.close()
         assert got == expected_code, f"{method} {path} expected HTTP {expected_code}, got {got}"
 
+    expect_status("GET", "/api/state", b"", {"Host": f"attacker.example:{port}"}, 403)
+    expect_status("GET", "/api/stream", b"", {"Host": f"attacker.example:{port}"}, 403)
+    expect_status("GET", "/api/state", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
+    expect_status("GET", "/api/stream", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Origin": "https://evil.example"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"linux_iw","interface":"../etc/passwd"}', {"Content-Type": "application/json"}, 400)

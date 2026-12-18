@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -16,6 +18,39 @@ import (
 	"wavemap/internal/model"
 	"wavemap/internal/rfmath"
 )
+
+var (
+	trustedIWPaths    = []string{"/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", "/bin/iw"}
+	trustedNMCLIPaths = []string{"/usr/bin/nmcli", "/bin/nmcli", "/usr/sbin/nmcli", "/sbin/nmcli"}
+)
+
+// IsTrustedExecutablePath verifies that path is an absolute path to a regular,
+// executable file that is not group- or world-writable.
+func IsTrustedExecutablePath(path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	perm := info.Mode().Perm()
+	if (perm&0o111) == 0 || (perm&0o022) != 0 {
+		return false
+	}
+	return true
+}
+
+// ResolveTrustedBinary picks the first trusted system binary from fixed absolute paths
+// rather than consulting an untrusted PATH while running with Linux capabilities.
+func ResolveTrustedBinary(candidates []string) (string, bool) {
+	for _, cand := range candidates {
+		if IsTrustedExecutablePath(cand) {
+			return cand, true
+		}
+	}
+	return "", false
+}
 
 var (
 	iwBSSHeaderRe = regexp.MustCompile(`^BSS\s+([0-9a-fA-F:]{17})`)
@@ -92,10 +127,10 @@ func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame)
 	s.iface = validIface
 	s.mu.Unlock()
 
-	iwPath, iwErr := exec.LookPath("iw")
-	nmcliPath, nmcliErr := exec.LookPath("nmcli")
-	if iwErr != nil && nmcliErr != nil {
-		s.setStatus(false, "neither 'iw' nor 'nmcli' found; install with: sudo apt install iw")
+	iwPath, hasIW := ResolveTrustedBinary(trustedIWPaths)
+	nmcliPath, hasNMCLI := ResolveTrustedBinary(trustedNMCLIPaths)
+	if !hasIW && !hasNMCLI {
+		s.setStatus(false, "neither 'iw' nor 'nmcli' found in trusted system paths; install with: sudo apt install iw")
 		<-ctx.Done()
 		return nil
 	}
@@ -113,19 +148,19 @@ func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame)
 	}
 
 	bg := &bgScanState{}
-	if seed := s.seedCachedScan(ctx, iwPath, iwErr == nil, nmcliPath, nmcliErr == nil); len(seed) > 0 {
+	if seed := s.seedCachedScan(ctx, iwPath, hasIW, nmcliPath, hasNMCLI); len(seed) > 0 {
 		bg.samples = seed
 		bg.seq = 1
 	}
 
 	// Run active rescans asynchronously so 4 Hz connected-link polling never stalls.
 	go func() {
-		iwActivePermitted := iwErr == nil
+		iwActivePermitted := hasIW
 		for {
 			if ctx.Err() != nil {
 				return
 			}
-			samples, err := s.activeScan(ctx, iwPath, iwErr == nil, nmcliPath, nmcliErr == nil, &iwActivePermitted)
+			samples, err := s.activeScan(ctx, iwPath, hasIW, nmcliPath, hasNMCLI, &iwActivePermitted)
 			bg.mu.Lock()
 			if err == nil && len(samples) > 0 {
 				bg.samples = samples
@@ -188,7 +223,7 @@ func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame)
 			frameSamples := freshScan
 			hasLiveLink := false
 
-			if iwErr == nil {
+			if hasIW {
 				if linkSamples, err := s.pollIWLinkSamples(ctx, iwPath); err == nil && len(linkSamples) > 0 {
 					hasLiveLink = true
 					liveBSSIDs := make(map[string]bool, len(linkSamples))

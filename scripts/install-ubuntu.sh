@@ -69,7 +69,7 @@ if [[ -f "$ROOT_DIR/deploy/wavemap.service" ]]; then
   install -m 0644 "$ROOT_DIR/deploy/wavemap.service" /etc/systemd/system/wavemap.service
   systemctl daemon-reload
   systemctl enable --now wavemap.service
-  echo "WaveMap service started! Open http://$(hostname -I | awk '{print $1}'):8080"
+  echo "WaveMap service started on http://127.0.0.1:8080 (for remote access, tunnel via: ssh -L 8080:127.0.0.1:8080 user@host)"
 else
-  echo "Installed /usr/local/bin/wavemap. Run with: wavemap --listen :8080"
+  echo "Installed /usr/local/bin/wavemap. Run with: wavemap --listen 127.0.0.1:8080"
 fi

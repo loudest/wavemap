@@ -32,7 +32,7 @@ func TestServerAPIsAndSSE(t *testing.T) {
 	time.Sleep(350 * time.Millisecond)
 
 	// 1. GET / serves embedded index.html
-	req := httptest.NewRequest("GET", "/", nil)
+	req := httptest.NewRequest("GET", "http://127.0.0.1:8080/", nil)
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "WaveMap") {
@@ -40,7 +40,7 @@ func TestServerAPIsAndSSE(t *testing.T) {
 	}
 
 	// 2. GET /api/state returns floorplan and live telemetry
-	req = httptest.NewRequest("GET", "/api/state", nil)
+	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/api/state", nil)
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -60,7 +60,7 @@ func TestServerAPIsAndSSE(t *testing.T) {
 
 	// 3. POST /api/fingerprints records a survey point
 	fpBody := bytes.NewBufferString(`{"x":3.5,"y":2.5,"label":"Sofa"}`)
-	req = httptest.NewRequest("POST", "/api/fingerprints", fpBody)
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/fingerprints", fpBody)
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -69,7 +69,7 @@ func TestServerAPIsAndSSE(t *testing.T) {
 
 	// 4. POST /api/ingest accepts external CSI/RSSI JSON
 	ingestBody := bytes.NewBufferString(`{"source_node":"node-west","bssid":"aa:bb:cc:11:22:01","rssi":-58.5,"csi":[20,21,22,23]}`)
-	req = httptest.NewRequest("POST", "/api/ingest", ingestBody)
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/ingest", ingestBody)
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusAccepted {
@@ -79,7 +79,7 @@ func TestServerAPIsAndSSE(t *testing.T) {
 	// 5. GET /api/stream emits an initial SSE data event
 	streamCtx, streamCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer streamCancel()
-	req = httptest.NewRequest("GET", "/api/stream", nil).WithContext(streamCtx)
+	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/api/stream", nil).WithContext(streamCtx)
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if !strings.HasPrefix(rr.Body.String(), "data: {") {
@@ -103,7 +103,7 @@ func TestServerSecurityHardening(t *testing.T) {
 	srv.StartBackground(ctx)
 
 	// 1. Security headers present on HTML and JSON responses.
-	req := httptest.NewRequest("GET", "/api/health", nil)
+	req := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/health", nil)
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -121,10 +121,15 @@ func TestServerSecurityHardening(t *testing.T) {
 	if rr.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("missing Referrer-Policy")
 	}
+	if rr.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" {
+		t.Fatalf("missing Cross-Origin-Resource-Policy same-origin")
+	}
+	if rr.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" {
+		t.Fatalf("missing Cross-Origin-Opener-Policy same-origin")
+	}
 
 	// 2. Cross-origin CSRF blocked with 403; same-origin loopback allowed.
-	req = httptest.NewRequest("POST", "/api/source", strings.NewReader(`{"mode":"simulator"}`))
-	req.Host = "127.0.0.1:8080"
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/source", strings.NewReader(`{"mode":"simulator"}`))
 	req.Header.Set("Origin", "https://evil.example")
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
@@ -132,8 +137,7 @@ func TestServerSecurityHardening(t *testing.T) {
 		t.Fatalf("expected 403 for cross-origin Origin, got %d", rr.Code)
 	}
 
-	req = httptest.NewRequest("POST", "/api/source", strings.NewReader(`{"mode":"simulator"}`))
-	req.Host = "127.0.0.1:8080"
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/source", strings.NewReader(`{"mode":"simulator"}`))
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
@@ -141,8 +145,17 @@ func TestServerSecurityHardening(t *testing.T) {
 		t.Fatalf("expected 403 for cross-site Sec-Fetch-Site, got %d", rr.Code)
 	}
 
-	req = httptest.NewRequest("POST", "/api/calibration/baseline", strings.NewReader(`{"duration_sec":1}`))
-	req.Host = "127.0.0.1:8080"
+	// Duplicate Origin header must be blocked.
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/source", strings.NewReader(`{"mode":"simulator"}`))
+	req.Header.Add("Origin", "https://evil.example")
+	req.Header.Add("Origin", "http://127.0.0.1:8080")
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for duplicate Origin headers, got %d", rr.Code)
+	}
+
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/calibration/baseline", strings.NewReader(`{"duration_sec":1}`))
 	req.Header.Set("Origin", "http://localhost:8080")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	rr = httptest.NewRecorder()
@@ -151,9 +164,55 @@ func TestServerSecurityHardening(t *testing.T) {
 		t.Fatalf("expected 200 for same-origin loopback request, got %d (%s)", rr.Code, rr.Body.String())
 	}
 
+	// 2b. DNS rebinding protection on loopback listener (GET, SSE, and POST with matching foreign Origin).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{"GET", "/api/state"},
+		{"GET", "/api/stream"},
+		{"POST", "/api/source"},
+	} {
+		req = httptest.NewRequest(tc.method, "http://attacker.example:8080"+tc.path, strings.NewReader(`{"mode":"simulator"}`))
+		req.Header.Set("Origin", "http://attacker.example:8080")
+		rr = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for DNS rebinding %s %s, got %d", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	// 2c. Cross-site sensitive read probing blocked on /api/state, /api/stream, /api/recordings.
+	for _, p := range []string{"/api/state", "/api/stream", "/api/recordings"} {
+		req = httptest.NewRequest("GET", "http://127.0.0.1:8080"+p, nil)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rr = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-site GET %s, got %d", p, rr.Code)
+		}
+	}
+
+	// 2d. Non-loopback LAN listener permits LAN Host headers.
+	lanSrv, err := New(Config{
+		ListenAddr:  "0.0.0.0:8080",
+		DataDir:     t.TempDir(),
+		InitialMode: model.SourceSimulator,
+		BroadcastHz: 10,
+	})
+	if err != nil {
+		t.Fatalf("failed to create LAN server: %v", err)
+	}
+	req = httptest.NewRequest("GET", "http://192.168.1.50:8080/api/health", nil)
+	rr = httptest.NewRecorder()
+	lanSrv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on LAN listener for LAN Host, got %d", rr.Code)
+	}
+
 	// 3. Oversized request body (> 1 MiB) rejected with 413.
 	huge := `{"label":"` + strings.Repeat("A", maxRequestBodyBytes+2048) + `"}`
-	req = httptest.NewRequest("POST", "/api/recordings/start", strings.NewReader(huge))
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/recordings/start", strings.NewReader(huge))
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusRequestEntityTooLarge {
@@ -162,14 +221,14 @@ func TestServerSecurityHardening(t *testing.T) {
 
 	// 4. Malicious interface names and invalid UDP addr rejected with 400.
 	for _, bad := range []string{"../etc/passwd", "-help", "en0;id", "wlan0/../../etc", "too_long_interface_name"} {
-		req = httptest.NewRequest("POST", "/api/source", strings.NewReader(`{"mode":"linux_iw","interface":"`+bad+`"}`))
+		req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/source", strings.NewReader(`{"mode":"linux_iw","interface":"`+bad+`"}`))
 		rr = httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rr, req)
 		if rr.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for malicious interface %q, got %d", bad, rr.Code)
 		}
 	}
-	req = httptest.NewRequest("POST", "/api/source", strings.NewReader(`{"mode":"udp_csi","udp_addr":"bad host:99999"}`))
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/source", strings.NewReader(`{"mode":"udp_csi","udp_addr":"bad host:99999"}`))
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusBadRequest {
@@ -177,7 +236,7 @@ func TestServerSecurityHardening(t *testing.T) {
 	}
 
 	// 5. Path traversal on recording replay blocked without leaking filesystem path.
-	req = httptest.NewRequest("POST", "/api/recordings/replay", strings.NewReader(`{"name":"../floorplan.json"}`))
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/recordings/replay", strings.NewReader(`{"name":"../floorplan.json"}`))
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusNotFound {
@@ -188,7 +247,7 @@ func TestServerSecurityHardening(t *testing.T) {
 	}
 
 	// 6. Out-of-range RSSI rejected on /api/ingest.
-	req = httptest.NewRequest("POST", "/api/ingest", strings.NewReader(`{"bssid":"aa:bb:cc:11:22:33","rssi":-9999}`))
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/ingest", strings.NewReader(`{"bssid":"aa:bb:cc:11:22:33","rssi":-9999}`))
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusBadRequest {

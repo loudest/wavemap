@@ -1191,7 +1191,7 @@ mod corewlan {
             let client = msg0_ptr(client_cls, "sharedWiFiClient");
             let names = msg0_ptr(client, "interfaceNames");
             if !names.is_null() {
-                let count = msg0_usize(names, "count");
+                let count = msg0_usize(names, "count").min(64);
                 for i in 0..count {
                     let item = msg1_usize_ptr(names, "objectAtIndex:", i);
                     if let Some(s) = nsstring_to_string(item) {
@@ -1313,7 +1313,7 @@ mod corewlan {
                 }
                 if !set.is_null() {
                     let arr = msg0_ptr(set, "allObjects");
-                    let count = msg0_usize(arr, "count");
+                    let count = msg0_usize(arr, "count").min(512);
                     raw_list.reserve(count);
 
                     for i in 0..count {

@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	maxFloorplanBytes     = 2 * 1024 * 1024
 	maxRecordingBytes     = 50 * 1024 * 1024
 	maxReplayFrames       = 20000
 	maxRecordingPrefixLen = 48
@@ -78,13 +79,21 @@ func (s *Store) floorplanPath() string {
 
 // LoadFloorplan loads the saved floorplan or returns the default single-room 3D preset.
 func (s *Store) LoadFloorplan() (model.Floorplan, error) {
-	raw, err := os.ReadFile(s.floorplanPath())
+	path := s.floorplanPath()
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fp := PresetFloorplan("room")
 			_ = s.SaveFloorplan(fp)
 			return fp, nil
 		}
+		return model.Floorplan{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxFloorplanBytes {
+		return model.Floorplan{}, fmt.Errorf("invalid floorplan file")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		return model.Floorplan{}, err
 	}
 	var fp model.Floorplan
@@ -97,7 +106,7 @@ func (s *Store) LoadFloorplan() (model.Floorplan, error) {
 	return fp, nil
 }
 
-// SaveFloorplan persists the floorplan atomically to disk.
+// SaveFloorplan persists the floorplan atomically to disk with private 0600 permissions.
 func (s *Store) SaveFloorplan(fp model.Floorplan) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -106,11 +115,25 @@ func (s *Store) SaveFloorplan(fp model.Floorplan) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.floorplanPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(s.dataDir, "floorplan-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.floorplanPath())
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, s.floorplanPath()); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // StartRecording opens a new JSONL file to record incoming SignalFrames.
@@ -133,10 +156,28 @@ func (s *Store) StartRecording(label string) (string, error) {
 	if safe == "" {
 		safe = "capture"
 	}
-	name := fmt.Sprintf("%s-%s.jsonl", safe, time.Now().Format("20060102-150405"))
-	f, err := os.OpenFile(filepath.Join(s.recordDir, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return "", err
+	ts := time.Now().Format("20060102-150405")
+	var (
+		name string
+		f    *os.File
+		err  error
+	)
+	for attempt := 0; attempt < 32; attempt++ {
+		if attempt == 0 {
+			name = fmt.Sprintf("%s-%s.jsonl", safe, ts)
+		} else {
+			name = fmt.Sprintf("%s-%s-%d.jsonl", safe, ts, attempt)
+		}
+		f, err = os.OpenFile(filepath.Join(s.recordDir, name), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+	}
+	if f == nil {
+		return "", fmt.Errorf("failed to create recording file")
 	}
 	s.recFile = f
 	s.recName = name

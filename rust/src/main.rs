@@ -16,7 +16,7 @@ use crate::capture::{detect_wireless_interfaces, validate_source_wifi_interface}
 use crate::json::Json;
 use crate::model::SourceMode;
 use crate::rfmath::round2;
-use crate::server::{AppServer, ServerConfig};
+use crate::server::{AppServer, ServerConfig, is_loopback_listen_addr};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -102,12 +102,14 @@ fn main() {
         format!("http://{listen_addr}")
     };
 
+    let loopback_only = is_loopback_listen_addr(&bind_addr);
     let srv = match AppServer::new(ServerConfig {
         data_dir,
         initial_mode: mode,
         interface: iface,
         udp_addr,
         broadcast_hz: hz,
+        loopback_only,
     }) {
         Ok(s) => s,
         Err(e) => {

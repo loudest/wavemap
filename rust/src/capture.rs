@@ -54,6 +54,41 @@ pub fn is_valid_udp_addr(addr: &str) -> bool {
     bare.parse::<IpAddr>().is_ok()
 }
 
+/// Checks that a candidate binary is an absolute path to a regular, executable file
+/// that is not group-writable or world-writable (prevents privileged PATH/binary hijacking).
+pub fn is_trusted_executable_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) == 0 || (mode & 0o022) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves the first trusted system binary from a fixed list of absolute paths
+/// instead of consulting an untrusted `$PATH` while holding Linux capabilities.
+pub fn resolve_trusted_binary<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|cand| is_trusted_executable_path(Path::new(cand)))
+}
+
+const TRUSTED_IW_PATHS: &[&str] = &["/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", "/bin/iw"];
+const TRUSTED_NMCLI_PATHS: &[&str] = &["/usr/bin/nmcli", "/bin/nmcli", "/usr/sbin/nmcli", "/sbin/nmcli"];
+
 /// Strips ASCII control characters and bounds untrusted external labels (SSIDs, nodes, BSSIDs).
 pub fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
@@ -918,14 +953,16 @@ pub fn run_linux_iw_loop(
     };
     set_health(&health, false, &iface, &format!("initializing Linux Wi-Fi on {iface}"));
 
-    let has_iw = Command::new("iw").arg("--version").output().is_ok();
-    let has_nmcli = Command::new("nmcli").arg("--version").output().is_ok();
-    if !has_iw && !has_nmcli {
+    let iw_bin = resolve_trusted_binary(TRUSTED_IW_PATHS)
+        .filter(|p| Command::new(p).arg("--version").output().is_ok());
+    let nmcli_bin = resolve_trusted_binary(TRUSTED_NMCLI_PATHS)
+        .filter(|p| Command::new(p).arg("--version").output().is_ok());
+    if iw_bin.is_none() && nmcli_bin.is_none() {
         set_health(
             &health,
             false,
             &iface,
-            "neither 'iw' nor 'nmcli' found; install with: sudo apt install iw",
+            "neither 'iw' nor 'nmcli' found in trusted system paths; install with: sudo apt install iw",
         );
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(200));
@@ -942,7 +979,7 @@ pub fn run_linux_iw_loop(
     }
 
     // Seed immediately with a fast cached dump so APs appear right away.
-    let initial_seed = seed_cached_linux_scan(&iface, has_iw, has_nmcli);
+    let initial_seed = seed_cached_linux_scan(&iface, iw_bin, nmcli_bin);
     let scan_state = Arc::new(Mutex::new(BgScanState {
         seq: if initial_seed.is_empty() { 0 } else { 1 },
         samples: initial_seed,
@@ -954,9 +991,9 @@ pub fn run_linux_iw_loop(
     let bg_state = scan_state.clone();
     let bg_iface = iface.clone();
     thread::spawn(move || {
-        let mut iw_active_permitted = has_iw;
+        let mut iw_active_permitted = iw_bin.is_some();
         while !bg_stop.load(Ordering::Relaxed) {
-            let res = active_linux_scan(&bg_iface, has_iw, has_nmcli, &mut iw_active_permitted);
+            let res = active_linux_scan(&bg_iface, iw_bin, nmcli_bin, &mut iw_active_permitted);
             if let Ok(mut st) = bg_state.lock() {
                 match res {
                     Ok(samples) if !samples.is_empty() => {
@@ -1008,8 +1045,8 @@ pub fn run_linux_iw_loop(
         let mut frame_samples = fresh_scan.unwrap_or_default();
         let mut has_live_link = false;
 
-        if has_iw {
-            if let Ok(mut link_samples) = poll_iw_link_samples(&iface) {
+        if let Some(iw_path) = iw_bin {
+            if let Ok(mut link_samples) = poll_iw_link_samples(iw_path, &iface) {
                 has_live_link = !link_samples.is_empty();
                 let mut connected_ssid = String::new();
                 for link_sample in &mut link_samples {
@@ -1086,16 +1123,20 @@ pub fn run_linux_iw_loop(
     }
 }
 
-fn seed_cached_linux_scan(iface: &str, has_iw: bool, has_nmcli: bool) -> Vec<SignalSample> {
+fn seed_cached_linux_scan(
+    iface: &str,
+    iw_bin: Option<&str>,
+    nmcli_bin: Option<&str>,
+) -> Vec<SignalSample> {
     // When `iw` is available, keep all RSSI values in true kernel dBm rather than mixing
     // with `nmcli`'s 0..100% synthetic dBm conversion (which creates false 5-10 dB jumps).
-    if has_iw {
-        if let Ok(samples) = scan_iw_dump(iface) {
+    if let Some(iw_path) = iw_bin {
+        if let Ok(samples) = scan_iw_dump(iw_path, iface) {
             return samples;
         }
     }
-    if has_nmcli {
-        if let Ok(samples) = scan_with_nmcli(iface, false) {
+    if let Some(nmcli_path) = nmcli_bin {
+        if let Ok(samples) = scan_with_nmcli(nmcli_path, iface, false) {
             if !samples.is_empty() {
                 return samples;
             }
@@ -1106,12 +1147,12 @@ fn seed_cached_linux_scan(iface: &str, has_iw: bool, has_nmcli: bool) -> Vec<Sig
 
 fn active_linux_scan(
     iface: &str,
-    has_iw: bool,
-    has_nmcli: bool,
+    iw_bin: Option<&str>,
+    nmcli_bin: Option<&str>,
     iw_active_permitted: &mut bool,
 ) -> Result<Vec<SignalSample>, String> {
-    if has_iw && *iw_active_permitted {
-        let out = Command::new("iw")
+    if let Some(iw_path) = iw_bin.filter(|_| *iw_active_permitted) {
+        let out = Command::new(iw_path)
             .args(["dev", iface, "scan"])
             .output()
             .map_err(|e| format!("failed to run iw: {e}"))?;
@@ -1128,12 +1169,12 @@ fn active_linux_scan(
         }
     }
 
-    if has_nmcli {
-        if let Ok(nm_samples) = scan_with_nmcli(iface, true) {
+    if let Some(nmcli_path) = nmcli_bin {
+        if let Ok(nm_samples) = scan_with_nmcli(nmcli_path, iface, true) {
             // NetworkManager rescan refreshes the kernel BSS cache; prefer `iw scan dump`
             // for consistent true hardware dBm, filling any missing SSIDs from nmcli.
-            if has_iw {
-                if let Ok(mut iw_samples) = scan_iw_dump(iface) {
+            if let Some(iw_path) = iw_bin {
+                if let Ok(mut iw_samples) = scan_iw_dump(iw_path, iface) {
                     if !iw_samples.is_empty() {
                         let nm_ssids: std::collections::HashMap<String, String> = nm_samples
                             .iter()
@@ -1157,8 +1198,8 @@ fn active_linux_scan(
         }
     }
 
-    if has_iw {
-        let dump = scan_iw_dump(iface)?;
+    if let Some(iw_path) = iw_bin {
+        let dump = scan_iw_dump(iw_path, iface)?;
         if !dump.is_empty() {
             return Ok(dump);
         }
@@ -1169,8 +1210,8 @@ fn active_linux_scan(
     ))
 }
 
-fn scan_iw_dump(iface: &str) -> Result<Vec<SignalSample>, String> {
-    let out = Command::new("iw")
+fn scan_iw_dump(iw_path: &str, iface: &str) -> Result<Vec<SignalSample>, String> {
+    let out = Command::new(iw_path)
         .args(["dev", iface, "scan", "dump"])
         .output()
         .map_err(|e| format!("failed to run iw scan dump: {e}"))?;
@@ -1181,8 +1222,8 @@ fn scan_iw_dump(iface: &str) -> Result<Vec<SignalSample>, String> {
     Ok(parse_iw_scan(&String::from_utf8_lossy(&out.stdout), "local"))
 }
 
-fn poll_iw_link_samples(iface: &str) -> Result<Vec<SignalSample>, String> {
-    let out = Command::new("iw")
+fn poll_iw_link_samples(iw_path: &str, iface: &str) -> Result<Vec<SignalSample>, String> {
+    let out = Command::new(iw_path)
         .args(["dev", iface, "link"])
         .output()
         .map_err(|e| e.to_string())?;
@@ -1192,9 +1233,9 @@ fn poll_iw_link_samples(iface: &str) -> Result<Vec<SignalSample>, String> {
     parse_iw_link_samples(&String::from_utf8_lossy(&out.stdout), "local")
 }
 
-fn scan_with_nmcli(iface: &str, rescan: bool) -> Result<Vec<SignalSample>, String> {
+fn scan_with_nmcli(nmcli_path: &str, iface: &str, rescan: bool) -> Result<Vec<SignalSample>, String> {
     let rescan_arg = if rescan { "yes" } else { "no" };
-    let out = Command::new("nmcli")
+    let out = Command::new(nmcli_path)
         .args([
             "-t",
             "-e",
@@ -1441,7 +1482,7 @@ impl SimulatorController {
     }
 
     pub fn status_text(&self) -> String {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let st = if inner.paused { "paused" } else { "running" };
         format!(
             "RF simulator {st} ({} virtual walker(s), {:.1}x speed)",
@@ -1451,7 +1492,7 @@ impl SimulatorController {
     }
 
     pub fn state(&self, active: bool) -> SimulatorState {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let people = inner
             .walkers
             .iter()
@@ -1479,7 +1520,7 @@ impl SimulatorController {
         speed_scale: Option<f64>,
         person_count: Option<usize>,
     ) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = paused {
             inner.paused = p;
         }
@@ -1519,7 +1560,7 @@ impl SimulatorController {
     }
 
     pub fn step_and_synthesize(&self, now_ms: i64, dt: f64, fp: &Floorplan) -> SignalFrame {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.phase += dt * 4.5;
 
         if !inner.paused {
@@ -2039,5 +2080,39 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&eth_only);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_trusted_binary_rejects_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("wavemap-bin-sec-{}", now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("good-tool");
+        fs::write(&good, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_ww = dir.join("world-writable");
+        fs::write(&bad_ww, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bad_ww, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let bad_noexec = dir.join("no-exec");
+        fs::write(&bad_noexec, "plain").unwrap();
+        fs::set_permissions(&bad_noexec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(is_trusted_executable_path(&good));
+        assert!(!is_trusted_executable_path(&bad_ww));
+        assert!(!is_trusted_executable_path(&bad_noexec));
+        assert!(!is_trusted_executable_path(Path::new("relative/iw")));
+
+        let good_str = good.to_string_lossy().to_string();
+        let bad_str = bad_ww.to_string_lossy().to_string();
+        let picked = resolve_trusted_binary(&[bad_str.as_str(), good_str.as_str()]);
+        assert_eq!(picked, Some(good_str.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

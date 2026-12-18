@@ -107,7 +107,8 @@ struct SignalTracker {
 const DEFAULT_TRAIL_RETENTION_MIN: i32 = 10;
 const MIN_TRAIL_RETENTION_MIN: i32 = 1;
 const MAX_TRAIL_RETENTION_MIN: i32 = 60;
-const MAX_TRAIL_POINTS: usize = 3600;
+const MAX_TRAIL_POINTS: usize = 900;
+const MAX_FADED_TRAILS: usize = 8;
 const TARGET_IDENTITY_RETENTION_MS: i64 = 24 * 60 * 60 * 1000; // Retain resting target identity across long pauses
 const TARGET_REACQUIRE_GATE_M: f64 = 4.8; // Spatial match radius for resuming a stationary target
 const MAX_TRACKED_SIGNALS: usize = 512;
@@ -116,7 +117,213 @@ const MAX_FLOORPLAN_ROOMS: usize = 128;
 const MAX_FLOORPLAN_WALLS: usize = 256;
 const MAX_FLOORPLAN_ANCHORS: usize = 128;
 const MAX_FLOORPLAN_FINGERPRINTS: usize = 512;
+const MAX_FINGERPRINT_SIGNALS: usize = 64;
 const MAX_MESH_OVERRIDES: usize = 128;
+
+fn sanitize_hex_color(raw: &str, fallback: &str) -> String {
+    let s = raw.trim();
+    let ok = (s.len() == 4 || s.len() == 7)
+        && s.starts_with('#')
+        && s[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    if ok {
+        s.to_ascii_lowercase()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn sanitize_wall_material(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "drywall" | "concrete" | "glass" | "wood" | "brick" | "metal" | "exterior" => low,
+        _ => "drywall".to_string(),
+    }
+}
+
+fn sanitize_floorplan(fp: &mut Floorplan) {
+    let clean_name = crate::capture::sanitize_untrusted_text(&fp.name, 80);
+    fp.name = if clean_name.is_empty() {
+        "WaveMap Floorplan".to_string()
+    } else {
+        clean_name
+    };
+    if !fp.width_m.is_finite() || fp.width_m <= 0.0 {
+        fp.width_m = 14.0;
+    } else {
+        fp.width_m = clamp(fp.width_m, 2.0, 200.0);
+    }
+    if !fp.height_m.is_finite() || fp.height_m <= 0.0 {
+        fp.height_m = 10.0;
+    } else {
+        fp.height_m = clamp(fp.height_m, 2.0, 200.0);
+    }
+    if !fp.calibration.path_loss_exponent.is_finite() || fp.calibration.path_loss_exponent <= 0.0 {
+        fp.calibration.path_loss_exponent = 2.65;
+    } else {
+        fp.calibration.path_loss_exponent = clamp(fp.calibration.path_loss_exponent, 1.2, 6.0);
+    }
+    if !fp.calibration.default_tx_power_1m.is_finite() || fp.calibration.default_tx_power_1m == 0.0 {
+        fp.calibration.default_tx_power_1m = -38.0;
+    } else {
+        fp.calibration.default_tx_power_1m = clamp(fp.calibration.default_tx_power_1m, -90.0, 0.0);
+    }
+    if !fp.calibration.motion_threshold.is_finite() || fp.calibration.motion_threshold <= 0.0 {
+        fp.calibration.motion_threshold = 0.26;
+    } else {
+        fp.calibration.motion_threshold = clamp(fp.calibration.motion_threshold, 0.05, 0.95);
+    }
+    if !fp.calibration.baseline_alpha.is_finite() || fp.calibration.baseline_alpha <= 0.0 {
+        fp.calibration.baseline_alpha = 0.008;
+    } else {
+        fp.calibration.baseline_alpha = clamp(fp.calibration.baseline_alpha, 0.001, 0.25);
+    }
+    if !fp.calibration.grid_resolution_m.is_finite() || fp.calibration.grid_resolution_m < 0.2 {
+        fp.calibration.grid_resolution_m = 0.4;
+    } else {
+        fp.calibration.grid_resolution_m = clamp(fp.calibration.grid_resolution_m, 0.2, 2.0);
+    }
+    if fp.calibration.trail_retention_min <= 0 {
+        fp.calibration.trail_retention_min = DEFAULT_TRAIL_RETENTION_MIN;
+    } else {
+        fp.calibration.trail_retention_min = fp
+            .calibration
+            .trail_retention_min
+            .clamp(MIN_TRAIL_RETENTION_MIN, MAX_TRAIL_RETENTION_MIN);
+    }
+
+    let w_lim = fp.width_m;
+    let h_lim = fp.height_m;
+
+    fp.rooms.truncate(MAX_FLOORPLAN_ROOMS);
+    fp.rooms.retain_mut(|r| {
+        if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+            return false;
+        }
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return false;
+        }
+        r.id = crate::capture::sanitize_untrusted_text(&r.id, 64);
+        if r.id.is_empty() {
+            r.id = "rm".to_string();
+        }
+        r.name = crate::capture::sanitize_untrusted_text(&r.name, 64);
+        if r.name.is_empty() {
+            r.name = "Room".to_string();
+        }
+        r.x = clamp(r.x, 0.0, w_lim);
+        r.y = clamp(r.y, 0.0, h_lim);
+        r.w = clamp(r.w, 0.1, w_lim);
+        r.h = clamp(r.h, 0.1, h_lim);
+        r.color = sanitize_hex_color(&r.color, "#06b6d4");
+        true
+    });
+
+    fp.walls.truncate(MAX_FLOORPLAN_WALLS);
+    fp.walls.retain_mut(|w| {
+        if !w.x1.is_finite() || !w.y1.is_finite() || !w.x2.is_finite() || !w.y2.is_finite() {
+            return false;
+        }
+        w.id = crate::capture::sanitize_untrusted_text(&w.id, 64);
+        if w.id.is_empty() {
+            w.id = "w".to_string();
+        }
+        w.x1 = clamp(w.x1, 0.0, w_lim);
+        w.y1 = clamp(w.y1, 0.0, h_lim);
+        w.x2 = clamp(w.x2, 0.0, w_lim);
+        w.y2 = clamp(w.y2, 0.0, h_lim);
+        w.material = sanitize_wall_material(&w.material);
+        w.attenuation_db = if w.attenuation_db.is_finite() {
+            clamp(w.attenuation_db, 0.0, 40.0)
+        } else {
+            3.5
+        };
+        true
+    });
+
+    fp.anchors.truncate(MAX_FLOORPLAN_ANCHORS);
+    fp.anchors.retain_mut(|a| {
+        if !a.x.is_finite() || !a.y.is_finite() {
+            return false;
+        }
+        a.id = crate::capture::sanitize_untrusted_text(&a.id, 64);
+        if a.id.is_empty() {
+            a.id = "anchor".to_string();
+        }
+        a.label = crate::capture::sanitize_untrusted_text(&a.label, 64);
+        a.role = if a.role.eq_ignore_ascii_case("sensor") {
+            "sensor".to_string()
+        } else {
+            "ap".to_string()
+        };
+        a.bssid = crate::capture::sanitize_untrusted_text(&a.bssid, 64).to_lowercase();
+        a.node_id = crate::capture::sanitize_untrusted_text(&a.node_id, 64);
+        a.x = clamp(a.x, 0.0, w_lim);
+        a.y = clamp(a.y, 0.0, h_lim);
+        a.tx_power_1m = if a.tx_power_1m.is_finite() && a.tx_power_1m != 0.0 {
+            clamp(a.tx_power_1m, -90.0, 0.0)
+        } else {
+            0.0
+        };
+        true
+    });
+
+    fp.fingerprints.truncate(MAX_FLOORPLAN_FINGERPRINTS);
+    fp.fingerprints.retain_mut(|f| {
+        if !f.x.is_finite() || !f.y.is_finite() {
+            return false;
+        }
+        f.id = crate::capture::sanitize_untrusted_text(&f.id, 64);
+        if f.id.is_empty() {
+            f.id = "fp".to_string();
+        }
+        f.label = crate::capture::sanitize_untrusted_text(&f.label, 64);
+        f.x = clamp(f.x, 0.0, w_lim);
+        f.y = clamp(f.y, 0.0, h_lim);
+        f.mean_rssi = if f.mean_rssi.is_finite() {
+            clamp(f.mean_rssi, -120.0, 0.0)
+        } else {
+            -70.0
+        };
+        let mut clean_sigs = BTreeMap::new();
+        for (k, &v) in &f.signals {
+            if clean_sigs.len() >= MAX_FINGERPRINT_SIGNALS {
+                break;
+            }
+            let ck = crate::capture::sanitize_untrusted_text(k, 64).to_lowercase();
+            if !ck.is_empty() && v.is_finite() && (-120.0..=0.0).contains(&v) {
+                clean_sigs.insert(ck, v);
+            }
+        }
+        f.signals = clean_sigs;
+        f.sample_size = f.signals.len();
+        true
+    });
+}
+
+/// Bounds a target's trail to `max_len` points by iteratively decimating the oldest half,
+/// preserving the start point, the full 60-minute path envelope, and recent high-resolution points.
+fn thin_trail(trail: &mut Vec<Point2D>, max_len: usize) {
+    if trail.len() <= max_len || max_len < 4 {
+        return;
+    }
+    while trail.len() > max_len {
+        let split = trail.len() / 2;
+        let mut thinned = Vec::with_capacity(trail.len() - split / 2);
+        for (idx, pt) in trail.iter().enumerate() {
+            if idx < split {
+                if idx == 0 || idx % 2 == 0 {
+                    thinned.push(*pt);
+                }
+            } else {
+                thinned.push(*pt);
+            }
+        }
+        if thinned.len() >= trail.len() {
+            break;
+        }
+        *trail = thinned;
+    }
+}
 
 struct TargetState {
     id: String,
@@ -204,7 +411,8 @@ pub struct Mapper {
 }
 
 impl Mapper {
-    pub fn new(fp: Floorplan) -> Self {
+    pub fn new(mut fp: Floorplan) -> Self {
+        sanitize_floorplan(&mut fp);
         let mut inner = MapperInner {
             floorplan: fp,
             signals: HashMap::new(),
@@ -255,53 +463,7 @@ impl Mapper {
 
     pub fn set_floorplan(&self, mut fp: Floorplan) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !fp.width_m.is_finite() || fp.width_m <= 0.0 {
-            fp.width_m = 14.0;
-        } else {
-            fp.width_m = clamp(fp.width_m, 2.0, 200.0);
-        }
-        if !fp.height_m.is_finite() || fp.height_m <= 0.0 {
-            fp.height_m = 10.0;
-        } else {
-            fp.height_m = clamp(fp.height_m, 2.0, 200.0);
-        }
-        if !fp.calibration.path_loss_exponent.is_finite() || fp.calibration.path_loss_exponent <= 0.0 {
-            fp.calibration.path_loss_exponent = 2.65;
-        } else {
-            fp.calibration.path_loss_exponent = clamp(fp.calibration.path_loss_exponent, 1.2, 6.0);
-        }
-        if !fp.calibration.default_tx_power_1m.is_finite() || fp.calibration.default_tx_power_1m == 0.0 {
-            fp.calibration.default_tx_power_1m = -38.0;
-        } else {
-            fp.calibration.default_tx_power_1m = clamp(fp.calibration.default_tx_power_1m, -90.0, 0.0);
-        }
-        if !fp.calibration.motion_threshold.is_finite() || fp.calibration.motion_threshold <= 0.0 {
-            fp.calibration.motion_threshold = 0.26;
-        } else {
-            fp.calibration.motion_threshold = clamp(fp.calibration.motion_threshold, 0.05, 0.95);
-        }
-        if !fp.calibration.baseline_alpha.is_finite() || fp.calibration.baseline_alpha <= 0.0 {
-            fp.calibration.baseline_alpha = 0.008;
-        } else {
-            fp.calibration.baseline_alpha = clamp(fp.calibration.baseline_alpha, 0.001, 0.25);
-        }
-        if !fp.calibration.grid_resolution_m.is_finite() || fp.calibration.grid_resolution_m < 0.2 {
-            fp.calibration.grid_resolution_m = 0.4;
-        } else {
-            fp.calibration.grid_resolution_m = clamp(fp.calibration.grid_resolution_m, 0.2, 2.0);
-        }
-        if fp.calibration.trail_retention_min <= 0 {
-            fp.calibration.trail_retention_min = DEFAULT_TRAIL_RETENTION_MIN;
-        } else {
-            fp.calibration.trail_retention_min = fp
-                .calibration
-                .trail_retention_min
-                .clamp(MIN_TRAIL_RETENTION_MIN, MAX_TRAIL_RETENTION_MIN);
-        }
-        fp.rooms.truncate(MAX_FLOORPLAN_ROOMS);
-        fp.walls.truncate(MAX_FLOORPLAN_WALLS);
-        fp.anchors.truncate(MAX_FLOORPLAN_ANCHORS);
-        fp.fingerprints.truncate(MAX_FLOORPLAN_FINGERPRINTS);
+        sanitize_floorplan(&mut fp);
         fp.updated_at_ms = now_ms();
         inner.floorplan = fp;
         inner.locked_mesh.clear();
@@ -341,11 +503,15 @@ impl Mapper {
     }
 
     pub fn get_floorplan(&self) -> Floorplan {
-        self.inner.read().unwrap().floorplan.clone()
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .floorplan
+            .clone()
     }
 
     pub fn reset_signals(&self) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.signals.clear();
         inner.mesh_nodes.clear();
         inner.locked_mesh.clear();
@@ -374,7 +540,7 @@ impl Mapper {
         override_bssid: Option<&str>,
         override_layer: Option<&str>,
     ) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(am) = auto_mesh {
             inner.auto_mesh = am;
         }
@@ -426,7 +592,7 @@ impl Mapper {
     }
 
     pub fn start_calibration(&self, duration_ms: i64) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let dur = if duration_ms <= 0 { 3000 } else { duration_ms };
         inner.calibrating = true;
@@ -441,7 +607,7 @@ impl Mapper {
     }
 
     pub fn capture_fingerprint(&self, x: f64, y: f64, label: &str) -> Result<Fingerprint, String> {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let mut sums: BTreeMap<String, f64> = BTreeMap::new();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -495,7 +661,7 @@ impl Mapper {
     }
 
     pub fn capture_simulated_fingerprint_at(&self, x: f64, y: f64, label: &str) -> Fingerprint {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let mut signals = BTreeMap::new();
         let mut sum = 0.0;
@@ -555,7 +721,7 @@ impl Mapper {
     }
 
     pub fn clear_fingerprints(&self, id: &str) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if id.is_empty() {
             inner.floorplan.fingerprints.clear();
         } else {
@@ -566,7 +732,7 @@ impl Mapper {
     }
 
     pub fn process_frame(&self, frame: SignalFrame) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let now = if frame.timestamp_ms > 0 {
             frame.timestamp_ms
         } else {
@@ -833,7 +999,7 @@ impl Mapper {
         mut cap_status: CaptureStatus,
         sim_state: SimulatorState,
     ) -> TelemetrySnapshot {
-        let inner = self.inner.read().unwrap();
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
 
         if inner.frame_timestamps_ms.len() >= 2 {
@@ -2069,9 +2235,7 @@ impl MapperInner {
                     .unwrap_or(true)
                 {
                     tg.trail.push(pt);
-                    if tg.trail.len() > MAX_TRAIL_POINTS {
-                        tg.trail.remove(0);
-                    }
+                    thin_trail(&mut tg.trail, MAX_TRAIL_POINTS);
                 }
                 alive.push(tg);
             } else {
@@ -2100,7 +2264,7 @@ impl MapperInner {
         for ft in newly_faded {
             self.faded_trails.retain(|existing| existing.id != ft.id);
             self.faded_trails.push(ft);
-            if self.faded_trails.len() > 24 {
+            if self.faded_trails.len() > MAX_FADED_TRAILS {
                 self.faded_trails.remove(0);
             }
         }
@@ -2171,9 +2335,7 @@ impl MapperInner {
             .unwrap_or(true)
         {
             ft.trail.push(pt);
-            if ft.trail.len() > MAX_TRAIL_POINTS {
-                ft.trail.remove(0);
-            }
+            thin_trail(&mut ft.trail, MAX_TRAIL_POINTS);
         }
         self.targets.push(TargetState {
             id: ft.id,
@@ -4504,5 +4666,63 @@ mod tests {
         assert_eq!(m.snapshot(cs.clone(), ss.clone()).trail_retention_min, 60);
         m.update_calibration(None, None, Some(0));
         assert_eq!(m.snapshot(cs, ss).trail_retention_min, 1);
+    }
+
+    #[test]
+    fn test_floorplan_sanitization_and_trail_thinning() {
+        let mut fp = crate::store::preset_floorplan("room");
+        fp.name = "My\x00Room\n<script>".into();
+        fp.rooms.push(crate::model::Room {
+            id: "bad-nan".into(),
+            name: "Bad".into(),
+            x: f64::NAN,
+            y: 1.0,
+            w: 2.0,
+            h: 2.0,
+            color: "#ffffff".into(),
+        });
+        fp.rooms.push(crate::model::Room {
+            id: "xss-col".into(),
+            name: "Ctrl\x07Name".into(),
+            x: 1.0,
+            y: 1.0,
+            w: 3.0,
+            h: 3.0,
+            color: "red;background:url(evil)".into(),
+        });
+        fp.walls.push(crate::model::Wall {
+            id: "w-evil".into(),
+            x1: 0.0,
+            y1: 0.0,
+            x2: 5.0,
+            y2: 5.0,
+            material: "unobtainium<script>".into(),
+            attenuation_db: 999.0,
+        });
+
+        let m = Mapper::new(fp);
+        let out = m.get_floorplan();
+        assert!(!out.name.contains('\0') && !out.name.contains('\n'));
+        assert!(out.rooms.iter().all(|r| r.id != "bad-nan"), "NaN room must be dropped");
+        let xss_room = out.rooms.iter().find(|r| r.id == "xss-col").expect("sanitized room");
+        assert_eq!(xss_room.name, "CtrlName");
+        assert_eq!(xss_room.color, "#06b6d4", "non-hex color must fall back to safe hex");
+        let evil_wall = out.walls.iter().find(|w| w.id == "w-evil").expect("sanitized wall");
+        assert_eq!(evil_wall.material, "drywall");
+        assert_eq!(evil_wall.attenuation_db, 40.0);
+
+        // Verify trail thinning bounds long 60m trails while keeping start and newest points.
+        let mut pts = Vec::new();
+        for i in 0..1500 {
+            pts.push(Point2D {
+                x: (i as f64) * 0.01,
+                y: 2.0,
+                ts_ms: 1_000_000 + i * 1000,
+            });
+        }
+        thin_trail(&mut pts, MAX_TRAIL_POINTS);
+        assert!(pts.len() <= MAX_TRAIL_POINTS, "thinned len {} exceeded cap", pts.len());
+        assert_eq!(pts[0].ts_ms, 1_000_000, "start point should be preserved");
+        assert_eq!(pts.last().unwrap().ts_ms, 1_000_000 + 1499 * 1000, "latest point should be preserved");
     }
 }

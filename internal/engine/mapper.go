@@ -55,7 +55,8 @@ const (
 	defaultTrailRetentionMin = 10
 	minTrailRetentionMin     = 1
 	maxTrailRetentionMin     = 60
-	maxTrailPoints           = 3600
+	maxTrailPoints           = 900
+	maxFadedTrails           = 8
 	targetIdentityRetention  = 24 * time.Hour
 	targetReacquireGateM     = 4.8
 	maxTrackedSignals        = 512
@@ -64,8 +65,230 @@ const (
 	maxFloorplanWalls        = 256
 	maxFloorplanAnchors      = 128
 	maxFloorplanFingerprints = 512
+	maxFingerprintSignals    = 64
 	maxMeshOverrides         = 128
 )
+
+func sanitizeHexColor(raw, fallback string) string {
+	s := strings.TrimSpace(raw)
+	if (len(s) != 4 && len(s) != 7) || s[0] != '#' {
+		return fallback
+	}
+	for i := 1; i < len(s); i++ {
+		b := s[i]
+		isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !isHex {
+			return fallback
+		}
+	}
+	return strings.ToLower(s)
+}
+
+func sanitizeWallMaterial(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "drywall", "concrete", "glass", "wood", "brick", "metal", "exterior":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "drywall"
+	}
+}
+
+func sanitizeFloorplan(fp *model.Floorplan) {
+	cleanName := sanitizeMapperText(fp.Name, 80)
+	if cleanName == "" {
+		cleanName = "WaveMap Floorplan"
+	}
+	fp.Name = cleanName
+	if !isFinite(fp.WidthM) || fp.WidthM <= 0 {
+		fp.WidthM = 14
+	} else {
+		fp.WidthM = rfmath.Clamp(fp.WidthM, 2.0, 200.0)
+	}
+	if !isFinite(fp.HeightM) || fp.HeightM <= 0 {
+		fp.HeightM = 10
+	} else {
+		fp.HeightM = rfmath.Clamp(fp.HeightM, 2.0, 200.0)
+	}
+	if !isFinite(fp.Calibration.PathLossExponent) || fp.Calibration.PathLossExponent <= 0 {
+		fp.Calibration.PathLossExponent = 2.65
+	} else {
+		fp.Calibration.PathLossExponent = rfmath.Clamp(fp.Calibration.PathLossExponent, 1.2, 6.0)
+	}
+	if !isFinite(fp.Calibration.DefaultTxPower1m) || fp.Calibration.DefaultTxPower1m == 0 {
+		fp.Calibration.DefaultTxPower1m = -38.0
+	} else {
+		fp.Calibration.DefaultTxPower1m = rfmath.Clamp(fp.Calibration.DefaultTxPower1m, -90.0, 0.0)
+	}
+	if !isFinite(fp.Calibration.MotionThreshold) || fp.Calibration.MotionThreshold <= 0 {
+		fp.Calibration.MotionThreshold = 0.26
+	} else {
+		fp.Calibration.MotionThreshold = rfmath.Clamp(fp.Calibration.MotionThreshold, 0.05, 0.95)
+	}
+	if !isFinite(fp.Calibration.BaselineAlpha) || fp.Calibration.BaselineAlpha <= 0 {
+		fp.Calibration.BaselineAlpha = 0.008
+	} else {
+		fp.Calibration.BaselineAlpha = rfmath.Clamp(fp.Calibration.BaselineAlpha, 0.001, 0.25)
+	}
+	if !isFinite(fp.Calibration.GridResolutionM) || fp.Calibration.GridResolutionM < 0.2 {
+		fp.Calibration.GridResolutionM = 0.4
+	} else {
+		fp.Calibration.GridResolutionM = rfmath.Clamp(fp.Calibration.GridResolutionM, 0.2, 2.0)
+	}
+	if fp.Calibration.TrailRetentionMin <= 0 {
+		fp.Calibration.TrailRetentionMin = defaultTrailRetentionMin
+	} else if fp.Calibration.TrailRetentionMin < minTrailRetentionMin {
+		fp.Calibration.TrailRetentionMin = minTrailRetentionMin
+	} else if fp.Calibration.TrailRetentionMin > maxTrailRetentionMin {
+		fp.Calibration.TrailRetentionMin = maxTrailRetentionMin
+	}
+
+	wLim, hLim := fp.WidthM, fp.HeightM
+
+	if len(fp.Rooms) > maxFloorplanRooms {
+		fp.Rooms = fp.Rooms[:maxFloorplanRooms]
+	}
+	cleanRooms := make([]model.Room, 0, len(fp.Rooms))
+	for _, r := range fp.Rooms {
+		if !isFinite(r.X) || !isFinite(r.Y) || !isFinite(r.W) || !isFinite(r.H) || r.W <= 0 || r.H <= 0 {
+			continue
+		}
+		r.ID = sanitizeMapperText(r.ID, 64)
+		if r.ID == "" {
+			r.ID = "rm"
+		}
+		r.Name = sanitizeMapperText(r.Name, 64)
+		if r.Name == "" {
+			r.Name = "Room"
+		}
+		r.X = rfmath.Clamp(r.X, 0, wLim)
+		r.Y = rfmath.Clamp(r.Y, 0, hLim)
+		r.W = rfmath.Clamp(r.W, 0.1, wLim)
+		r.H = rfmath.Clamp(r.H, 0.1, hLim)
+		r.Color = sanitizeHexColor(r.Color, "#06b6d4")
+		cleanRooms = append(cleanRooms, r)
+	}
+	fp.Rooms = cleanRooms
+
+	if len(fp.Walls) > maxFloorplanWalls {
+		fp.Walls = fp.Walls[:maxFloorplanWalls]
+	}
+	cleanWalls := make([]model.Wall, 0, len(fp.Walls))
+	for _, w := range fp.Walls {
+		if !isFinite(w.X1) || !isFinite(w.Y1) || !isFinite(w.X2) || !isFinite(w.Y2) {
+			continue
+		}
+		w.ID = sanitizeMapperText(w.ID, 64)
+		if w.ID == "" {
+			w.ID = "w"
+		}
+		w.X1 = rfmath.Clamp(w.X1, 0, wLim)
+		w.Y1 = rfmath.Clamp(w.Y1, 0, hLim)
+		w.X2 = rfmath.Clamp(w.X2, 0, wLim)
+		w.Y2 = rfmath.Clamp(w.Y2, 0, hLim)
+		w.Material = sanitizeWallMaterial(w.Material)
+		if isFinite(w.AttenuationDB) {
+			w.AttenuationDB = rfmath.Clamp(w.AttenuationDB, 0, 40)
+		} else {
+			w.AttenuationDB = 3.5
+		}
+		cleanWalls = append(cleanWalls, w)
+	}
+	fp.Walls = cleanWalls
+
+	if len(fp.Anchors) > maxFloorplanAnchors {
+		fp.Anchors = fp.Anchors[:maxFloorplanAnchors]
+	}
+	cleanAnchors := make([]model.Anchor, 0, len(fp.Anchors))
+	for _, a := range fp.Anchors {
+		if !isFinite(a.X) || !isFinite(a.Y) {
+			continue
+		}
+		a.ID = sanitizeMapperText(a.ID, 64)
+		if a.ID == "" {
+			a.ID = "anchor"
+		}
+		a.Label = sanitizeMapperText(a.Label, 64)
+		if strings.EqualFold(a.Role, "sensor") {
+			a.Role = "sensor"
+		} else {
+			a.Role = "ap"
+		}
+		a.BSSID = strings.ToLower(sanitizeMapperText(a.BSSID, 64))
+		a.NodeID = sanitizeMapperText(a.NodeID, 64)
+		a.X = rfmath.Clamp(a.X, 0, wLim)
+		a.Y = rfmath.Clamp(a.Y, 0, hLim)
+		if isFinite(a.TxPower1m) && a.TxPower1m != 0 {
+			a.TxPower1m = rfmath.Clamp(a.TxPower1m, -90, 0)
+		} else {
+			a.TxPower1m = 0
+		}
+		cleanAnchors = append(cleanAnchors, a)
+	}
+	fp.Anchors = cleanAnchors
+
+	if len(fp.Fingerprints) > maxFloorplanFingerprints {
+		fp.Fingerprints = fp.Fingerprints[:maxFloorplanFingerprints]
+	}
+	cleanFPs := make([]model.Fingerprint, 0, len(fp.Fingerprints))
+	for _, f := range fp.Fingerprints {
+		if !isFinite(f.X) || !isFinite(f.Y) {
+			continue
+		}
+		f.ID = sanitizeMapperText(f.ID, 64)
+		if f.ID == "" {
+			f.ID = "fp"
+		}
+		f.Label = sanitizeMapperText(f.Label, 64)
+		f.X = rfmath.Clamp(f.X, 0, wLim)
+		f.Y = rfmath.Clamp(f.Y, 0, hLim)
+		if isFinite(f.MeanRSSI) {
+			f.MeanRSSI = rfmath.Clamp(f.MeanRSSI, -120, 0)
+		} else {
+			f.MeanRSSI = -70
+		}
+		cleanSigs := make(map[string]float64)
+		for k, v := range f.Signals {
+			if len(cleanSigs) >= maxFingerprintSignals {
+				break
+			}
+			ck := strings.ToLower(sanitizeMapperText(k, 64))
+			if ck != "" && isFinite(v) && v >= -120 && v <= 0 {
+				cleanSigs[ck] = v
+			}
+		}
+		f.Signals = cleanSigs
+		f.SampleSize = len(cleanSigs)
+		cleanFPs = append(cleanFPs, f)
+	}
+	fp.Fingerprints = cleanFPs
+}
+
+// thinTrail bounds a target trail to maxLen points by iteratively decimating the oldest half,
+// preserving the start point, the full 60-minute path shape, and recent high-resolution points.
+func thinTrail(trail []model.Point2D, maxLen int) []model.Point2D {
+	if len(trail) <= maxLen || maxLen < 4 {
+		return trail
+	}
+	cur := trail
+	for len(cur) > maxLen {
+		split := len(cur) / 2
+		out := make([]model.Point2D, 0, len(cur)-split/2)
+		for i, pt := range cur {
+			if i < split {
+				if i == 0 || i%2 == 0 {
+					out = append(out, pt)
+				}
+			} else {
+				out = append(out, pt)
+			}
+		}
+		if len(out) >= len(cur) {
+			break
+		}
+		cur = out
+	}
+	return cur
+}
 
 func sanitizeMapperText(raw string, maxRunes int) string {
 	var b strings.Builder
@@ -156,6 +379,7 @@ type Mapper struct {
 
 // NewMapper creates a signal processing and mapping engine initialized with a floorplan.
 func NewMapper(fp model.Floorplan) *Mapper {
+	sanitizeFloorplan(&fp)
 	m := &Mapper{
 		floorplan:          fp,
 		signals:            make(map[string]*signalTracker),
@@ -179,60 +403,7 @@ func NewMapper(fp model.Floorplan) *Mapper {
 func (m *Mapper) SetFloorplan(fp model.Floorplan) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !isFinite(fp.WidthM) || fp.WidthM <= 0 {
-		fp.WidthM = 14
-	} else {
-		fp.WidthM = rfmath.Clamp(fp.WidthM, 2.0, 200.0)
-	}
-	if !isFinite(fp.HeightM) || fp.HeightM <= 0 {
-		fp.HeightM = 10
-	} else {
-		fp.HeightM = rfmath.Clamp(fp.HeightM, 2.0, 200.0)
-	}
-	if !isFinite(fp.Calibration.PathLossExponent) || fp.Calibration.PathLossExponent <= 0 {
-		fp.Calibration.PathLossExponent = 2.65
-	} else {
-		fp.Calibration.PathLossExponent = rfmath.Clamp(fp.Calibration.PathLossExponent, 1.2, 6.0)
-	}
-	if !isFinite(fp.Calibration.DefaultTxPower1m) || fp.Calibration.DefaultTxPower1m == 0 {
-		fp.Calibration.DefaultTxPower1m = -38.0
-	} else {
-		fp.Calibration.DefaultTxPower1m = rfmath.Clamp(fp.Calibration.DefaultTxPower1m, -90.0, 0.0)
-	}
-	if !isFinite(fp.Calibration.MotionThreshold) || fp.Calibration.MotionThreshold <= 0 {
-		fp.Calibration.MotionThreshold = 0.26
-	} else {
-		fp.Calibration.MotionThreshold = rfmath.Clamp(fp.Calibration.MotionThreshold, 0.05, 0.95)
-	}
-	if !isFinite(fp.Calibration.BaselineAlpha) || fp.Calibration.BaselineAlpha <= 0 {
-		fp.Calibration.BaselineAlpha = 0.008
-	} else {
-		fp.Calibration.BaselineAlpha = rfmath.Clamp(fp.Calibration.BaselineAlpha, 0.001, 0.25)
-	}
-	if !isFinite(fp.Calibration.GridResolutionM) || fp.Calibration.GridResolutionM < 0.2 {
-		fp.Calibration.GridResolutionM = 0.4
-	} else {
-		fp.Calibration.GridResolutionM = rfmath.Clamp(fp.Calibration.GridResolutionM, 0.2, 2.0)
-	}
-	if fp.Calibration.TrailRetentionMin <= 0 {
-		fp.Calibration.TrailRetentionMin = defaultTrailRetentionMin
-	} else if fp.Calibration.TrailRetentionMin < minTrailRetentionMin {
-		fp.Calibration.TrailRetentionMin = minTrailRetentionMin
-	} else if fp.Calibration.TrailRetentionMin > maxTrailRetentionMin {
-		fp.Calibration.TrailRetentionMin = maxTrailRetentionMin
-	}
-	if len(fp.Rooms) > maxFloorplanRooms {
-		fp.Rooms = fp.Rooms[:maxFloorplanRooms]
-	}
-	if len(fp.Walls) > maxFloorplanWalls {
-		fp.Walls = fp.Walls[:maxFloorplanWalls]
-	}
-	if len(fp.Anchors) > maxFloorplanAnchors {
-		fp.Anchors = fp.Anchors[:maxFloorplanAnchors]
-	}
-	if len(fp.Fingerprints) > maxFloorplanFingerprints {
-		fp.Fingerprints = fp.Fingerprints[:maxFloorplanFingerprints]
-	}
+	sanitizeFloorplan(&fp)
 	fp.UpdatedAt = time.Now()
 	m.floorplan = fp
 	m.lockedMesh = make(map[string]*lockedMeshPlacement)
@@ -2079,9 +2250,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 				rfmath.Dist(tg.trail[len(tg.trail)-1].X, tg.trail[len(tg.trail)-1].Y, pt.X, pt.Y) >= 0.18 ||
 				nowMS-tg.trail[len(tg.trail)-1].TS >= 2000 {
 				tg.trail = append(tg.trail, pt)
-				if len(tg.trail) > maxTrailPoints {
-					tg.trail = tg.trail[len(tg.trail)-maxTrailPoints:]
-				}
+				tg.trail = thinTrail(tg.trail, maxTrailPoints)
 			}
 			alive = append(alive, tg)
 		} else {
@@ -2118,8 +2287,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			}
 		}
 		m.fadedTrails = append(dedup, ft)
-		if len(m.fadedTrails) > 24 {
-			m.fadedTrails = m.fadedTrails[len(m.fadedTrails)-24:]
+		if len(m.fadedTrails) > maxFadedTrails {
+			m.fadedTrails = m.fadedTrails[len(m.fadedTrails)-maxFadedTrails:]
 		}
 	}
 
@@ -2182,9 +2351,7 @@ func (m *Mapper) reactivateRestingTargetLocked(fi int, pk peakCandidate, now tim
 		rfmath.Dist(valid[len(valid)-1].X, valid[len(valid)-1].Y, pt.X, pt.Y) >= 0.05 ||
 		nowMS-valid[len(valid)-1].TS >= 500 {
 		valid = append(valid, pt)
-		if len(valid) > maxTrailPoints {
-			valid = valid[len(valid)-maxTrailPoints:]
-		}
+		valid = thinTrail(valid, maxTrailPoints)
 	}
 	m.targets = append(m.targets, &targetState{
 		id:         ft.id,

@@ -1,7 +1,8 @@
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::json::{self, Json};
@@ -26,9 +27,25 @@ impl RecordingInfo {
     }
 }
 
+const MAX_FLOORPLAN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RECORDING_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_REPLAY_FRAMES: usize = 20_000;
 const MAX_RECORDING_PREFIX_LEN: usize = 48;
+
+#[cfg(unix)]
+fn create_exclusive_private_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_exclusive_private_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
@@ -59,6 +76,8 @@ struct RecorderState {
 pub struct Store {
     data_dir: PathBuf,
     record_dir: PathBuf,
+    fp_lock: Mutex<()>,
+    seq: AtomicU64,
     rec: Mutex<RecorderState>,
 }
 
@@ -76,6 +95,8 @@ impl Store {
         Ok(Self {
             data_dir: base,
             record_dir,
+            fp_lock: Mutex::new(()),
+            seq: AtomicU64::new(1),
             rec: Mutex::new(RecorderState {
                 file: None,
                 name: String::new(),
@@ -90,10 +111,17 @@ impl Store {
 
     pub fn load_floorplan(&self) -> Result<Floorplan, String> {
         let path = self.floorplan_path();
-        if !path.exists() {
-            let fp = preset_floorplan("room");
-            let _ = self.save_floorplan(&fp);
-            return Ok(fp);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let fp = preset_floorplan("room");
+                let _ = self.save_floorplan(&fp);
+                return Ok(fp);
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_FLOORPLAN_BYTES {
+            return Err("invalid floorplan file".to_string());
         }
         let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let parsed = json::parse(&raw)
@@ -104,13 +132,40 @@ impl Store {
     }
 
     pub fn save_floorplan(&self, fp: &Floorplan) -> Result<(), String> {
+        let _guard = self.fp_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut copy = fp.clone();
         copy.updated_at_ms = now_ms();
         let data = copy.to_json().to_json_pretty();
-        let tmp = self.data_dir.join("floorplan.json.tmp");
-        fs::write(&tmp, data).map_err(|e| e.to_string())?;
-        set_mode(&tmp, 0o600);
-        fs::rename(&tmp, self.floorplan_path()).map_err(|e| e.to_string())
+        let pid = std::process::id();
+        let mut tmp_path = None;
+        let mut tmp_file = None;
+        for _ in 0..16 {
+            let n = self.seq.fetch_add(1, Ordering::Relaxed);
+            let candidate = self.data_dir.join(format!("floorplan-{pid}-{n}.tmp"));
+            match create_exclusive_private_file(&candidate) {
+                Ok(f) => {
+                    tmp_path = Some(candidate);
+                    tmp_file = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let (Some(tmp), Some(mut f)) = (tmp_path, tmp_file) else {
+            return Err("failed to create temporary floorplan file".to_string());
+        };
+        if let Err(e) = f.write_all(data.as_bytes()).and_then(|_| f.flush()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp, self.floorplan_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
     pub fn start_recording(&self, label: &str) -> Result<String, String> {
@@ -132,10 +187,30 @@ impl Store {
             .collect();
         let trimmed = safe.trim_matches('-');
         let prefix = if trimmed.is_empty() { "capture" } else { trimmed };
-        let name = format!("{prefix}-{}.jsonl", now_ms() / 1000);
-        let full_path = self.record_dir.join(&name);
-        let f = File::create(&full_path).map_err(|e| e.to_string())?;
-        set_mode(&full_path, 0o600);
+        let ts_sec = now_ms() / 1000;
+        let mut chosen_name = None;
+        let mut opened = None;
+        for attempt in 0..32u64 {
+            let candidate_name = if attempt == 0 {
+                format!("{prefix}-{ts_sec}.jsonl")
+            } else {
+                let n = self.seq.fetch_add(1, Ordering::Relaxed);
+                format!("{prefix}-{ts_sec}-{n}.jsonl")
+            };
+            let full_path = self.record_dir.join(&candidate_name);
+            match create_exclusive_private_file(&full_path) {
+                Ok(f) => {
+                    chosen_name = Some(candidate_name);
+                    opened = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let (Some(name), Some(f)) = (chosen_name, opened) else {
+            return Err("failed to create recording file".to_string());
+        };
         st.file = Some(f);
         st.name = name.clone();
         st.bytes_written = 0;
@@ -356,5 +431,49 @@ pub fn preset_floorplan(name: &str) -> Floorplan {
             fingerprints: Vec::new(),
             updated_at_ms: updated,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_store_atomic_permissions_and_symlink_protection() {
+        let dir = std::env::temp_dir().join(format!("wavemap-store-sec-{}", now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        let st = Store::new(&dir.to_string_lossy()).expect("create store");
+
+        let fp = preset_floorplan("room");
+        st.save_floorplan(&fp).expect("save floorplan");
+        let loaded = st.load_floorplan().expect("load floorplan");
+        assert_eq!(loaded.name, fp.name);
+
+        // Starting two recordings within the same second creates distinct exclusive files.
+        let r1 = st.start_recording("audit").expect("rec1");
+        st.stop_recording();
+        let r2 = st.start_recording("audit").expect("rec2");
+        st.stop_recording();
+        assert_ne!(r1, r2, "same-second recordings must not overwrite each other");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let fp_meta = fs::metadata(dir.join("floorplan.json")).expect("fp meta");
+            assert_eq!(fp_meta.permissions().mode() & 0o777, 0o600);
+
+            // Replace floorplan.json with a symlink and verify load_floorplan rejects it.
+            let target = dir.join("decoy.txt");
+            fs::write(&target, "{}").unwrap();
+            fs::remove_file(dir.join("floorplan.json")).unwrap();
+            symlink(&target, dir.join("floorplan.json")).unwrap();
+            assert!(
+                st.load_floorplan().is_err(),
+                "load_floorplan must reject symlinks"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

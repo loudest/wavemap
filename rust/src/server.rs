@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -34,6 +34,8 @@ Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'
 X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
 Referrer-Policy: no-referrer\r\n\
+Cross-Origin-Resource-Policy: same-origin\r\n\
+Cross-Origin-Opener-Policy: same-origin\r\n\
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n";
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,7 @@ pub struct ServerConfig {
     pub interface: String,
     pub udp_addr: String,
     pub broadcast_hz: u64,
+    pub loopback_only: bool,
 }
 
 struct ActiveSourceState {
@@ -62,7 +65,8 @@ pub struct AppServer {
     sim: Arc<SimulatorController>,
     frame_tx: SyncSender<SignalFrame>,
     source_state: Mutex<ActiveSourceState>,
-    subscribers: Mutex<Vec<SyncSender<Arc<String>>>>,
+    subscribers: Arc<Mutex<HashMap<u64, SyncSender<Arc<String>>>>>,
+    next_sub_id: AtomicU64,
     active_conns: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
 }
@@ -72,6 +76,18 @@ struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct SseGuard {
+    id: u64,
+    subs: Arc<Mutex<HashMap<u64, SyncSender<Arc<String>>>>>,
+}
+
+impl Drop for SseGuard {
+    fn drop(&mut self) {
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.remove(&self.id);
     }
 }
 
@@ -99,7 +115,8 @@ impl AppServer {
             mapper: mapper.clone(),
             sim,
             frame_tx,
-            subscribers: Mutex::new(Vec::new()),
+            subscribers: Arc::new(Mutex::new(HashMap::new())),
+            next_sub_id: AtomicU64::new(1),
             active_conns: Arc::new(AtomicUsize::new(0)),
             shutdown: shutdown.clone(),
         });
@@ -112,7 +129,10 @@ impl AppServer {
                 match frame_rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(frame) => {
                         let (active_mode, replaying) = {
-                            let st = worker_srv.source_state.lock().unwrap();
+                            let st = worker_srv
+                                .source_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             (st.mode, st.replaying)
                         };
                         if !replaying
@@ -154,7 +174,7 @@ impl AppServer {
     #[allow(dead_code)]
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        let mut st = self.source_state.lock().unwrap();
+        let mut st = self.source_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = st.stop.take() {
             s.store(true, Ordering::Relaxed);
         }
@@ -164,7 +184,7 @@ impl AppServer {
     }
 
     pub fn switch_source(self: &Arc<Self>, mode: SourceMode, iface: String, udp_addr: String) {
-        let mut st = self.source_state.lock().unwrap();
+        let mut st = self.source_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = st.stop.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -251,11 +271,11 @@ impl AppServer {
     }
 
     pub fn capture_status(&self) -> CaptureStatus {
-        let st = self.source_state.lock().unwrap();
+        let st = self.source_state.lock().unwrap_or_else(|e| e.into_inner());
         let mode = st.mode;
         let udp_addr = st.udp_addr.clone();
         let replaying = st.replaying;
-        let health = st.health.read().unwrap().clone();
+        let health = st.health.read().unwrap_or_else(|e| e.into_inner()).clone();
         drop(st);
 
         let (recording, recording_name) = self.store.recording_status();
@@ -296,15 +316,15 @@ impl AppServer {
 
     fn broadcast_snapshot(&self) {
         let has_subs = {
-            let subs = self.subscribers.lock().unwrap();
+            let subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             !subs.is_empty()
         };
         if !has_subs {
             return;
         }
         let payload = Arc::new(self.current_snapshot().to_json().to_json_string());
-        let mut subs = self.subscribers.lock().unwrap();
-        subs.retain(|tx| match tx.try_send(payload.clone()) {
+        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|_, tx| match tx.try_send(payload.clone()) {
             Ok(()) => true,
             Err(mpsc::TrySendError::Full(_)) => true, // Drop frame for slow client, keep open
             Err(mpsc::TrySendError::Disconnected(_)) => false,
@@ -369,6 +389,11 @@ impl AppServer {
             }
         };
 
+        if let Err((status, content_type, body)) = self.check_request_guards(&req) {
+            let _ = write_http_response(&mut stream, status, content_type, body.as_bytes());
+            return;
+        }
+
         if req.method == "GET" && req.path == "/api/stream" {
             self.handle_sse(stream);
             return;
@@ -378,10 +403,22 @@ impl AppServer {
         let _ = write_http_response(&mut stream, status, content_type, body.as_bytes());
     }
 
+    fn check_request_guards(&self, req: &HttpRequest) -> Result<(), (u16, &'static str, String)> {
+        check_host_header(req, self.cfg.loopback_only)?;
+        let is_mutating = matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
+        let is_sensitive_read = req.method == "GET"
+            && matches!(req.path.as_str(), "/api/state" | "/api/stream" | "/api/recordings");
+        if is_mutating || is_sensitive_read {
+            check_same_origin(req)?;
+        }
+        Ok(())
+    }
+
     fn handle_sse(self: &Arc<Self>, mut stream: TcpStream) {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let (tx, rx) = mpsc::sync_channel::<Arc<String>>(4);
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             if subs.len() >= MAX_SSE_SUBSCRIBERS {
@@ -390,8 +427,12 @@ impl AppServer {
                 let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
                 return;
             }
-            subs.push(tx);
+            subs.insert(sub_id, tx);
         }
+        let _sse_guard = SseGuard {
+            id: sub_id,
+            subs: self.subscribers.clone(),
+        };
 
         let headers = format!(
             "HTTP/1.1 200 OK\r\n\
@@ -435,13 +476,11 @@ impl AppServer {
     }
 
     fn route_request(self: &Arc<Self>, req: &HttpRequest, peer: &str) -> (u16, &'static str, String) {
+        if let Err(resp) = self.check_request_guards(req) {
+            return resp;
+        }
         if req.method == "OPTIONS" {
             return (204, "text/plain; charset=utf-8", String::new());
-        }
-        if matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH") {
-            if let Err(resp) = check_same_origin(req) {
-                return resp;
-            }
         }
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/") | ("GET", "/index.html") => (200, "text/html; charset=utf-8", INDEX_HTML.into()),
@@ -715,7 +754,7 @@ impl AppServer {
                 let frame_count = frames.len();
                 let replay_stop = Arc::new(AtomicBool::new(false));
                 {
-                    let mut st = self.source_state.lock().unwrap();
+                    let mut st = self.source_state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(s) = st.stop.take() {
                         s.store(true, Ordering::Relaxed);
                     }
@@ -791,7 +830,47 @@ enum HttpReadError {
 
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
-    matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+    if matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+        return true;
+    }
+    let bare = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&h);
+    bare.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// Returns true when a server listen/bind address targets only loopback interfaces.
+pub fn is_loopback_listen_addr(addr: &str) -> bool {
+    let a = addr.trim();
+    if a.is_empty() || a.starts_with(':') {
+        return false;
+    }
+    match split_host_port(a, "80") {
+        Some((h, _)) => is_loopback_host(&h),
+        None => false,
+    }
+}
+
+fn check_host_header(req: &HttpRequest, loopback_only: bool) -> Result<(), (u16, &'static str, String)> {
+    match req.headers.get("host") {
+        Some(host_hdr) => {
+            let Some((h_host, _)) = split_host_port(host_hdr, "80") else {
+                return Err(json_err(403, "invalid Host header"));
+            };
+            if loopback_only && !is_loopback_host(&h_host) {
+                return Err(json_err(403, "host header not allowed on loopback listener"));
+            }
+            Ok(())
+        }
+        None => {
+            if loopback_only {
+                Err(json_err(403, "missing Host header"))
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 fn split_host_port(authority: &str, default_port: &str) -> Option<(String, String)> {
@@ -944,6 +1023,9 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
                 return Err(HttpReadError::BadRequest);
             }
         } else if matches!(key.as_str(), "host" | "origin" | "sec-fetch-site" | "content-type") {
+            if key != "content-type" && headers.contains_key(&key) {
+                return Err(HttpReadError::BadRequest);
+            }
             headers.insert(key, val.to_string());
         }
     }
@@ -1074,11 +1156,13 @@ mod tests {
             Some((p, q)) => (p.to_string(), parse_query(q)),
             None => (path.to_string(), HashMap::new()),
         };
+        let mut headers = HashMap::new();
+        headers.insert("host".into(), "127.0.0.1:8080".into());
         HttpRequest {
             method: method.to_string(),
             path: clean_path,
             query,
-            headers: HashMap::new(),
+            headers,
             body: body.to_string(),
         }
     }
@@ -1092,6 +1176,7 @@ mod tests {
             interface: String::new(),
             udp_addr: ":0".into(),
             broadcast_hz: 10,
+            loopback_only: true,
         })
         .expect("create server");
 
@@ -1151,6 +1236,7 @@ mod tests {
             interface: String::new(),
             udp_addr: "127.0.0.1:0".into(),
             broadcast_hz: 10,
+            loopback_only: true,
         })
         .expect("create server");
 
@@ -1214,7 +1300,61 @@ mod tests {
         assert!(resp.contains("X-Content-Type-Options: nosniff"));
         assert!(resp.contains("X-Frame-Options: DENY"));
         assert!(resp.contains("Referrer-Policy: no-referrer"));
+        assert!(resp.contains("Cross-Origin-Resource-Policy: same-origin"));
+        assert!(resp.contains("Cross-Origin-Opener-Policy: same-origin"));
         assert!(resp.contains("Permissions-Policy:"));
+
+        // 6. DNS rebinding protection on loopback listener (GET, SSE, and POST).
+        let mut rebind_state = mk_req("GET", "/api/state", "");
+        rebind_state.headers.insert("host".into(), "attacker.example:8080".into());
+        let (code, _, _) = srv.route_request(&rebind_state, "127.0.0.1");
+        assert_eq!(code, 403, "DNS rebinding Host must be blocked on /api/state");
+
+        let mut rebind_stream = mk_req("GET", "/api/stream", "");
+        rebind_stream.headers.insert("host".into(), "attacker.example:8080".into());
+        assert_eq!(
+            srv.check_request_guards(&rebind_stream).unwrap_err().0,
+            403,
+            "DNS rebinding Host must be blocked on /api/stream"
+        );
+
+        let mut rebind_post = mk_req("POST", "/api/source", r#"{"mode":"simulator"}"#);
+        rebind_post.headers.insert("host".into(), "attacker.example:8080".into());
+        rebind_post.headers.insert("origin".into(), "http://attacker.example:8080".into());
+        let (code, _, _) = srv.route_request(&rebind_post, "127.0.0.1");
+        assert_eq!(code, 403, "DNS rebinding POST with matching foreign Origin must be blocked");
+
+        // 7. Cross-site sensitive read probing blocked on /api/state, /api/stream, /api/recordings.
+        for path in ["/api/state", "/api/stream", "/api/recordings"] {
+            let mut cs_req = mk_req("GET", path, "");
+            cs_req.headers.insert("sec-fetch-site".into(), "cross-site".into());
+            assert_eq!(
+                srv.check_request_guards(&cs_req).unwrap_err().0,
+                403,
+                "cross-site GET {path} must be blocked"
+            );
+        }
+
+        // 8. Duplicate Host / Origin / Sec-Fetch-Site headers rejected on wire.
+        let dup_host = read_http_request(
+            b"GET /api/state HTTP/1.1\r\nHost: evil.example\r\nHost: 127.0.0.1:8080\r\n\r\n"
+                .as_slice(),
+        );
+        assert!(matches!(dup_host, Err(HttpReadError::BadRequest)));
+
+        let dup_origin = read_http_request(
+            b"POST /api/source HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\nOrigin: http://127.0.0.1:8080\r\n\r\n"
+                .as_slice(),
+        );
+        assert!(matches!(dup_origin, Err(HttpReadError::BadRequest)));
+
+        // 9. Listen-address loopback detector accurately distinguishes loopback vs LAN binds.
+        assert!(is_loopback_listen_addr("127.0.0.1:8080"));
+        assert!(is_loopback_listen_addr("localhost:8080"));
+        assert!(is_loopback_listen_addr("[::1]:8080"));
+        assert!(!is_loopback_listen_addr("0.0.0.0:8080"));
+        assert!(!is_loopback_listen_addr(":8080"));
+        assert!(!is_loopback_listen_addr("192.168.1.50:8080"));
 
         let oversized_cl = read_http_request(
             b"POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n"

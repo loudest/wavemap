@@ -1900,10 +1900,11 @@
     el.ssidRedactedHint.classList.toggle("hidden", !snap.capture.ssid_redacted);
 
     if (snap.capture.calibrating) {
+      const calPct = Math.max(0, Math.min(100, Math.round(Number(snap.capture.calibrate_pct) || 0)));
       el.calWrap.classList.remove("hidden");
-      el.calBar.style.width = `${snap.capture.calibrate_pct}%`;
-      el.btnCalibrate.textContent = `Calibrating... ${snap.capture.calibrate_pct}%`;
-      el.topbarCalLabel.textContent = `${snap.capture.calibrate_pct}%`;
+      el.calBar.style.width = `${calPct}%`;
+      el.btnCalibrate.textContent = `Calibrating... ${calPct}%`;
+      el.topbarCalLabel.textContent = `${calPct}%`;
     } else {
       el.calWrap.classList.add("hidden");
       el.btnCalibrate.textContent = "Calibrate Calm (3s)";
@@ -1954,7 +1955,12 @@
       }
       if (primary) {
         const pLoc = describeMeshLocation(primary, youAnchor);
-        const zStr = `${primary.z >= 0 ? "+" : ""}${primary.z.toFixed(1)}m`;
+        const pxVal = Number.isFinite(Number(primary.x)) ? Number(primary.x).toFixed(1) : "0.0";
+        const pyVal = Number.isFinite(Number(primary.y)) ? Number(primary.y).toFixed(1) : "0.0";
+        const pzNum = Number.isFinite(Number(primary.z)) ? Number(primary.z) : 0;
+        const zStr = `${pzNum >= 0 ? "+" : ""}${pzNum.toFixed(1)}m`;
+        const pRssi = Number.isFinite(Number(primary.rssi)) ? Number(primary.rssi).toFixed(0) : "--";
+        const pCh = Number.isFinite(Number(primary.channel)) && Number(primary.channel) > 0 ? String(Math.round(Number(primary.channel))) : "-";
         const genTag = primary.wifi_gen ? ` | ${primary.wifi_gen}` : "";
         el.meshHudRows.innerHTML = `
           <div class="mesh-hud-row">
@@ -1963,11 +1969,11 @@
           </div>
           <div class="mesh-hud-row">
             <span class="mesh-hud-name" style="color:#94a3b8;">Position (X,Y,Z)</span>
-            <span class="mesh-hud-loc">(${primary.x.toFixed(1)}m, ${primary.y.toFixed(1)}m, ${zStr})</span>
+            <span class="mesh-hud-loc">(${pxVal}m, ${pyVal}m, ${zStr})</span>
           </div>
           <div class="mesh-hud-row">
             <span class="mesh-hud-name" style="color:#94a3b8;">Signal</span>
-            <span class="mesh-hud-loc">${primary.rssi.toFixed(0)} dBm | Ch${primary.channel || "-"} ${escapeHTML(primary.band)}${escapeHTML(genTag)}</span>
+            <span class="mesh-hud-loc">${pRssi} dBm | Ch${escapeHTML(pCh)} ${escapeHTML(primary.band)}${escapeHTML(genTag)}</span>
           </div>
           <div class="mesh-hud-row">
             <span class="mesh-hud-name" style="color:#94a3b8;">Elevation</span>
@@ -2074,16 +2080,22 @@
       return b.filtered_rssi - a.filtered_rssi;
     });
     el.signalTbody.innerHTML = sigSorted.slice(0, 26).map((sg) => {
-      const mPct = Math.min(100, Math.round((sg.motion_score || 0) * 100));
-      const mCol = sg.motion_score > 0.35 ? "#f43f5e" : sg.motion_score > 0.16 ? "#f59e0b" : "#10b981";
+      const mScore = Number.isFinite(Number(sg.motion_score)) ? Number(sg.motion_score) : 0;
+      const mPct = Math.max(0, Math.min(100, Math.round(mScore * 100)));
+      const mCol = mScore > 0.35 ? "#f43f5e" : mScore > 0.16 ? "#f59e0b" : "#10b981";
       const isRealMac = sg.bssid && !sg.bssid.startsWith("mac:") && !sg.bssid.startsWith("proc:");
-      const band = sg.freq_mhz >= 5925 ? "6G" : (sg.freq_mhz >= 5000 || sg.channel > 14) ? "5G" : "2.4G";
+      const sgCh = Number.isFinite(Number(sg.channel)) && Number(sg.channel) > 0 ? Math.round(Number(sg.channel)) : 0;
+      const sgFreq = Number.isFinite(Number(sg.freq_mhz)) ? Number(sg.freq_mhz) : 0;
+      const sgDist = Number.isFinite(Number(sg.est_distance_m)) ? Number(sg.est_distance_m).toFixed(0) : "--";
+      const sgRssi = Number.isFinite(Number(sg.filtered_rssi)) ? Number(sg.filtered_rssi).toFixed(1) : "--";
+      const sgDelta = Number.isFinite(Number(sg.delta_db)) ? Number(sg.delta_db).toFixed(1) : "--";
+      const band = sgFreq >= 5925 ? "6G" : (sgFreq >= 5000 || sgCh > 14) ? "5G" : "2.4G";
       const genBadge = sg.wifi_gen
         ? `<span class="wifi-gen-badge mono ${wifiGenBadgeClass(sg.wifi_gen)}">${escapeHTML(sg.wifi_gen)}</span>`
         : "";
       const subText = isRealMac
-        ? `${sg.bssid.slice(0, 11)}.. | ${band} ch${sg.channel || "-"} | ~${sg.est_distance_m.toFixed(0)}m`
-        : `ch${sg.channel || "-"} ${band} | ~${sg.est_distance_m.toFixed(0)}m`;
+        ? `${sg.bssid.slice(0, 11)}.. | ${band} ch${sgCh || "-"} | ~${sgDist}m`
+        : `ch${sgCh || "-"} ${band} | ~${sgDist}m`;
       const isConn = sg.bssid.includes(":connected") || (sg.ssid || "").toLowerCase().includes("(connected)");
       const nameStyle = isConn ? 'style="color:#38bdf8;"' : "";
       return `
@@ -2095,8 +2107,8 @@
             </div>
             <div class="sig-sub mono">${escapeHTML(subText)}</div>
           </td>
-          <td class="mono">${sg.filtered_rssi.toFixed(1)}</td>
-          <td class="mono">${sg.delta_db.toFixed(1)}</td>
+          <td class="mono">${sgRssi}</td>
+          <td class="mono">${sgDelta}</td>
           <td>
             <div class="meter"><div class="meter-fill" style="width:${mPct}%;background:${mCol};"></div></div>
           </td>

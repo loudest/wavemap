@@ -239,3 +239,42 @@ func TestLinuxWiFiOnlyRejectsEthernet(t *testing.T) {
 		t.Fatal("expected Ethernet-only Linux host to return error instead of falling back to wlan0")
 	}
 }
+
+func TestResolveTrustedBinaryRejectsWorldWritable(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good-tool")
+	if err := os.WriteFile(good, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(good, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badWW := filepath.Join(dir, "world-writable")
+	if err := os.WriteFile(badWW, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badWW, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	badNoExec := filepath.Join(dir, "no-exec")
+	if err := os.WriteFile(badNoExec, []byte("plain"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if !IsTrustedExecutablePath(good) {
+		t.Fatalf("expected %s to be trusted", good)
+	}
+	if IsTrustedExecutablePath(badWW) {
+		t.Fatalf("world-writable binary must be rejected")
+	}
+	if IsTrustedExecutablePath(badNoExec) {
+		t.Fatalf("non-executable file must be rejected")
+	}
+	if IsTrustedExecutablePath("relative/iw") {
+		t.Fatalf("relative path must be rejected")
+	}
+	picked, ok := ResolveTrustedBinary([]string{badWW, good})
+	if !ok || picked != good {
+		t.Fatalf("expected %s to be picked over world-writable candidate, got %q ok=%v", good, picked, ok)
+	}
+}

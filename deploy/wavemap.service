@@ -8,7 +8,9 @@ Type=simple
 User=wavemap
 Group=wavemap
 WorkingDirectory=/var/lib/wavemap
-ExecStart=/usr/local/bin/wavemap --listen 0.0.0.0:8080 --data-dir /var/lib/wavemap --mode auto
+# Bind to loopback by default so the unauthenticated HTTP API is never exposed on untrusted LANs.
+# Use an SSH tunnel (ssh -L 8080:127.0.0.1:8080 user@host) or an authenticated reverse proxy for remote access.
+ExecStart=/usr/local/bin/wavemap --listen 127.0.0.1:8080 --data-dir /var/lib/wavemap --mode auto
 Restart=on-failure
 RestartSec=3
 
@@ -21,13 +23,20 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
 ReadWritePaths=/var/lib/wavemap
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RestrictNamespaces=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 UMask=0077
 
 [Install]

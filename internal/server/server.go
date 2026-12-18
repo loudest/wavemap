@@ -44,11 +44,12 @@ type Config struct {
 
 // Server orchestrates capture sources, signal mapping, persistence, HTTP APIs, and SSE clients.
 type Server struct {
-	cfg     Config
-	store   *store.Store
-	mapper  *engine.Mapper
-	sim     *capture.SimulatorSource
-	frameCh chan model.SignalFrame
+	cfg          Config
+	loopbackOnly bool
+	store        *store.Store
+	mapper       *engine.Mapper
+	sim          *capture.SimulatorSource
+	frameCh      chan model.SignalFrame
 
 	mu           sync.RWMutex
 	activeMode   model.SourceMode
@@ -93,16 +94,17 @@ func New(cfg Config) (*Server, error) {
 	sim := capture.NewSimulatorSource(mapper.GetFloorplan, 125*time.Millisecond)
 
 	s := &Server{
-		cfg:         cfg,
-		store:       st,
-		mapper:      mapper,
-		sim:         sim,
-		frameCh:     make(chan model.SignalFrame, 128),
-		activeMode:  cfg.InitialMode,
-		activeIface: cfg.Interface,
-		activeUDP:   cfg.UDPAddr,
-		subscribers: make(map[chan []byte]struct{}),
-		mux:         http.NewServeMux(),
+		cfg:          cfg,
+		loopbackOnly: isLoopbackListenAddr(cfg.ListenAddr),
+		store:        st,
+		mapper:       mapper,
+		sim:          sim,
+		frameCh:      make(chan model.SignalFrame, 128),
+		activeMode:   cfg.InitialMode,
+		activeIface:  cfg.Interface,
+		activeUDP:    cfg.UDPAddr,
+		subscribers:  make(map[chan []byte]struct{}),
+		mux:          http.NewServeMux(),
 	}
 
 	s.registerRoutes()
@@ -120,12 +122,33 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 }
 
 func isLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" {
+		return true
+	}
+	bare := strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if ip := net.ParseIP(bare); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	a := strings.TrimSpace(addr)
+	if a == "" || strings.HasPrefix(a, ":") {
+		return false
+	}
+	host, _, ok := splitHostPortDefault(a, "80")
+	if !ok {
+		return false
+	}
+	return isLoopbackHost(host)
 }
 
 func splitHostPortDefault(authority, defaultPort string) (string, string, bool) {
@@ -142,29 +165,58 @@ func splitHostPortDefault(authority, defaultPort string) (string, string, bool) 
 	return strings.ToLower(a), defaultPort, true
 }
 
+func checkHostHeader(r *http.Request, loopbackOnly bool) error {
+	if strings.TrimSpace(r.Host) == "" {
+		if loopbackOnly {
+			return errors.New("missing Host header")
+		}
+		return nil
+	}
+	hHost, _, ok := splitHostPortDefault(r.Host, "80")
+	if !ok {
+		return errors.New("invalid Host header")
+	}
+	if loopbackOnly && !isLoopbackHost(hHost) {
+		return errors.New("host header not allowed on loopback listener")
+	}
+	return nil
+}
+
 func checkSameOrigin(r *http.Request) error {
-	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
-		if sfs != "same-origin" && sfs != "none" {
-			return errors.New("cross-origin request blocked")
+	sfsVals := r.Header.Values("Sec-Fetch-Site")
+	if len(sfsVals) > 1 {
+		return errors.New("duplicate Sec-Fetch-Site header")
+	}
+	if len(sfsVals) == 1 {
+		if sfs := strings.ToLower(strings.TrimSpace(sfsVals[0])); sfs != "" {
+			if sfs != "same-origin" && sfs != "none" {
+				return errors.New("cross-origin request blocked")
+			}
 		}
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-			return errors.New("invalid Origin header")
-		}
-		defPort := "80"
-		if u.Scheme == "https" {
-			defPort = "443"
-		}
-		oHost, oPort, ok1 := splitHostPortDefault(u.Host, defPort)
-		hHost, hPort, ok2 := splitHostPortDefault(r.Host, defPort)
-		if !ok1 || !ok2 {
-			return errors.New("invalid Origin or Host header")
-		}
-		sameHost := oHost == hHost || (isLoopbackHost(oHost) && isLoopbackHost(hHost))
-		if !sameHost || oPort != hPort {
-			return errors.New("cross-origin request blocked")
+	originVals := r.Header.Values("Origin")
+	if len(originVals) > 1 {
+		return errors.New("duplicate Origin header")
+	}
+	if len(originVals) == 1 {
+		if origin := strings.TrimSpace(originVals[0]); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+				return errors.New("invalid Origin header")
+			}
+			defPort := "80"
+			if u.Scheme == "https" {
+				defPort = "443"
+			}
+			oHost, oPort, ok1 := splitHostPortDefault(u.Host, defPort)
+			hHost, hPort, ok2 := splitHostPortDefault(r.Host, defPort)
+			if !ok1 || !ok2 {
+				return errors.New("invalid Origin or Host header")
+			}
+			sameHost := oHost == hHost || (isLoopbackHost(oHost) && isLoopbackHost(hHost))
+			if !sameHost || oPort != hPort {
+				return errors.New("cross-origin request blocked")
+			}
 		}
 	}
 	return nil
@@ -173,16 +225,23 @@ func checkSameOrigin(r *http.Request) error {
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
+		if err := checkHostHeader(r, s.loopbackOnly); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		switch r.Method {
-		case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPatch
+		isSensitiveRead := r.Method == http.MethodGet && (r.URL.Path == "/api/state" || r.URL.Path == "/api/stream" || r.URL.Path == "/api/recordings")
+		if isMutating || isSensitiveRead {
 			if err := checkSameOrigin(r); err != nil {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 				return
 			}
+		}
+		if isMutating {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
 		next.ServeHTTP(w, r)

@@ -861,3 +861,52 @@ func TestCustomTrailRetentionTimeframeDefault10mMax60m(t *testing.T) {
 		t.Fatalf("expected min clamp to 1, got %d", got)
 	}
 }
+
+func TestFloorplanSanitizationAndTrailThinning(t *testing.T) {
+	fp := model.Floorplan{
+		Name:    "My\x00Room\n<script>",
+		WidthM:  10.0,
+		HeightM: 8.0,
+		Rooms: []model.Room{
+			{ID: "bad-nan", Name: "Bad", X: math.NaN(), Y: 1, W: 2, H: 2, Color: "#ffffff"},
+			{ID: "xss-col", Name: "Ctrl\x07Name", X: 1, Y: 1, W: 3, H: 3, Color: "red;background:url(evil)"},
+		},
+		Walls: []model.Wall{
+			{ID: "w-evil", X1: 0, Y1: 0, X2: 5, Y2: 5, Material: "unobtainium<script>", AttenuationDB: 999},
+		},
+	}
+
+	m := NewMapper(fp)
+	out := m.GetFloorplan()
+	if strings.ContainsAny(out.Name, "\x00\n") {
+		t.Fatalf("floorplan name retained control chars: %q", out.Name)
+	}
+	for _, r := range out.Rooms {
+		if r.ID == "bad-nan" {
+			t.Fatalf("NaN room should have been dropped")
+		}
+		if r.ID == "xss-col" {
+			if r.Name != "CtrlName" {
+				t.Fatalf("expected sanitized room name CtrlName, got %q", r.Name)
+			}
+			if r.Color != "#06b6d4" {
+				t.Fatalf("non-hex color must fall back to #06b6d4, got %q", r.Color)
+			}
+		}
+	}
+	if len(out.Walls) != 1 || out.Walls[0].Material != "drywall" || out.Walls[0].AttenuationDB != 40 {
+		t.Fatalf("unexpected sanitized wall: %+v", out.Walls)
+	}
+
+	pts := make([]model.Point2D, 0, 1500)
+	for i := 0; i < 1500; i++ {
+		pts = append(pts, model.Point2D{X: float64(i) * 0.01, Y: 2.0, TS: 1_000_000 + int64(i)*1000})
+	}
+	thinned := thinTrail(pts, maxTrailPoints)
+	if len(thinned) > maxTrailPoints {
+		t.Fatalf("thinned trail len %d exceeded cap %d", len(thinned), maxTrailPoints)
+	}
+	if thinned[0].TS != 1_000_000 || thinned[len(thinned)-1].TS != 1_000_000+1499*1000 {
+		t.Fatalf("thinTrail must preserve start and newest point timestamps")
+	}
+}
