@@ -343,6 +343,7 @@ pub struct CalibrationConfig {
     pub motion_threshold: f64,
     pub baseline_alpha: f64,
     pub grid_resolution_m: f64,
+    pub trail_retention_min: i32,
 }
 
 impl Default for CalibrationConfig {
@@ -353,6 +354,7 @@ impl Default for CalibrationConfig {
             motion_threshold: 0.26,
             baseline_alpha: 0.008,
             grid_resolution_m: 0.4,
+            trail_retention_min: 10,
         }
     }
 }
@@ -365,6 +367,10 @@ impl CalibrationConfig {
         m.insert("motion_threshold".into(), Json::Num(self.motion_threshold));
         m.insert("baseline_alpha".into(), Json::Num(self.baseline_alpha));
         m.insert("grid_resolution_m".into(), Json::Num(self.grid_resolution_m));
+        m.insert(
+            "trail_retention_min".into(),
+            Json::Num(self.trail_retention_min.clamp(1, 60) as f64),
+        );
         Json::Obj(m)
     }
 
@@ -376,6 +382,11 @@ impl CalibrationConfig {
             motion_threshold: j.get_f64("motion_threshold").filter(|&v| v > 0.0).unwrap_or(d.motion_threshold),
             baseline_alpha: j.get_f64("baseline_alpha").filter(|&v| v > 0.0).unwrap_or(d.baseline_alpha),
             grid_resolution_m: j.get_f64("grid_resolution_m").filter(|&v| v >= 0.2).unwrap_or(d.grid_resolution_m),
+            trail_retention_min: j
+                .get_i64("trail_retention_min")
+                .filter(|&v| v >= 1)
+                .map(|v| (v as i32).clamp(1, 60))
+                .unwrap_or(d.trail_retention_min),
         }
     }
 }
@@ -918,6 +929,7 @@ pub struct TelemetrySnapshot {
     pub motion_index: f64,
     pub motion_state: String,
     pub auto_mesh: bool,
+    pub trail_retention_min: i32,
     pub signals: Vec<TrackedSignal>,
     pub mesh_nodes: Vec<MeshNode>,
     pub layers: Vec<LayerSummary>,
@@ -945,6 +957,10 @@ impl TelemetrySnapshot {
         m.insert("motion_index".into(), Json::Num(self.motion_index));
         m.insert("motion_state".into(), Json::Str(self.motion_state.clone()));
         m.insert("auto_mesh".into(), Json::Bool(self.auto_mesh));
+        m.insert(
+            "trail_retention_min".into(),
+            Json::Num(self.trail_retention_min.clamp(1, 60) as f64),
+        );
         m.insert("signals".into(), Json::Arr(self.signals.iter().map(|s| s.to_json()).collect()));
         m.insert("mesh_nodes".into(), Json::Arr(self.mesh_nodes.iter().map(|n| n.to_json()).collect()));
         m.insert("layers".into(), Json::Arr(self.layers.iter().map(|l| l.to_json()).collect()));

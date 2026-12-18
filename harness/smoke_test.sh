@@ -93,6 +93,7 @@ try:
     assert "inferred_walls" in js, "app.js missing inferred_walls renderer"
     assert "autoOrbit" in js and "pan2d" in js, "app.js missing 3D auto-orbit or 2D pan/center state"
     assert "btn-auto-orbit" in html and "btn-center-2d" in html, "index.html missing Auto Orbit or Center button"
+    assert "slider-trail-ttl" in html and 'max="60"' in html, "index.html missing custom 1-60m trail slider"
     assert html.index('data-cam="top"') < html.index('data-cam="side"') < html.index('data-cam="iso"'), (
         "camera buttons must be ordered 2D -> Side -> 3D Orbit"
     )
@@ -178,6 +179,18 @@ try:
     )
     print(f"  target identity persistence on resume ok ({sorted(resumed_ids)})")
 
+    # 5c. Custom visible dotted trails timeframe (default 10m, configurable up to 60m)
+    st_trail_def = req_json("GET", "/api/state")
+    assert st_trail_def["telemetry"].get("trail_retention_min") == 10, (
+        f"expected default trail_retention_min=10, got {st_trail_def['telemetry'].get('trail_retention_min')}"
+    )
+    req_json("POST", "/api/source", {"trail_retention_min": 45})
+    st_trail_45 = req_json("GET", "/api/state")
+    assert st_trail_45["telemetry"].get("trail_retention_min") == 45
+    assert st_trail_45["floorplan"]["calibration"].get("trail_retention_min") == 45
+    req_json("POST", "/api/source", {"trail_retention_min": 10})
+    print("  custom trail timeframe (10m default, up to 60m) ok")
+
     # 6. Survey fingerprint round-trip
     fp_res = req_json("POST", "/api/fingerprints", {"x": 3.0, "y": 4.0, "label": "SmokePt"})
     assert fp_res.get("fingerprint", {}).get("label") == "SmokePt"
@@ -211,6 +224,8 @@ try:
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Origin": "https://evil.example"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"linux_iw","interface":"../etc/passwd"}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/source", b'{"trail_retention_min":61}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/source", b'{"trail_retention_min":0}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", ("[" * 120 + "]" * 120).encode("utf-8"), {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", b'{"a":"' + (b"x" * (1024 * 1024 + 1024)) + b'"}', {"Content-Type": "application/json"}, 413)
     assert req_json("GET", "/api/health").get("status") == "ok", "server unhealthy after security probes"

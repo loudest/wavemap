@@ -1,7 +1,9 @@
 (() => {
   "use strict";
 
-  const TRAIL_TTL_MS = 10 * 60 * 1000; // Keep target trails for 10 minutes until they disappear
+  const DEFAULT_TRAIL_MIN = 10;
+  const MAX_TRAIL_MIN = 60;
+  const TRAIL_TTL_MS = DEFAULT_TRAIL_MIN * 60 * 1000; // Default visible target trail window (10m, configurable 1-60m)
   const UDP_CSI_UI_ENABLED = false; // Toggle to true to re-enable UDP CSI controls & spectrum in UI
 
   const state = {
@@ -13,6 +15,8 @@
     autoMesh: true,
     meshMaxNodes: 7,
     meshToggleLockUntil: 0,
+    trailRetentionMin: DEFAULT_TRAIL_MIN,
+    trailSliderLockUntil: 0,
     drawerOpen: false,
     drawerTab: "setup",
     layers: {
@@ -85,6 +89,10 @@
     valThreshold: document.getElementById("val-threshold"),
     sliderPathloss: document.getElementById("slider-pathloss"),
     valPathloss: document.getElementById("val-pathloss"),
+    sliderTrailTtl: document.getElementById("slider-trail-ttl"),
+    valTrailTtl: document.getElementById("val-trail-ttl"),
+    legendTrail3d: document.getElementById("legend-trail-3d"),
+    legendTrail2d: document.getElementById("legend-trail-2d"),
     btnCalibrate: document.getElementById("btn-calibrate"),
     calWrap: document.getElementById("cal-progress-wrap"),
     calBar: document.getElementById("cal-progress-bar"),
@@ -1413,9 +1421,10 @@
       }
     }
 
-    // 10. Tracked Movement Targets (Circles in 2D, Orbs in 3D + 10-Minute Dotted Trails)
+    // 10. Tracked Movement Targets (Circles in 2D, Orbs in 3D + Configurable Dotted Trails)
     if (snap?.targets) {
       const nowMs = Date.parse(snap.timestamp) || Date.now();
+      const trailTtlMs = getTrailTtlMs();
       snap.targets.forEach((tg, tgIdx) => {
         const pal = getTargetPalette(tg, tgIdx);
         const isActive = tg.active !== false;
@@ -1432,8 +1441,8 @@
             const ptB = tg.trail[i];
             const ptTs = ptB.ts || 0;
             const ageMs = ptTs > 0 ? Math.max(0, nowMs - ptTs) : 0;
-            if (ageMs >= TRAIL_TTL_MS) continue;
-            const timeFade = 1 - ageMs / TRAIL_TTL_MS;
+            if (ageMs >= trailTtlMs) continue;
+            const timeFade = 1 - ageMs / trailTtlMs;
             const posFade = 0.35 + (i / tg.trail.length) * 0.65;
             const baseAlpha = isActive ? (0.28 + timeFade * posFade * 0.72) : (0.18 + timeFade * posFade * 0.62);
             const p0 = cam.project(ptA.x, ptA.y, trailZ);
@@ -1454,12 +1463,12 @@
           const endPt = latestPt || (tg.trail && tg.trail.length > 0 ? tg.trail[tg.trail.length - 1] : null);
           if (endPt) {
             const ageMs = endPt.ts > 0 ? Math.max(0, nowMs - endPt.ts) : 0;
-            if (ageMs < TRAIL_TTL_MS) {
-              const remainMs = TRAIL_TTL_MS - ageMs;
+            if (ageMs < trailTtlMs) {
+              const remainMs = trailTtlMs - ageMs;
               const remTag = remainMs >= 60000
                 ? `${Math.ceil(remainMs / 60000)}m`
                 : `${Math.max(1, Math.ceil(remainMs / 1000))}s`;
-              const fade = Math.max(0.28, 1 - ageMs / TRAIL_TTL_MS);
+              const fade = Math.max(0.28, 1 - ageMs / trailTtlMs);
               const ep = cam.project(endPt.x, endPt.y, trailZ);
               ctx.save();
               ctx.beginPath();
@@ -1774,6 +1783,28 @@
     return "";
   }
 
+  function getTrailTtlMs() {
+    const mins = Math.max(1, Math.min(MAX_TRAIL_MIN, Math.round(Number(state.trailRetentionMin) || DEFAULT_TRAIL_MIN)));
+    return mins * 60 * 1000 || TRAIL_TTL_MS;
+  }
+
+  function syncTrailRetentionUI(mins) {
+    const clamped = Math.max(1, Math.min(MAX_TRAIL_MIN, Math.round(Number(mins) || DEFAULT_TRAIL_MIN)));
+    state.trailRetentionMin = clamped;
+    if (el.sliderTrailTtl && document.activeElement !== el.sliderTrailTtl) {
+      el.sliderTrailTtl.value = String(clamped);
+    }
+    if (el.valTrailTtl) {
+      el.valTrailTtl.textContent = `${clamped}m`;
+    }
+    if (el.legendTrail2d) {
+      el.legendTrail2d.textContent = `${clamped}m`;
+    }
+    if (el.legendTrail3d) {
+      el.legendTrail3d.textContent = `${clamped}m`;
+    }
+  }
+
   function syncMeshToggleUI() {
     el.btnMeshToggle.classList.toggle("active", state.autoMesh);
     el.btnMeshToggle.textContent = state.autoMesh ? "AUTO: ON" : "AUTO: OFF";
@@ -1795,6 +1826,14 @@
     ) {
       state.autoMesh = snap.auto_mesh;
       syncMeshToggleUI();
+    }
+
+    if (
+      typeof snap.trail_retention_min === "number" &&
+      snap.trail_retention_min >= 1 &&
+      Date.now() > (state.trailSliderLockUntil || 0)
+    ) {
+      syncTrailRetentionUI(snap.trail_retention_min);
     }
 
     const ms = snap.motion_state || "calm";
@@ -2493,6 +2532,31 @@
     await api("POST", "/api/source", { path_loss_exponent: val });
   });
 
+  if (el.sliderTrailTtl) {
+    el.sliderTrailTtl.addEventListener("input", () => {
+      const val = Math.max(1, Math.min(MAX_TRAIL_MIN, parseInt(el.sliderTrailTtl.value, 10) || DEFAULT_TRAIL_MIN));
+      state.trailSliderLockUntil = Date.now() + 900;
+      state.trailRetentionMin = val;
+      if (el.valTrailTtl) el.valTrailTtl.textContent = `${val}m`;
+      if (el.legendTrail2d) el.legendTrail2d.textContent = `${val}m`;
+      if (el.legendTrail3d) el.legendTrail3d.textContent = `${val}m`;
+      if (state.floorplan?.calibration) state.floorplan.calibration.trail_retention_min = val;
+      render3DScene();
+    });
+    el.sliderTrailTtl.addEventListener("change", async () => {
+      const val = Math.max(1, Math.min(MAX_TRAIL_MIN, parseInt(el.sliderTrailTtl.value, 10) || DEFAULT_TRAIL_MIN));
+      state.trailSliderLockUntil = Date.now() + 900;
+      syncTrailRetentionUI(val);
+      if (state.floorplan?.calibration) state.floorplan.calibration.trail_retention_min = val;
+      try {
+        await api("POST", "/api/source", { trail_retention_min: val });
+        showToast(`Visible dotted trails set to ${val}m`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
   async function triggerCalibration() {
     try {
       await api("POST", "/api/calibration/baseline", { duration_sec: 3.0 });
@@ -2578,6 +2642,9 @@
         el.valThreshold.textContent = state.floorplan.calibration.motion_threshold.toFixed(2);
         el.sliderPathloss.value = state.floorplan.calibration.path_loss_exponent;
         el.valPathloss.textContent = state.floorplan.calibration.path_loss_exponent.toFixed(2);
+        syncTrailRetentionUI(state.floorplan.calibration.trail_retention_min || DEFAULT_TRAIL_MIN);
+      } else {
+        syncTrailRetentionUI(DEFAULT_TRAIL_MIN);
       }
 
       updateDashboardDOM();

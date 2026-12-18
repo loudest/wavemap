@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap - Wi-Fi Movement Detector</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220' stroke='%2306b6d4' stroke-width='2'/%3E%3Cpath d='M7 16a12.5 12.5 0 0 1 18 0' fill='none' stroke='%2306b6d4' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M11 20a7 7 0 0 1 10 0' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='24.5' r='2.2' fill='%2306b6d4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=3d17" />
+  <link rel="stylesheet" href="/styles.css?v=3d18" />
 </head>
 <body>
   <div class="app-shell">
@@ -189,7 +189,7 @@
             </span>
             <span class="legend-item">
               <span class="swatch-multi"><i class="swatch-orb orb-1"></i><i class="swatch-orb orb-2"></i><i class="swatch-orb orb-3"></i></span>
-              Targets (10m &middot;&middot;&middot;)
+              <span>Targets (<span id="legend-trail-3d">10m</span> &middot;&middot;&middot;)</span>
             </span>
             <span class="legend-item">
               <svg class="swatch-svg" viewBox="0 0 16 14" width="15" height="13" aria-hidden="true">
@@ -205,7 +205,7 @@
             <span class="legend-item"><i class="swatch swatch-room"></i>Mesh</span>
             <span class="legend-item">
               <span class="swatch-multi"><i class="swatch swatch-target t-1"></i><i class="swatch swatch-target t-2"></i><i class="swatch swatch-target t-3"></i></span>
-              Targets (10m &middot;&middot;&middot;)
+              <span>Targets (<span id="legend-trail-2d">10m</span> &middot;&middot;&middot;)</span>
             </span>
             <span class="legend-item"><i class="swatch-wall"></i>Inferred Wall</span>
           </div>
@@ -389,6 +389,19 @@
             <input id="slider-mesh-max" type="range" min="2" max="12" step="1" value="7" />
           </div>
 
+          <div class="slider-group">
+            <div class="slider-head">
+              <span>Visible Dotted Trails</span>
+              <span id="val-trail-ttl" class="mono">10m</span>
+            </div>
+            <input id="slider-trail-ttl" type="range" min="1" max="60" step="1" value="10" />
+            <div class="slider-scale">
+              <span>1m</span>
+              <span>10m default</span>
+              <span>60m max</span>
+            </div>
+          </div>
+
           <div class="slider-group" style="margin-bottom:8px;">
             <div class="slider-head">
               <span>Path-Loss Exponent (n)</span>
@@ -442,6 +455,6 @@
     </div>
   </aside>
 
-  <script src="/app.js?v=3d17"></script>
+  <script src="/app.js?v=3d18"></script>
 </body>
 </html>

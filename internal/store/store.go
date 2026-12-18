@@ -259,11 +259,12 @@ func (s *Store) LoadRecording(name string) ([]model.SignalFrame, error) {
 // PresetFloorplan returns a ready-to-use floorplan template.
 func PresetFloorplan(name string) model.Floorplan {
 	cal := model.CalibrationConfig{
-		PathLossExponent: 2.65,
-		DefaultTxPower1m: -38.0,
-		MotionThreshold:  0.26,
-		BaselineAlpha:    0.008,
-		GridResolutionM:  0.4,
+		PathLossExponent:  2.65,
+		DefaultTxPower1m:  -38.0,
+		MotionThreshold:   0.26,
+		BaselineAlpha:     0.008,
+		GridResolutionM:   0.4,
+		TrailRetentionMin: 10,
 	}
 
 	switch name {

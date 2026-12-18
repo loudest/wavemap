@@ -89,6 +89,7 @@ type CalibrationConfig struct {
 	MotionThreshold   float64 `json:"motion_threshold"`    // Normalized motion energy threshold (0.1..1.0)
 	BaselineAlpha     float64 `json:"baseline_alpha"`      // Slow baseline adaptation rate
 	GridResolutionM   float64 `json:"grid_resolution_m"`   // Spatial grid cell size in meters (e.g. 0.4)
+	TrailRetentionMin int     `json:"trail_retention_min"` // Visible dotted trail window in minutes (1..60, default 10)
 }
 
 // Floorplan contains the physical room layout, anchors, survey data, and calibration.
@@ -295,10 +296,11 @@ type TelemetrySnapshot struct {
 	Timestamp        time.Time       `json:"timestamp"`
 	Capture          CaptureStatus   `json:"capture"`
 	Simulator        SimulatorState  `json:"simulator"`
-	MotionIndex      float64         `json:"motion_index"` // Global 0..1 motion index
-	MotionState      string          `json:"motion_state"` // "calm", "subtle", "active"
-	AutoMesh         bool            `json:"auto_mesh"`
-	Signals          []TrackedSignal `json:"signals"`
+	MotionIndex       float64         `json:"motion_index"` // Global 0..1 motion index
+	MotionState       string          `json:"motion_state"` // "calm", "subtle", "active"
+	AutoMesh          bool            `json:"auto_mesh"`
+	TrailRetentionMin int             `json:"trail_retention_min"`
+	Signals           []TrackedSignal `json:"signals"`
 	MeshNodes        []MeshNode      `json:"mesh_nodes"`
 	Layers           []LayerSummary  `json:"layers"`
 	Links            []LinkState     `json:"links"`

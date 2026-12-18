@@ -540,6 +540,7 @@ impl AppServer {
                 };
                 let thresh = j.get_f64("motion_threshold");
                 let path_loss = j.get_f64("path_loss_exponent");
+                let trail_min_f = j.get_f64("trail_retention_min");
                 if let Some(t) = thresh {
                     if !t.is_finite() {
                         return json_err(400, "invalid motion_threshold");
@@ -550,15 +551,16 @@ impl AppServer {
                         return json_err(400, "invalid path_loss_exponent");
                     }
                 }
-                if thresh.is_some() || path_loss.is_some() {
-                    let mut fp = self.mapper.get_floorplan();
-                    if let Some(t) = thresh {
-                        fp.calibration.motion_threshold = t;
+                let trail_min = if let Some(tm) = trail_min_f {
+                    if !tm.is_finite() || tm < 1.0 || tm > 60.0 {
+                        return json_err(400, "trail_retention_min must be between 1 and 60");
                     }
-                    if let Some(pl) = path_loss {
-                        fp.calibration.path_loss_exponent = pl;
-                    }
-                    self.mapper.set_floorplan(fp);
+                    Some(tm.round() as i32)
+                } else {
+                    None
+                };
+                if thresh.is_some() || path_loss.is_some() || trail_min.is_some() {
+                    self.mapper.update_calibration(thresh, path_loss, trail_min);
                     let _ = self.store.save_floorplan(&self.mapper.get_floorplan());
                 }
                 if let Some(mode_str) = j.get_str("mode").filter(|s| !s.is_empty()) {

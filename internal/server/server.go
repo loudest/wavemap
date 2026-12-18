@@ -571,11 +571,12 @@ func (s *Server) handleClearFingerprints(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleSwitchSource(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Mode            model.SourceMode `json:"mode"`
-		Interface       string           `json:"interface"`
-		UDPAddr         string           `json:"udp_addr"`
-		MotionThreshold *float64         `json:"motion_threshold,omitempty"`
-		PathLossExp     *float64         `json:"path_loss_exponent,omitempty"`
+		Mode              model.SourceMode `json:"mode"`
+		Interface         string           `json:"interface"`
+		UDPAddr           string           `json:"udp_addr"`
+		MotionThreshold   *float64         `json:"motion_threshold,omitempty"`
+		PathLossExp       *float64         `json:"path_loss_exponent,omitempty"`
+		TrailRetentionMin *float64         `json:"trail_retention_min,omitempty"`
 	}
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -589,16 +590,19 @@ func (s *Server) handleSwitchSource(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid path_loss_exponent"})
 		return
 	}
+	var trailMin *int
+	if req.TrailRetentionMin != nil {
+		v := *req.TrailRetentionMin
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 1 || v > 60 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "trail_retention_min must be between 1 and 60"})
+			return
+		}
+		rounded := int(math.Round(v))
+		trailMin = &rounded
+	}
 
-	if req.MotionThreshold != nil || req.PathLossExp != nil {
-		fp := s.mapper.GetFloorplan()
-		if req.MotionThreshold != nil {
-			fp.Calibration.MotionThreshold = *req.MotionThreshold
-		}
-		if req.PathLossExp != nil {
-			fp.Calibration.PathLossExponent = *req.PathLossExp
-		}
-		s.mapper.SetFloorplan(fp)
+	if req.MotionThreshold != nil || req.PathLossExp != nil || trailMin != nil {
+		s.mapper.UpdateCalibration(req.MotionThreshold, req.PathLossExp, trailMin)
 		_ = s.store.SaveFloorplan(s.mapper.GetFloorplan())
 	}
 

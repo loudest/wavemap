@@ -104,7 +104,10 @@ struct SignalTracker {
     last_seen_ms: i64,
 }
 
-const TRAIL_RETENTION_MS: i64 = 10 * 60 * 1000; // Keep visible target trails for 10 minutes
+const DEFAULT_TRAIL_RETENTION_MIN: i32 = 10;
+const MIN_TRAIL_RETENTION_MIN: i32 = 1;
+const MAX_TRAIL_RETENTION_MIN: i32 = 60;
+const MAX_TRAIL_POINTS: usize = 3600;
 const TARGET_IDENTITY_RETENTION_MS: i64 = 24 * 60 * 60 * 1000; // Retain resting target identity across long pauses
 const TARGET_REACQUIRE_GATE_M: f64 = 4.8; // Spatial match radius for resuming a stationary target
 const MAX_TRACKED_SIGNALS: usize = 512;
@@ -287,6 +290,14 @@ impl Mapper {
         } else {
             fp.calibration.grid_resolution_m = clamp(fp.calibration.grid_resolution_m, 0.2, 2.0);
         }
+        if fp.calibration.trail_retention_min <= 0 {
+            fp.calibration.trail_retention_min = DEFAULT_TRAIL_RETENTION_MIN;
+        } else {
+            fp.calibration.trail_retention_min = fp
+                .calibration
+                .trail_retention_min
+                .clamp(MIN_TRAIL_RETENTION_MIN, MAX_TRAIL_RETENTION_MIN);
+        }
         fp.rooms.truncate(MAX_FLOORPLAN_ROOMS);
         fp.walls.truncate(MAX_FLOORPLAN_WALLS);
         fp.anchors.truncate(MAX_FLOORPLAN_ANCHORS);
@@ -297,6 +308,36 @@ impl Mapper {
         inner.next_mesh_slot = 0;
         inner.init_grids();
         inner.rebuild_static_grids();
+    }
+
+    /// Updates motion/RF calibration fields in-place without wiping inferred walls or mesh locks.
+    pub fn update_calibration(
+        &self,
+        motion_threshold: Option<f64>,
+        path_loss_exponent: Option<f64>,
+        trail_retention_min: Option<i32>,
+    ) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut rebuild_static = false;
+        if let Some(t) = motion_threshold {
+            if t.is_finite() {
+                inner.floorplan.calibration.motion_threshold = clamp(t, 0.05, 0.95);
+            }
+        }
+        if let Some(pl) = path_loss_exponent {
+            if pl.is_finite() {
+                inner.floorplan.calibration.path_loss_exponent = clamp(pl, 1.2, 6.0);
+                rebuild_static = true;
+            }
+        }
+        if let Some(mins) = trail_retention_min {
+            inner.floorplan.calibration.trail_retention_min =
+                mins.clamp(MIN_TRAIL_RETENTION_MIN, MAX_TRAIL_RETENTION_MIN);
+        }
+        inner.floorplan.updated_at_ms = now_ms();
+        if rebuild_static {
+            inner.rebuild_static_grids();
+        }
     }
 
     pub fn get_floorplan(&self) -> Floorplan {
@@ -882,6 +923,8 @@ impl Mapper {
         let links = inner.build_links(now);
         let layers = inner.compute_layer_summaries();
 
+        let trail_retention_min = inner.trail_retention_min();
+        let trail_cutoff = now - inner.trail_retention_ms();
         let mut targets: Vec<TrackedTarget> = inner
             .targets
             .iter()
@@ -890,6 +933,12 @@ impl Mapper {
                     .map(|r| (r.id.clone(), r.name.clone()))
                     .unwrap_or_default();
                 let (tz, tlayer) = inner.estimate_target_elevation(tg.tracker.x, tg.tracker.y);
+                let visible_trail: Vec<Point2D> = tg
+                    .trail
+                    .iter()
+                    .copied()
+                    .filter(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff)
+                    .collect();
                 TrackedTarget {
                     id: tg.id.clone(),
                     label: tg.label.clone(),
@@ -905,13 +954,12 @@ impl Mapper {
                     room_id,
                     room_name,
                     method: tg.method.clone(),
-                    trail: tg.trail.clone(),
+                    trail: visible_trail,
                 }
             })
             .collect();
 
-        // Include archived 10-minute trails (active: false) so movement paths remain visible for 10m.
-        let trail_cutoff = now - TRAIL_RETENTION_MS;
+        // Include archived visible trails (active: false) within the configured trail timeframe.
         for ft in &inner.faded_trails {
             let valid_pts: Vec<Point2D> = ft
                 .trail
@@ -969,6 +1017,7 @@ impl Mapper {
             motion_index: round3(global_motion),
             motion_state,
             auto_mesh: inner.auto_mesh,
+            trail_retention_min,
             signals,
             mesh_nodes: inner.mesh_nodes.clone(),
             layers,
@@ -1888,6 +1937,19 @@ impl MapperInner {
         }
     }
 
+    fn trail_retention_min(&self) -> i32 {
+        let mins = self.floorplan.calibration.trail_retention_min;
+        if mins <= 0 {
+            DEFAULT_TRAIL_RETENTION_MIN
+        } else {
+            mins.clamp(MIN_TRAIL_RETENTION_MIN, MAX_TRAIL_RETENTION_MIN)
+        }
+    }
+
+    fn trail_retention_ms(&self) -> i64 {
+        (self.trail_retention_min() as i64) * 60 * 1000
+    }
+
     fn update_targets(&mut self, now_ms: i64, dt: f64, links: &[LinkState]) {
         let thresh = self.floorplan.calibration.motion_threshold.max(0.1);
         let mut peaks: Vec<(f64, f64, f64, &'static str)> = Vec::new();
@@ -1953,10 +2015,10 @@ impl MapperInner {
             }
         }
 
-        // Prune expired points (> 10 minutes old) from archived historical trails,
+        // Prune expired points beyond the configured visible trail window (1-60m, default 10m),
         // while retaining resting target identities across long stationary periods so
         // resumed movement keeps the original target instead of spawning a new one.
-        let trail_cutoff = now_ms - TRAIL_RETENTION_MS;
+        let trail_cutoff = now_ms - self.trail_retention_ms();
         let identity_cutoff = now_ms - TARGET_IDENTITY_RETENTION_MS;
         for ft in &mut self.faded_trails {
             ft.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
@@ -2007,7 +2069,7 @@ impl MapperInner {
                     .unwrap_or(true)
                 {
                     tg.trail.push(pt);
-                    if tg.trail.len() > 600 {
+                    if tg.trail.len() > MAX_TRAIL_POINTS {
                         tg.trail.remove(0);
                     }
                 }
@@ -2109,7 +2171,7 @@ impl MapperInner {
             .unwrap_or(true)
         {
             ft.trail.push(pt);
-            if ft.trail.len() > 600 {
+            if ft.trail.len() > MAX_TRAIL_POINTS {
                 ft.trail.remove(0);
             }
         }
@@ -3561,6 +3623,7 @@ mod tests {
                 motion_threshold: 0.25,
                 baseline_alpha: 0.01,
                 grid_resolution_m: 0.5,
+                trail_retention_min: 10,
             },
             updated_at_ms: now_ms(),
         }
@@ -4221,6 +4284,7 @@ mod tests {
                 motion_threshold: 0.25,
                 baseline_alpha: 0.01,
                 grid_resolution_m: 0.5,
+                trail_retention_min: 10,
             },
             updated_at_ms: now_ms(),
         };
@@ -4396,5 +4460,49 @@ mod tests {
             1,
             "must never mint target-2 when original target resumes after long pause"
         );
+    }
+
+    #[test]
+    fn test_custom_trail_retention_timeframe_default_10m_max_60m() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // Default is 10 minutes.
+        assert_eq!(m.snapshot(cs.clone(), ss.clone()).trail_retention_min, 10);
+
+        // Inject a 25-minute-old archived trail.
+        {
+            let mut inner = m.inner.write().unwrap();
+            inner.faded_trails.push(FadedTrail {
+                id: "target-7".into(),
+                label: "Target 7".into(),
+                x: 4.0,
+                y: 4.0,
+                z: 1.2,
+                layer: "room".into(),
+                method: "rti".into(),
+                last_seen_ms: t0 - 25 * 60 * 1000,
+                trail: vec![
+                    Point2D { x: 3.0, y: 3.0, ts_ms: t0 - 26 * 60 * 1000 },
+                    Point2D { x: 4.0, y: 4.0, ts_ms: t0 - 25 * 60 * 1000 },
+                ],
+            });
+        }
+
+        // Hidden at default 10m window.
+        assert!(!m.snapshot(cs.clone(), ss.clone()).targets.iter().any(|t| t.id == "target-7"));
+
+        // Raise to 35m -> 25-minute-old trail becomes visible.
+        m.update_calibration(None, None, Some(35));
+        let snap35 = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(snap35.trail_retention_min, 35);
+        assert!(snap35.targets.iter().any(|t| t.id == "target-7" && !t.active && t.trail.len() == 2));
+
+        // Values above 60m clamp to 60m max; values below 1m clamp to 1m.
+        m.update_calibration(None, None, Some(120));
+        assert_eq!(m.snapshot(cs.clone(), ss.clone()).trail_retention_min, 60);
+        m.update_calibration(None, None, Some(0));
+        assert_eq!(m.snapshot(cs, ss).trail_retention_min, 1);
     }
 }

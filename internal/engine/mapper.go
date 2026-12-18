@@ -52,7 +52,10 @@ type targetState struct {
 // inferred RF obstructions, Radio Tomographic Imaging (RTI) motion heatmaps,
 // tracked moving targets, and per-room occupancy states.
 const (
-	trailRetention           = 10 * time.Minute
+	defaultTrailRetentionMin = 10
+	minTrailRetentionMin     = 1
+	maxTrailRetentionMin     = 60
+	maxTrailPoints           = 3600
 	targetIdentityRetention  = 24 * time.Hour
 	targetReacquireGateM     = 4.8
 	maxTrackedSignals        = 512
@@ -211,6 +214,13 @@ func (m *Mapper) SetFloorplan(fp model.Floorplan) {
 	} else {
 		fp.Calibration.GridResolutionM = rfmath.Clamp(fp.Calibration.GridResolutionM, 0.2, 2.0)
 	}
+	if fp.Calibration.TrailRetentionMin <= 0 {
+		fp.Calibration.TrailRetentionMin = defaultTrailRetentionMin
+	} else if fp.Calibration.TrailRetentionMin < minTrailRetentionMin {
+		fp.Calibration.TrailRetentionMin = minTrailRetentionMin
+	} else if fp.Calibration.TrailRetentionMin > maxTrailRetentionMin {
+		fp.Calibration.TrailRetentionMin = maxTrailRetentionMin
+	}
 	if len(fp.Rooms) > maxFloorplanRooms {
 		fp.Rooms = fp.Rooms[:maxFloorplanRooms]
 	}
@@ -230,6 +240,54 @@ func (m *Mapper) SetFloorplan(fp model.Floorplan) {
 	m.initGridsLocked()
 	m.coverageDirty = true
 	m.rebuildStaticGridsLocked()
+}
+
+// UpdateCalibration updates motion, path-loss, and trail retention settings in-place
+// without clearing inferred walls or locked mesh nodes.
+func (m *Mapper) UpdateCalibration(motionThreshold, pathLossExp *float64, trailRetentionMin *int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rebuildStatic := false
+	if motionThreshold != nil && isFinite(*motionThreshold) {
+		m.floorplan.Calibration.MotionThreshold = rfmath.Clamp(*motionThreshold, 0.05, 0.95)
+	}
+	if pathLossExp != nil && isFinite(*pathLossExp) {
+		m.floorplan.Calibration.PathLossExponent = rfmath.Clamp(*pathLossExp, 1.2, 6.0)
+		rebuildStatic = true
+	}
+	if trailRetentionMin != nil {
+		mins := *trailRetentionMin
+		if mins < minTrailRetentionMin {
+			mins = minTrailRetentionMin
+		}
+		if mins > maxTrailRetentionMin {
+			mins = maxTrailRetentionMin
+		}
+		m.floorplan.Calibration.TrailRetentionMin = mins
+	}
+	m.floorplan.UpdatedAt = time.Now()
+	if rebuildStatic {
+		m.coverageDirty = true
+		m.rebuildStaticGridsLocked()
+	}
+}
+
+func (m *Mapper) trailRetentionMinLocked() int {
+	mins := m.floorplan.Calibration.TrailRetentionMin
+	if mins <= 0 {
+		return defaultTrailRetentionMin
+	}
+	if mins < minTrailRetentionMin {
+		return minTrailRetentionMin
+	}
+	if mins > maxTrailRetentionMin {
+		return maxTrailRetentionMin
+	}
+	return mins
+}
+
+func (m *Mapper) trailRetentionLocked() time.Duration {
+	return time.Duration(m.trailRetentionMinLocked()) * time.Minute
 }
 
 // GetFloorplan returns a deep-enough copy of the active floorplan.
@@ -832,6 +890,8 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 	links := m.buildLinksLocked(now)
 	layers := m.computeLayerSummariesLocked()
 
+	trailMin := m.trailRetentionMinLocked()
+	cutoffMS := now.Add(-m.trailRetentionLocked()).UnixMilli()
 	targets := make([]model.TrackedTarget, 0, len(m.targets)+len(m.fadedTrails))
 	for _, tg := range m.targets {
 		roomID, roomName := "", ""
@@ -840,7 +900,12 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 			roomName = r.Name
 		}
 		tz, tlayer := m.estimateTargetElevationLocked(tg.tracker.X, tg.tracker.Y)
-		trail := append([]model.Point2D(nil), tg.trail...)
+		trail := make([]model.Point2D, 0, len(tg.trail))
+		for _, p := range tg.trail {
+			if p.TS == 0 || p.TS >= cutoffMS {
+				trail = append(trail, p)
+			}
+		}
 		targets = append(targets, model.TrackedTarget{
 			ID:         tg.id,
 			Label:      tg.label,
@@ -859,7 +924,6 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 			Trail:      trail,
 		})
 	}
-	cutoffMS := now.Add(-trailRetention).UnixMilli()
 	for _, ft := range m.fadedTrails {
 		valid := make([]model.Point2D, 0, len(ft.trail))
 		for _, p := range ft.trail {
@@ -906,10 +970,11 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 		Timestamp:        now,
 		Capture:          capStatus,
 		Simulator:        simState,
-		MotionIndex:      math.Round(globalMotion*1000) / 1000,
-		MotionState:      motionState,
-		AutoMesh:         m.autoMesh,
-		Signals:          signals,
+		MotionIndex:       math.Round(globalMotion*1000) / 1000,
+		MotionState:       motionState,
+		AutoMesh:          m.autoMesh,
+		TrailRetentionMin: trailMin,
+		Signals:           signals,
 		MeshNodes:        append([]model.MeshNode(nil), m.meshNodes...),
 		Layers:           layers,
 		Links:            links,
@@ -1952,7 +2017,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 		}
 	}
 
-	cutoffMS := now.Add(-trailRetention).UnixMilli()
+	cutoffMS := now.Add(-m.trailRetentionLocked()).UnixMilli()
 	identityCutoff := now.Add(-targetIdentityRetention)
 	nowMS := now.UnixMilli()
 	keptFaded := m.fadedTrails[:0]
@@ -2014,8 +2079,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 				rfmath.Dist(tg.trail[len(tg.trail)-1].X, tg.trail[len(tg.trail)-1].Y, pt.X, pt.Y) >= 0.18 ||
 				nowMS-tg.trail[len(tg.trail)-1].TS >= 2000 {
 				tg.trail = append(tg.trail, pt)
-				if len(tg.trail) > 600 {
-					tg.trail = tg.trail[len(tg.trail)-600:]
+				if len(tg.trail) > maxTrailPoints {
+					tg.trail = tg.trail[len(tg.trail)-maxTrailPoints:]
 				}
 			}
 			alive = append(alive, tg)
@@ -2117,8 +2182,8 @@ func (m *Mapper) reactivateRestingTargetLocked(fi int, pk peakCandidate, now tim
 		rfmath.Dist(valid[len(valid)-1].X, valid[len(valid)-1].Y, pt.X, pt.Y) >= 0.05 ||
 		nowMS-valid[len(valid)-1].TS >= 500 {
 		valid = append(valid, pt)
-		if len(valid) > 600 {
-			valid = valid[len(valid)-600:]
+		if len(valid) > maxTrailPoints {
+			valid = valid[len(valid)-maxTrailPoints:]
 		}
 	}
 	m.targets = append(m.targets, &targetState{

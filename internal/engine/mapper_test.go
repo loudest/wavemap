@@ -787,3 +787,77 @@ func TestTargetReacquiresOriginalIdentityAfterLongPause(t *testing.T) {
 		t.Fatalf("expected nextTargetSeq == 1 (never minting target-2), got %d", seq)
 	}
 }
+
+func TestCustomTrailRetentionTimeframeDefault10mMax60m(t *testing.T) {
+	m := NewMapper(model.Floorplan{
+		Name:   "Single Room",
+		WidthM: 10,
+		HeightM: 8,
+		Calibration: model.CalibrationConfig{
+			PathLossExponent: 2.65,
+			DefaultTxPower1m: -38,
+			MotionThreshold:  0.26,
+			BaselineAlpha:    0.008,
+			GridResolutionM:  0.4,
+		},
+	})
+
+	// Default is 10 minutes.
+	if got := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{}).TrailRetentionMin; got != 10 {
+		t.Fatalf("expected default trail_retention_min=10, got %d", got)
+	}
+
+	t0 := time.Now()
+	m.mu.Lock()
+	m.fadedTrails = append(m.fadedTrails, fadedTrail{
+		id:       "target-7",
+		label:    "Target 7",
+		x:        4.0,
+		y:        4.0,
+		z:        1.2,
+		layer:    "room",
+		method:   "rti",
+		lastSeen: t0.Add(-25 * time.Minute),
+		trail: []model.Point2D{
+			{X: 3.0, Y: 3.0, TS: t0.Add(-26 * time.Minute).UnixMilli()},
+			{X: 4.0, Y: 4.0, TS: t0.Add(-25 * time.Minute).UnixMilli()},
+		},
+	})
+	m.mu.Unlock()
+
+	// Hidden at default 10m window.
+	for _, tg := range m.Snapshot(model.CaptureStatus{}, model.SimulatorState{}).Targets {
+		if tg.ID == "target-7" {
+			t.Fatalf("25m trail should be hidden at 10m default")
+		}
+	}
+
+	// Raise to 35m -> 25m trail becomes visible.
+	v35 := 35
+	m.UpdateCalibration(nil, nil, &v35)
+	snap35 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if snap35.TrailRetentionMin != 35 {
+		t.Fatalf("expected trail_retention_min=35, got %d", snap35.TrailRetentionMin)
+	}
+	found := false
+	for _, tg := range snap35.Targets {
+		if tg.ID == "target-7" && !tg.Active && len(tg.Trail) == 2 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected 25m trail visible when trail_retention_min=35, got %+v", snap35.Targets)
+	}
+
+	// Above 60m clamps to 60m max; below 1m clamps to 1m.
+	v120 := 120
+	m.UpdateCalibration(nil, nil, &v120)
+	if got := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{}).TrailRetentionMin; got != 60 {
+		t.Fatalf("expected max clamp to 60, got %d", got)
+	}
+	v0 := 0
+	m.UpdateCalibration(nil, nil, &v0)
+	if got := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{}).TrailRetentionMin; got != 1 {
+		t.Fatalf("expected min clamp to 1, got %d", got)
+	}
+}
