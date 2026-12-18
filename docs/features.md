@@ -32,7 +32,7 @@
 
 ## Static Mesh Auto-Mapper & Connected Router Identification
 
-- Uses the connected Wi-Fi base station name and locks discovered Mesh node coordinates (zero jiggle on RSSI fluctuations), rendering compact cubes (3D) / squares (2D) matched to the Center dot scale with a **Wi-Fi / Mesh** toolbar button to hide or show them on the map.
+- Uses the connected Wi-Fi base station name and locks discovered Mesh node coordinates (zero jiggle on RSSI fluctuations), scaling **Max Mesh Nodes** dynamically up to **all detected Wi-Fi signals** (`All` by default, up to `512` tracked signals, or manually capped via the Settings slider), rendering compact cubes (3D) / squares (2D) matched to the Center dot scale with a **Wi-Fi / Mesh** toolbar button to hide or show them on the map.
 - Turning Mesh Auto-Mapping off (`AUTO: OFF`) retains and highlights the single connected **Router location** across the canvas (`ROUTER:` tag), proximity HUD, `ROUTER LOCATION (FROM CENTER)` card, and Settings drawer.
 
 ## 5 Wi-Fi Capture Data Sources

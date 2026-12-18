@@ -13,7 +13,9 @@
     last3DCamPreset: "iso",
     auto2DFromLayers: true,
     autoMesh: true,
-    meshMaxNodes: 7,
+    meshMaxNodes: 0, // 0 = all detected Wi-Fi signals
+    meshMaxLockUntil: 0,
+    meshDetectedCount: 0,
     meshToggleLockUntil: 0,
     trailRetentionMin: DEFAULT_TRAIL_MIN,
     trailSliderLockUntil: 0,
@@ -2329,7 +2331,8 @@
       } else if (satellites.length === 0) {
         nextMeshHudHtml = `<div style="color:#64748b;">Waiting for mesh nodes...</div>`;
       } else {
-        nextMeshHudHtml = satellites.slice(0, 5).map((mn, idx) => {
+        const shown = satellites.slice(0, 5);
+        nextMeshHudHtml = shown.map((mn, idx) => {
           const loc = describeMeshLocation(mn, youAnchor);
           const sqCol = mn.layer === "above" ? "#a855f7" : mn.layer === "below" ? "#f59e0b" : "#06b6d4";
           const label = `Mesh #${idx + 1} (Ch${mn.channel || "-"})`;
@@ -2340,6 +2343,14 @@
             </div>
           `;
         }).join("");
+        if (satellites.length > 5) {
+          nextMeshHudHtml += `
+            <div class="mesh-hud-row" style="color:#94a3b8;border-top:1px solid rgba(148,163,184,0.16);margin-top:2px;padding-top:3px;">
+              <span>+${satellites.length - 5} more mesh nodes</span>
+              <span>Settings -&gt; Mesh</span>
+            </div>
+          `;
+        }
       }
     }
     if (el.meshHud) {
@@ -2354,6 +2365,33 @@
     // and memoize HTML so clicks on .layer-pill buttons are never dropped mid-click.
     const sigs = snap.signals || [];
     el.signalCountTag.textContent = String(sigs.length);
+
+    // Sync Max Mesh Nodes slider dynamically to the total detected Wi-Fi signals (0 = All).
+    const uniqueBssids = new Set();
+    for (const sg of sigs) {
+      if (sg && sg.bssid) uniqueBssids.add(String(sg.bssid).toLowerCase());
+    }
+    const detectedCount = Math.max(uniqueBssids.size, nodes.length);
+    state.meshDetectedCount = detectedCount;
+    if (
+      typeof snap.max_mesh_nodes === "number" &&
+      Date.now() > state.meshMaxLockUntil &&
+      document.activeElement !== el.sliderMeshMax
+    ) {
+      state.meshMaxNodes = Math.max(0, Math.round(snap.max_mesh_nodes));
+    }
+    if (el.sliderMeshMax && document.activeElement !== el.sliderMeshMax) {
+      const sliderMax = Math.max(2, detectedCount, state.meshMaxNodes > 0 ? state.meshMaxNodes : 0);
+      el.sliderMeshMax.max = String(sliderMax);
+      if (state.meshMaxNodes === 0) {
+        el.sliderMeshMax.value = String(sliderMax);
+        el.valMeshMax.textContent = detectedCount > 0 ? `All (${detectedCount})` : "All";
+      } else {
+        const clamped = Math.min(sliderMax, state.meshMaxNodes);
+        el.sliderMeshMax.value = String(clamped);
+        el.valMeshMax.textContent = detectedCount > 0 ? `${clamped} / ${detectedCount}` : String(clamped);
+      }
+    }
 
     if (state.drawerOpen && state.drawerTab === "setup") {
       const layers = snap.layers || [];
@@ -2427,7 +2465,7 @@
         if (b.motion_score !== a.motion_score) return b.motion_score - a.motion_score;
         return b.filtered_rssi - a.filtered_rssi;
       });
-      const nextSignalHtml = sigSorted.slice(0, 26).map((sg) => {
+      const nextSignalHtml = sigSorted.slice(0, 128).map((sg) => {
         const mScore = Number.isFinite(Number(sg.motion_score)) ? Number(sg.motion_score) : 0;
         const mPct = Math.max(0, Math.min(100, Math.round(mScore * 100)));
         const mCol = mScore > 0.35 ? "#f43f5e" : mScore > 0.16 ? "#f59e0b" : "#10b981";
@@ -2975,10 +3013,20 @@
   });
 
   el.sliderMeshMax.addEventListener("input", () => {
-    el.valMeshMax.textContent = el.sliderMeshMax.value;
+    const v = parseInt(el.sliderMeshMax.value, 10) || 1;
+    const maxV = parseInt(el.sliderMeshMax.max, 10) || 2;
+    const det = state.meshDetectedCount || 0;
+    if (v >= maxV) {
+      el.valMeshMax.textContent = det > 0 ? `All (${det})` : "All";
+    } else {
+      el.valMeshMax.textContent = det > 0 ? `${v} / ${det}` : String(v);
+    }
   });
   el.sliderMeshMax.addEventListener("change", async () => {
-    state.meshMaxNodes = parseInt(el.sliderMeshMax.value, 10) || 7;
+    const v = parseInt(el.sliderMeshMax.value, 10) || 1;
+    const maxV = parseInt(el.sliderMeshMax.max, 10) || 2;
+    state.meshMaxNodes = v >= maxV ? 0 : v;
+    state.meshMaxLockUntil = Date.now() + 2000;
     try {
       await api("POST", "/api/mesh/config", { max_nodes: state.meshMaxNodes });
     } catch (err) {

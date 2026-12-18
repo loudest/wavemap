@@ -910,8 +910,9 @@ func (s *Server) handleMeshConfig(w http.ResponseWriter, r *http.Request) {
 	s.mapper.UpdateMeshConfig(req.AutoMesh, req.MaxNodes, req.BaseSSID, req.OverrideBSSID, req.OverrideLayer)
 	snap := s.currentSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mesh_nodes": snap.MeshNodes,
-		"layers":     snap.Layers,
+		"max_mesh_nodes": snap.MaxMeshNodes,
+		"mesh_nodes":     snap.MeshNodes,
+		"layers":         snap.Layers,
 	})
 }
 

@@ -63,7 +63,7 @@ Always include a unit suffix (`ms`, `s`, or `m`, e.g. `20s`) on `--duration` for
 | Method & Path | Description |
 | --- | --- |
 | `POST /api/source` | Switches capture `mode` / `interface` / `udp_addr` and/or updates `motion_threshold` (`0.03..0.90`), `path_loss_exponent` (`1.5..5.0`), and `trail_retention_min` (`1..60`). |
-| `POST /api/mesh/config` | Configures `auto_mesh`, `max_nodes` (`1..12`), `base_ssid`, and per-AP vertical layer overrides via `override_bssid` and `override_layer` (`above`, `room`, `below`). |
+| `POST /api/mesh/config` | Configures `auto_mesh`, `max_nodes` (`0` = all detected Wi-Fi signals up to `512`, or `1..512`), `base_ssid`, and per-AP vertical layer overrides via `override_bssid` and `override_layer` (`above`, `room`, `below`). |
 | `POST /api/calibration/baseline` | Starts a calm-room baseline calibration (`{"duration_sec":3.0}`, optional JSON body; valid range `0 < duration_sec <= 15`). |
 | `POST /api/simulator/control` | Controls simulator `paused`, `auto_walk`, `speed_scale` (`0.2..3.0`), `person_count` (`0..3`), and primary walker destination (`move_to_x`, `move_to_y`, `immediate`). |
 | `POST /api/ingest` | Ingests a single RSSI/CSI sample or `"samples": [...]` batch (`202 Accepted`; see [UDP CSI Protocol](udp-csi-protocol.md)). |

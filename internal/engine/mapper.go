@@ -93,7 +93,7 @@ const (
 	maxFloorplanAnchors      = 128
 	maxFloorplanFingerprints = 512
 	maxFingerprintSignals    = 64
-	maxMeshOverrides         = 128
+	maxMeshOverrides         = maxTrackedSignals
 
 	// RF DensePose-inspired person Re-ID parameters
 	densePoseDim            = 12
@@ -868,7 +868,7 @@ func NewMapper(fp model.Floorplan) *Mapper {
 		signals:            make(map[string]*signalTracker),
 		lockedMesh:         make(map[string]*lockedMeshPlacement),
 		autoMesh:           true,
-		maxMeshNodes:       7,
+		maxMeshNodes:       0, // 0 = all detected Wi-Fi signals (up to maxTrackedSignals)
 		meshLayerOverrides: make(map[string]string),
 		roomStates:         make(map[string]*model.RoomStatus),
 		coverageDirty:      true,
@@ -1330,11 +1330,10 @@ func (m *Mapper) UpdateMeshConfig(autoMesh *bool, maxNodes *int, baseSSID *strin
 	}
 	if maxNodes != nil {
 		n := *maxNodes
-		if n < 2 {
-			n = 2
-		}
-		if n > 12 {
-			n = 12
+		if n <= 0 {
+			n = 0
+		} else if n > maxTrackedSignals {
+			n = maxTrackedSignals
 		}
 		m.maxMeshNodes = n
 	}
@@ -1359,7 +1358,11 @@ func (m *Mapper) UpdateMeshConfig(autoMesh *bool, maxNodes *int, baseSSID *strin
 			}
 		}
 	}
-	for len(m.lockedMesh) > m.maxMeshNodes {
+	effectiveMax := m.maxMeshNodes
+	if effectiveMax <= 0 {
+		effectiveMax = maxTrackedSignals
+	}
+	for len(m.lockedMesh) > effectiveMax {
 		dropKey := ""
 		maxSlot := -1
 		for k, lk := range m.lockedMesh {
@@ -2143,6 +2146,7 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 		MotionIndex:       math.Round(globalMotion*1000) / 1000,
 		MotionState:       motionState,
 		AutoMesh:          m.autoMesh,
+		MaxMeshNodes:      m.maxMeshNodes,
 		TrailRetentionMin: trailMin,
 		WallInference:     wallStatus,
 		Signals:           signals,
@@ -2364,7 +2368,7 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 
 	byBSSID := make(map[string]*signalTracker)
 	for _, st := range m.signals {
-		if now.Sub(st.lastSeen) > 45*time.Second || st.filteredRSSI < -88 {
+		if now.Sub(st.lastSeen) > 45*time.Second || st.filteredRSSI < -98 {
 			continue
 		}
 		if prev, ok := byBSSID[st.bssid]; !ok || st.filteredRSSI > prev.filteredRSSI {
@@ -2451,7 +2455,11 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 		}
 	}
 
-	if m.autoMesh && len(m.lockedMesh) < m.maxMeshNodes {
+	effectiveMax := m.maxMeshNodes
+	if effectiveMax <= 0 {
+		effectiveMax = maxTrackedSignals
+	}
+	if m.autoMesh && len(m.lockedMesh) < effectiveMax {
 		type cand struct {
 			score float64
 			st    *signalTracker
@@ -2480,7 +2488,7 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 		sort.Slice(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
 
 		for _, c := range cands {
-			if len(m.lockedMesh) >= m.maxMeshNodes {
+			if len(m.lockedMesh) >= effectiveMax {
 				break
 			}
 			st := c.st

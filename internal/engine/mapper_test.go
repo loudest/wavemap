@@ -284,6 +284,9 @@ func TestRSSIOnlySingleLinkAndMeshMovementCreatesTarget(t *testing.T) {
 
 func TestUnmappedNeighborSpikeDoesNotTriggerFalseActiveOrBlockMacOSTracking(t *testing.T) {
 	m := NewMapper(sampleFloorplan())
+	// Cap mapped mesh nodes to 7 so distant AP #8 remains unmapped for this test.
+	cap7 := 7
+	m.UpdateMeshConfig(nil, &cap7, nil, "", "")
 	t0 := time.Now()
 
 	base := []model.SignalSample{
@@ -1650,5 +1653,67 @@ func TestPersonStaysLockedToSameFloorAndDifferentFloorSpawnsSeparatePerson(t *te
 	}
 	if len(active4) != 1 || active4[0].Layer != "below" || math.Abs(active4[0].Z-(-1.85)) > 1e-6 || active4[0].ID == idRoom || active4[0].ID == idAbove {
 		t.Fatalf("expected 3rd separate active person on below (z=-1.85), got %+v", active4)
+	}
+}
+
+func TestMaxMeshNodesScalesToAllDetectedWiFiSignals(t *testing.T) {
+	m := NewMapper(sampleFloorplan())
+	t0 := time.Now()
+
+	samples := make([]model.SignalSample, 0, 20)
+	for i := 0; i < 20; i++ {
+		bssid := fmt.Sprintf("aa:bb:cc:dd:ee:%02x", i)
+		ssid := fmt.Sprintf("MeshAP-%d", i)
+		if i == 0 {
+			bssid = "mac:en0:connected:5g:ch161"
+			ssid = "HomeMesh (connected)"
+		}
+		ch, freq := 6, 2437
+		if i%2 == 0 {
+			ch, freq = 161, 5805
+		}
+		samples = append(samples, model.SignalSample{
+			SourceNode:  "local",
+			BSSID:       bssid,
+			SSID:        ssid,
+			Channel:     ch,
+			FreqMHz:     freq,
+			WiFiGen:     "Wi-Fi 6",
+			RSSI:        -38.0 - float64(i)*2.9,
+			Noise:       -96.0,
+			LinkQuality: 0.7,
+		})
+	}
+	m.ProcessFrame(model.SignalFrame{
+		Timestamp:  t0,
+		SourceMode: model.SourceMacOSWifi,
+		Interface:  "en0",
+		Samples:    samples,
+	})
+
+	snapAll := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if snapAll.MaxMeshNodes != 0 || len(snapAll.MeshNodes) != 20 {
+		t.Fatalf("expected default max_mesh_nodes=0 mapping all 20 signals, got max=%d nodes=%d", snapAll.MaxMeshNodes, len(snapAll.MeshNodes))
+	}
+
+	cap5 := 5
+	m.UpdateMeshConfig(nil, &cap5, nil, "", "")
+	snap5 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if snap5.MaxMeshNodes != 5 || len(snap5.MeshNodes) != 5 {
+		t.Fatalf("expected max=5 nodes=5, got max=%d nodes=%d", snap5.MaxMeshNodes, len(snap5.MeshNodes))
+	}
+
+	cap1 := 1
+	m.UpdateMeshConfig(nil, &cap1, nil, "", "")
+	snap1 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if snap1.MaxMeshNodes != 1 || len(snap1.MeshNodes) != 1 || !snap1.MeshNodes[0].IsPrimary {
+		t.Fatalf("expected max=1 primary router only, got max=%d nodes=%+v", snap1.MaxMeshNodes, snap1.MeshNodes)
+	}
+
+	cap0 := 0
+	m.UpdateMeshConfig(nil, &cap0, nil, "", "")
+	snapBack := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if snapBack.MaxMeshNodes != 0 || len(snapBack.MeshNodes) != 20 {
+		t.Fatalf("expected max=0 to restore all 20 nodes, got max=%d nodes=%d", snapBack.MaxMeshNodes, len(snapBack.MeshNodes))
 	}
 }

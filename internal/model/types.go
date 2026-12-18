@@ -382,6 +382,7 @@ type TelemetrySnapshot struct {
 	MotionIndex       float64             `json:"motion_index"` // Global 0..1 motion index
 	MotionState       string              `json:"motion_state"` // "calm", "subtle", "active"
 	AutoMesh          bool                `json:"auto_mesh"`
+	MaxMeshNodes      int                 `json:"max_mesh_nodes"`
 	TrailRetentionMin int                 `json:"trail_retention_min"`
 	WallInference     WallInferenceStatus `json:"wall_inference"`
 	Signals           []TrackedSignal `json:"signals"`

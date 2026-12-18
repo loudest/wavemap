@@ -1248,6 +1248,7 @@ pub struct TelemetrySnapshot {
     pub motion_index: f64,
     pub motion_state: String,
     pub auto_mesh: bool,
+    pub max_mesh_nodes: usize,
     pub trail_retention_min: i32,
     pub wall_inference: WallInferenceStatus,
     pub signals: Vec<TrackedSignal>,
@@ -1277,6 +1278,7 @@ impl TelemetrySnapshot {
         m.insert("motion_index".into(), Json::Num(self.motion_index));
         m.insert("motion_state".into(), Json::Str(self.motion_state.clone()));
         m.insert("auto_mesh".into(), Json::Bool(self.auto_mesh));
+        m.insert("max_mesh_nodes".into(), Json::Num(self.max_mesh_nodes as f64));
         m.insert(
             "trail_retention_min".into(),
             Json::Num(self.trail_retention_min.clamp(1, 60) as f64),

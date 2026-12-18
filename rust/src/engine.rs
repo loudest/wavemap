@@ -125,7 +125,7 @@ const MAX_FLOORPLAN_WALLS: usize = 256;
 const MAX_FLOORPLAN_ANCHORS: usize = 128;
 const MAX_FLOORPLAN_FINGERPRINTS: usize = 512;
 const MAX_FINGERPRINT_SIGNALS: usize = 64;
-const MAX_MESH_OVERRIDES: usize = 128;
+const MAX_MESH_OVERRIDES: usize = MAX_TRACKED_SIGNALS;
 
 // RF DensePose-inspired person Re-ID parameters
 const DENSEPOSE_DIM: usize = 12;
@@ -869,7 +869,7 @@ impl Mapper {
             locked_mesh: HashMap::new(),
             next_mesh_slot: 0,
             auto_mesh: true,
-            max_mesh_nodes: 7,
+            max_mesh_nodes: 0, // 0 = all detected Wi-Fi signals (up to MAX_TRACKED_SIGNALS)
             mesh_base_ssid: String::new(),
             mesh_layer_overrides: HashMap::new(),
             targets: Vec::new(),
@@ -1304,7 +1304,11 @@ impl Mapper {
             inner.auto_mesh = am;
         }
         if let Some(mx) = max_nodes {
-            inner.max_mesh_nodes = mx.clamp(2, 12);
+            inner.max_mesh_nodes = if mx == 0 {
+                0
+            } else {
+                mx.clamp(1, MAX_TRACKED_SIGNALS)
+            };
         }
         if let Some(bs) = base_ssid {
             inner.mesh_base_ssid = crate::capture::sanitize_untrusted_text(bs, 64);
@@ -1332,7 +1336,12 @@ impl Mapper {
             }
         }
         // Trim excess locked satellites if user lowered max_mesh_nodes.
-        while inner.locked_mesh.len() > inner.max_mesh_nodes {
+        let effective_max = if inner.max_mesh_nodes == 0 {
+            MAX_TRACKED_SIGNALS
+        } else {
+            inner.max_mesh_nodes
+        };
+        while inner.locked_mesh.len() > effective_max {
             if let Some(drop_key) = inner
                 .locked_mesh
                 .values()
@@ -2116,6 +2125,7 @@ impl Mapper {
             motion_index: round3(global_motion),
             motion_state,
             auto_mesh: inner.auto_mesh,
+            max_mesh_nodes: inner.max_mesh_nodes,
             trail_retention_min,
             wall_inference: wall_status,
             signals,
@@ -2309,7 +2319,7 @@ impl MapperInner {
         // Deduplicate active signals by BSSID (keep strongest tracker per BSSID).
         let mut by_bssid: HashMap<String, &SignalTracker> = HashMap::new();
         for st in self.signals.values() {
-            if now_ms - st.last_seen_ms > 45_000 || st.filtered_rssi < -88.0 {
+            if now_ms - st.last_seen_ms > 45_000 || st.filtered_rssi < -98.0 {
                 continue;
             }
             by_bssid
@@ -2407,9 +2417,14 @@ impl MapperInner {
             }
         }
 
-        // 3. When auto_mesh is ON, fill open satellite slots (< max_mesh_nodes).
+        // 3. When auto_mesh is ON, fill open satellite slots (0 = all detected Wi-Fi signals).
         // When auto_mesh is OFF, skip satellites so only the primary Router is located.
-        if self.auto_mesh && self.locked_mesh.len() < self.max_mesh_nodes {
+        let effective_max = if self.max_mesh_nodes == 0 {
+            MAX_TRACKED_SIGNALS
+        } else {
+            self.max_mesh_nodes
+        };
+        if self.auto_mesh && self.locked_mesh.len() < effective_max {
             let mut candidates: Vec<(f64, &SignalTracker)> = Vec::new();
             for &st in &all {
                 if self.locked_mesh.contains_key(&st.bssid) {
@@ -2437,7 +2452,7 @@ impl MapperInner {
             candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
 
             for (_sc, st) in candidates {
-                if self.locked_mesh.len() >= self.max_mesh_nodes {
+                if self.locked_mesh.len() >= effective_max {
                     break;
                 }
                 let slot = self.next_mesh_slot.max(1);
@@ -5748,6 +5763,8 @@ mod tests {
     #[test]
     fn test_unmapped_neighbor_spike_does_not_trigger_false_active_or_block_macos_tracking() {
         let m = Mapper::new(crate::store::preset_floorplan("room"));
+        // Cap mapped mesh nodes to 7 so distant AP #8 remains unmapped for this test.
+        m.update_mesh_config(None, Some(7), None, None, None);
         let (cs, ss) = dummy_status();
         let t0 = now_ms();
 
@@ -7207,5 +7224,72 @@ mod tests {
         assert!((active4[0].z - (-1.85)).abs() < 1e-6, "expected below z=-1.85, got {}", active4[0].z);
         assert_ne!(active4[0].id, id_room);
         assert_ne!(active4[0].id, id_above);
+    }
+
+    #[test]
+    fn test_max_mesh_nodes_scales_to_all_detected_wifi_signals() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // Feed 20 distinct detected Wi-Fi signals (exceeding legacy 7/12 limits and reaching -94 dBm).
+        let mut samples = Vec::with_capacity(20);
+        for i in 0..20 {
+            let is_conn = i == 0;
+            samples.push(SignalSample {
+                source_node: "local".into(),
+                bssid: if is_conn {
+                    "mac:en0:connected:5g:ch161".into()
+                } else {
+                    format!("aa:bb:cc:dd:ee:{i:02x}")
+                },
+                ssid: if is_conn {
+                    "HomeMesh (connected)".into()
+                } else {
+                    format!("MeshAP-{i}")
+                },
+                channel: if i % 2 == 0 { 161 } else { 6 },
+                freq_mhz: if i % 2 == 0 { 5805 } else { 2437 },
+                wifi_gen: "Wi-Fi 6".into(),
+                rssi: -38.0 - (i as f64) * 2.9,
+                noise: -96.0,
+                link_quality: 0.7,
+                csi: Vec::new(),
+            });
+        }
+        m.process_frame(SignalFrame {
+            timestamp_ms: t0,
+            source_mode: SourceMode::MacOSWifi,
+            interface: "en0".into(),
+            samples,
+        });
+
+        let snap_all = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(snap_all.max_mesh_nodes, 0, "default max_mesh_nodes must be 0 (all detected signals)");
+        assert_eq!(
+            snap_all.mesh_nodes.len(),
+            20,
+            "all 20 detected Wi-Fi signals must be mapped as mesh nodes by default, got {}",
+            snap_all.mesh_nodes.len()
+        );
+
+        // Lower explicit cap to 5 -> trims to 5 nodes.
+        m.update_mesh_config(None, Some(5), None, None, None);
+        let snap_5 = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(snap_5.max_mesh_nodes, 5);
+        assert_eq!(snap_5.mesh_nodes.len(), 5);
+
+        // Lower cap to 1 -> keeps primary router only.
+        m.update_mesh_config(None, Some(1), None, None, None);
+        let snap_1 = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(snap_1.max_mesh_nodes, 1);
+        assert_eq!(snap_1.mesh_nodes.len(), 1);
+        assert!(snap_1.mesh_nodes[0].is_primary);
+
+        // Restore 0 (all detected signals) -> maps all 20 again.
+        m.update_mesh_config(None, Some(0), None, None, None);
+        let snap_back = m.snapshot(cs, ss);
+        assert_eq!(snap_back.max_mesh_nodes, 0);
+        assert_eq!(snap_back.mesh_nodes.len(), 20);
     }
 }

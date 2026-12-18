@@ -783,13 +783,14 @@ impl AppServer {
                 };
                 self.mapper.update_mesh_config(
                     j.get_bool("auto_mesh"),
-                    j.get_i64("max_nodes").map(|n| n.max(2) as usize),
+                    j.get_i64("max_nodes").map(|n| n.max(0) as usize),
                     j.get_str("base_ssid"),
                     j.get_str("override_bssid"),
                     j.get_str("override_layer"),
                 );
                 let snap = self.current_snapshot();
                 let mut m = Json::obj();
+                m.insert("max_mesh_nodes".into(), Json::Num(snap.max_mesh_nodes as f64));
                 m.insert(
                     "mesh_nodes".into(),
                     Json::Arr(snap.mesh_nodes.iter().map(|n| n.to_json()).collect()),
