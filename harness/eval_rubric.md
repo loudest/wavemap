@@ -1,26 +1,30 @@
-# WaveMap 3D Agent Evaluation Rubric
+# WaveMap Agent Evaluation Rubric
 
 Every agent change should satisfy all applicable gates below before committing.
 
-## 1. Architecture & Dependency Gates
+## 1. Architecture, Parity & Security Gates
 - [ ] Rust (`rust/`) is auto-detected and preferred over Go (`cmd/wavemap/`, `internal/`) when installed.
 - [ ] Zero external Rust crates (`rust/Cargo.toml` `[dependencies]` empty) and zero external Go modules (`go.mod` has no `require`).
 - [ ] Zero Swift source files exist in the repository.
-- [ ] Any API, SSE, RF math, Mesh locking, or trail retention change is implemented identically in both Rust and Go.
-- [ ] Both MacOS and Linux capture drivers and RF engines support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 4 through Wi-Fi 7 (including band-aware distance calibration, 2.4/5/6 GHz tracking, and Linux Wi-Fi 7 MLO).
-- [ ] Zero em dashes (U+2014) in code, comments, UI copy, or documentation.
+- [ ] Any API, SSE, RF math, wall inference, Mesh locking, target persistence, trail retention, or security change is implemented identically in both Rust and Go.
+- [ ] Both MacOS and Linux capture drivers verify Wi-Fi-only interfaces (rejecting Ethernet/bridge/loopback) and support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 4 through Wi-Fi 7 (including Linux Wi-Fi 7 MLO).
+- [ ] Security controls hold in both backends: loopback default binds, DNS rebinding `Host` guard on all routes (including `/api/stream`), Same-Origin `Origin` + `Sec-Fetch-Site` checks on mutating routes and sensitive reads, CSP/nosniff/DENY/Referrer-Policy/CORP/COOP/Permissions-Policy headers, `1 MiB` body cap, CL+TE smuggling rejection, JSON depth cap (`64`), trusted absolute paths for Linux `iw`/`nmcli`, `Floorplan` sanitization, and atomic `0600` symlink-safe storage.
+- [ ] Zero em dashes (U+2014) in code, comments, UI copy, commit messages, or documentation.
 
 ## 2. Automated Verification Gates (`./harness/run.sh all`)
 - [ ] `preflight`: Toolchain and platform detected cleanly.
 - [ ] `lint`: Zero-deps, zero-Swift, zero-em-dash, valid `hooks.json`, valid `.agents/skills/*/SKILL.md`, valid JS syntax.
-- [ ] `test`: All Rust unit tests pass with zero warnings; all Go `-race` tests pass.
+- [ ] `test`: All Rust unit tests pass with zero warnings; `go vet ./...` and Go `-race` tests pass across all packages (`capture`, `engine`, `server`, `store`).
 - [ ] `build`: `dist/wavemap` (preferred backend) and Linux targets build cleanly.
-- [ ] `smoke`: Live server passes `/api/health`, static assets, `/api/stream` SSE, `auto_mesh: false` primary Router retention, 10-minute departed target trail persistence, and `/api/fingerprints` round-trip.
+- [ ] `smoke`: Live server passes `/api/health`, static asset & UI invariant checks, `/api/stream` SSE, `auto_mesh: false` primary Router retention, departed trail persistence, target identity persistence on resume, custom 1-60m trail duration (`10m` default), `/api/fingerprints` round-trip, and live security probes (CSP/nosniff/DENY/Referrer/CORP/COOP, DNS rebinding `403`, cross-site read/CSRF `403`, interface traversal `400`, invalid trail bounds `400`, deep JSON `400`, oversized body `413`).
 
-## 3. Live 3D / 2D UI Gates (When Touching Frontend or Capture)
-- [ ] Default initial load is `Top 2D` with `Above (+Z)` and `Below (-Z)` disabled (flat 2D floorplan, `YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, Targets = multi-color Circles, 2D legend visible).
-- [ ] Enabling `Above (+Z)` or `Below (-Z)` (or clicking `Side Z-Slice` / `3D Orbit`) switches to 3D mode (`YOU` = dark red Pyramid, Wi-Fi/Mesh = shaded Cubes, Targets = multi-color Orbs, 3D legend visible); disabling both `Above (+Z)` and `Below (-Z)` switches back to flat 2D mode.
-- [ ] Mesh and Wi-Fi node coordinates remain static (0.00m drift) across live RSSI fluctuations.
-- [ ] Turning `AUTO: OFF` hides satellites while highlighting the connected Router across canvas (`ROUTER:`), top-left proximity pill, bottom-right `ROUTER LOCATION (FROM YOU)` 4-row HUD (zero overlap), header (`ROUTER 1`), and sidebar (`[ROUTER]`).
-- [ ] Target movement trails render in distinct per-target dotted lines and persist for 10 minutes after a target stops moving.
+## 3. Live 2D / 3D UI Gates (When Touching Frontend or Capture)
+- [ ] Clean movement-first layout without removed controls (no room preset selector, export/import floorplan, Survey Pt, Pin AP, or Erase buttons).
+- [ ] View buttons are ordered **`2D` -> `Side` -> `3D Orbit`**.
+- [ ] Initial load defaults to **`2D`** with `Above (+Z)` and `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, Targets = multi-color Circles, 2D legend visible).
+- [ ] In `2D` mode, clicking moves/centers the clicked point, dragging pans smoothly, and `Center` (`C` / double-click) re-centers on `YOU`.
+- [ ] Enabling `Above (+Z)` or `Below (-Z)` (or clicking `Side` / `3D Orbit`) switches to 3D mode (`YOU` = dark red Pyramid, Wi-Fi/Mesh = shaded Cubes, Targets = multi-color Orbs, 3D legend visible) with a working `Auto Orbit` toggle (`O`); disabling both vertical layers switches back to 2D.
+- [ ] Movement-inferred walls (`inferred_walls`) render when `Walls` is enabled and increment the `WALLS` header chip as movement explores the room.
+- [ ] Mesh and Wi-Fi node coordinates remain static (0.00m drift) across live RSSI fluctuations; `AUTO: OFF` hides satellites and highlights the connected Router (`ROUTER LOCATION (FROM YOU)`, `ROUTER:`, `[ROUTER]`).
+- [ ] Target dotted trails use distinct per-target colors, honor Settings -> Trail Duration (default `10m`, max `60m`), and retain original target identity when movement resumes after a pause.
 - [ ] Zero browser console errors, page errors, or failed HTTP requests.

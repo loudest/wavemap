@@ -1,18 +1,19 @@
 ---
 name: verify-wavemap
 description: >-
-  Use this skill when verifying WaveMap 3D end-to-end via the automated agent
-  harness, live HTTP/SSE API smoke tests, and interactive browser UI checks
-  covering 3D/2D shapes, static Mesh nodes, Router-only mode, and 10m target trails.
+  Use this skill when verifying WaveMap end-to-end via the automated agent
+  harness, live HTTP/SSE/security smoke tests (on both Rust and Go binaries),
+  and interactive browser UI checks covering 2D/Side/3D Orbit views, Auto Orbit,
+  2D click-to-center/pan, inferred walls, persistent target identity, and 1-60m trails.
 ---
 
-# Verify WaveMap 3D
+# Verify WaveMap
 
-Run deterministic backend, API/SSE, and UI verification before finishing any change.
+Run deterministic backend, API/SSE/security, and live browser UI verification before finishing any change.
 
 ## Steps
 
-1. Run the complete automated harness (preflight, lint, Rust+Go tests, build, and live API/SSE smoke test):
+1. Run the complete automated harness (preflight, lint, Rust+Go vet/race tests, release build, and live API/SSE/security smoke suite):
    ```bash
    ./harness/run.sh all
    ```
@@ -20,16 +21,28 @@ Run deterministic backend, API/SSE, and UI verification before finishing any cha
    ```bash
    ./harness/run.sh all --json
    ```
-2. Review every section of [eval_rubric.md](../../../harness/eval_rubric.md).
-3. When UI files (`internal/server/web/*`) or capture drivers changed, perform live browser verification:
-   - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on MacOS, live CoreWLAN scanning on `en0` requires running outside restrictive Mach IPC sandboxes; on Linux, `iw` scanning uses `CAP_NET_ADMIN` / `CAP_NET_RAW`).
+2. When server, engine, or security code changed, also run `harness/smoke_test.sh` against a native Go binary to verify full live parity across both backends:
+   ```bash
+   go build -o /tmp/wavemap-go-smoke ./cmd/wavemap
+   ./harness/smoke_test.sh /tmp/wavemap-go-smoke
+   rm -f /tmp/wavemap-go-smoke
+   ```
+3. Review every section of [eval_rubric.md](../../../harness/eval_rubric.md).
+4. When UI files (`internal/server/web/*`) or capture drivers changed, perform live browser verification:
+   - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on MacOS, live CoreWLAN scanning requires running outside restrictive Mach IPC sandboxes; on Linux, `iw` uses `CAP_NET_ADMIN` / `CAP_NET_RAW`).
    - Open `http://127.0.0.1:8090` at `1440x900` and verify zero console, page, or HTTP errors.
-   - Verify `Top 2D` is active by default on initial load with `Above (+Z)` and `Below (-Z)` disabled, `YOU` as a dark red Triangle, Wi-Fi/Mesh as flat Squares, Targets as Circles, and the 2D legend visible; then enable `Above (+Z)` or click `Side Z-Slice` to confirm 3D Pyramid/Cubes/Orbs and 3D legend.
-   - Toggle `AUTO: OFF` and verify the single primary Router stays mapped with `ROUTER LOCATION (FROM YOU)` (4 clean rows, zero overlap), `ROUTER:` map tag, and `[ROUTER]` sidebar card.
-   - Switch to `simulator`, run 2 walkers for ~4s, then set walkers to `0` and confirm active targets drop to `0` while colored dotted trails persist with `(10m)` markers.
-   - Switch back to native Wi-Fi mode and verify zero stale simulator signals remain.
+   - Verify camera buttons are ordered **`2D` -> `Side` -> `3D Orbit`**, with **`2D`** active by default and `Above (+Z)` / `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, Targets = multi-color Circles, 2D legend visible).
+   - In `2D` mode, click and drag to verify click-to-center and pan, then click **`Center`** (or press `C` / double-click) to re-center on `YOU`.
+   - Click **`Side`** or **`3D Orbit`** (or enable `Above (+Z)`) to confirm 3D Pyramid/Cubes/Orbs, 3D legend, and working **`Auto Orbit`** toggle (`O`).
+   - Open the **Settings** drawer and verify:
+     - Clean movement-first UI (no removed room preset selector, import/export JSON, Survey Pt, Pin AP, or Erase buttons).
+     - **Trail Duration** slider defaults to `10m` and adjusts cleanly from `1m` to `60m` (persisted via `POST /api/source` `trail_retention_min`).
+     - Turning Mesh `AUTO: OFF` hides satellites and highlights the single connected Router (`ROUTER LOCATION (FROM YOU)`, `ROUTER:` badge, `[ROUTER]` card).
+   - Switch to `simulator`, walk 2 targets to verify movement-inferred walls (`Walls` overlay + `WALLS` header counter) and colored dotted trails; drop walkers to `0` and confirm trails persist; resume walkers to `1` and confirm the original target ID is retained instead of minting a new target.
+   - Switch back to native Wi-Fi mode and confirm zero stale simulator signals remain.
 
 ## Validation
 
 - `./harness/run.sh all` exits `0` with all stages marked `PASS`.
+- Live security smoke probes verify CSP, nosniff, X-Frame-Options, Referrer-Policy, CORP, COOP, DNS rebinding `403` on `/api/state` and `/api/stream`, cross-site read/CSRF `403`, interface traversal `400`, trail bounds `400`, deep JSON `400`, and `1 MiB` body cap `413`.
 - Live browser session reports `0` console errors, `0` page errors, and `0` HTTP 4xx/5xx responses.

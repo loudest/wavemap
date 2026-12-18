@@ -213,18 +213,18 @@ run_tests() {
 
   if command -v go >/dev/null 2>&1; then
     if [[ "$JSON_MODE" -eq 0 ]]; then
-      if ! (cd "$ROOT_DIR" && go test -race ./...); then
-        record_stage "test" "FAIL" "go race tests failed"
+      if ! (cd "$ROOT_DIR" && go vet ./... && go test -race ./...); then
+        record_stage "test" "FAIL" "go vet or race tests failed"
         return 1
       fi
     else
-      if ! (cd "$ROOT_DIR" && go test -race ./... >/dev/null 2>&1); then
-        record_stage "test" "FAIL" "go race tests failed"
+      if ! (cd "$ROOT_DIR" && go vet ./... >/dev/null 2>&1 && go test -race ./... >/dev/null 2>&1); then
+        record_stage "test" "FAIL" "go vet or race tests failed"
         return 1
       fi
     fi
     ran=$((ran + 1))
-    detail="${detail:+${detail} }go-race:ok"
+    detail="${detail:+${detail} }go-vet+race:ok"
   fi
 
   if [[ "$ran" -eq 0 ]]; then
@@ -265,14 +265,14 @@ run_smoke() {
   fi
   if [[ "$JSON_MODE" -eq 0 ]]; then
     if "$ROOT_DIR/harness/smoke_test.sh" "$ROOT_DIR/dist/wavemap"; then
-      record_stage "smoke" "PASS" "health, SSE, mesh-off router, 10m trails, fingerprints verified"
+      record_stage "smoke" "PASS" "health, SSE, mesh-off router, target persistence, 1-60m trails, security probes verified"
     else
       record_stage "smoke" "FAIL" "live API/SSE smoke verification failed"
       return 1
     fi
   else
     if "$ROOT_DIR/harness/smoke_test.sh" "$ROOT_DIR/dist/wavemap" >/dev/null 2>&1; then
-      record_stage "smoke" "PASS" "health, SSE, mesh-off router, 10m trails, fingerprints verified"
+      record_stage "smoke" "PASS" "health, SSE, mesh-off router, target persistence, 1-60m trails, security probes verified"
     else
       record_stage "smoke" "FAIL" "live API/SSE smoke verification failed"
       return 1

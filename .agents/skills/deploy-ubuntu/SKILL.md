@@ -1,14 +1,14 @@
 ---
 name: deploy-ubuntu
 description: >-
-  Use this skill when installing, configuring, or troubleshooting WaveMap 3D on
-  Ubuntu Linux with non-root Wi-Fi scanning capabilities, systemd service setup,
-  or multi-node UDP CSI sensor streaming.
+  Use this skill when installing, configuring, or troubleshooting WaveMap on
+  Ubuntu Linux with non-root Wi-Fi scanning capabilities, hardened loopback
+  systemd service setup, SSH port forwarding, or multi-node UDP CSI streaming.
 ---
 
-# Deploy WaveMap 3D on Ubuntu Linux
+# Deploy WaveMap on Ubuntu Linux
 
-Deploy WaveMap 3D as a hardened, non-root Linux systemd service preferring the native Rust binary.
+Deploy WaveMap as a hardened, non-root Linux systemd service preferring the native Rust binary and binding to loopback by default.
 
 ## Steps
 
@@ -20,20 +20,30 @@ Deploy WaveMap 3D as a hardened, non-root Linux systemd service preferring the n
    chmod +x scripts/build.sh scripts/install-ubuntu.sh
    sudo ./scripts/install-ubuntu.sh
    ```
-   The installer installs `iw` and `libcap2-bin`, builds or selects the best binary (Rust preferred over Go), installs it to `/usr/local/bin/wavemap`, grants `cap_net_admin,cap_net_raw+eip`, and enables `deploy/wavemap.service`.
-3. Verify the running service:
+   The installer installs `iw` and `libcap2-bin`, builds or selects the best binary (Rust preferred over Go), installs it to `/usr/local/bin/wavemap`, grants `cap_net_admin,cap_net_raw+eip`, provisions the `wavemap` system user with `0700` `/var/lib/wavemap`, and installs the hardened [wavemap.service](../../../deploy/wavemap.service) bound to `127.0.0.1:8080`.
+3. Verify the running service locally:
    ```bash
    sudo systemctl status wavemap
    curl -s http://127.0.0.1:8080/api/health
    ```
-4. Optional multi-node UDP CSI ingest:
-   - Send JSON RSSI/CSI frames to UDP `:5500` or `POST /api/ingest`.
+4. Remote browser access (recommended over SSH tunnel rather than exposing `0.0.0.0:8080` directly):
+   ```bash
+   ssh -L 8080:127.0.0.1:8080 user@ubuntu-host
+   ```
+   Then open `http://127.0.0.1:8080` on your workstation. If you explicitly need LAN access on a trusted network, place an authenticated TLS reverse proxy in front of `127.0.0.1:8080` (or override `ExecStart` in a systemd drop-in only on an isolated private LAN).
+5. Optional multi-node UDP CSI ingest:
+   - Send JSON RSSI/CSI frames to UDP `127.0.0.1:5500` (or `POST /api/ingest`).
    - Test with the built-in generator:
      ```bash
      /usr/local/bin/wavemap emit-udp --target 127.0.0.1:5500 --node node-west --bssid aa:bb:cc:11:22:01 --duration 15
      ```
 
+## Security Notes
+
+- WaveMap resolves `iw` and `nmcli` strictly from non-writable system directories (`/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`) so `CAP_NET_ADMIN` / `CAP_NET_RAW` cannot be hijacked via `$PATH`.
+- `deploy/wavemap.service` enables `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectClock`, `ProtectHostname`, `ProtectKernelLogs`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `RestrictSUIDSGID`, `LockPersonality`, `RestrictNamespaces`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`, and `UMask=0077`.
+
 ## Validation
 
 - `GET /api/health` returns `{"status":"ok","backend":"rust","os":"linux",...}` (or `"go"` if Rust is absent).
-- `iw dev` lists an active wireless interface and `wavemap` scans without running as root.
+- `iw dev` lists an active Wi-Fi interface (Ethernet devices are rejected), and `wavemap` scans without running as root.
