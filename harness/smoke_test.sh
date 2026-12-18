@@ -84,6 +84,7 @@ try:
     assert "WaveMap 3D" in html, "index.html missing title"
     assert "ROUTER LOCATION (FROM YOU)" in js, "app.js missing Router Location HUD text"
     assert "TRAIL_TTL_MS" in js, "app.js missing 10m trail constant"
+    assert "auto2DFromLayers" in js, "app.js missing auto 2D switch when Above/Below disabled"
     assert ".mesh-hud" in css, "styles.css missing .mesh-hud styles"
 
     # 3. SSE stream check (read first valid data: JSON event)

@@ -8,6 +8,8 @@
     telemetry: null,
     tool: "orbit",
     camPreset: "side",
+    last3DCamPreset: "side",
+    auto2DFromLayers: false,
     reliefMode: "fused", // "fused" | "motion" | "signal"
     autoMesh: true,
     meshMaxNodes: 7,
@@ -308,8 +310,8 @@
     ctx.restore();
   }
 
-  // ---------- 3D Room Architectural Wireframe Box ----------
-  function drawRoomWireframeBox(ctx, cam, fp) {
+  // ---------- 3D Room Architectural Wireframe Box (Flattens cleanly in 2D Mode) ----------
+  function drawRoomWireframeBox(ctx, cam, fp, mode2d) {
     const padX = 0.4;
     const padY = 0.4;
     const x0 = padX;
@@ -323,15 +325,9 @@
     const f2 = cam.project(x1, y1, 0);
     const f3 = cam.project(x0, y1, 0);
 
-    const c0 = cam.project(x0, y0, ceilZ);
-    const c1 = cam.project(x1, y0, ceilZ);
-    const c2 = cam.project(x1, y1, ceilZ);
-    const c3 = cam.project(x0, y1, ceilZ);
-
-    // Subtle translucent wall planes on back edges
     ctx.save();
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.42)";
-    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = mode2d ? "rgba(56, 189, 248, 0.62)" : "rgba(56, 189, 248, 0.42)";
+    ctx.lineWidth = mode2d ? 1.8 : 1.4;
 
     // Floor perimeter
     ctx.beginPath();
@@ -341,6 +337,43 @@
     ctx.lineTo(f3.x, f3.y);
     ctx.closePath();
     ctx.stroke();
+
+    // Custom interior walls (for studio/apartment presets if chosen)
+    for (const w of fp.walls || []) {
+      const a0 = cam.project(w.x1, w.y1, 0);
+      const b0 = cam.project(w.x2, w.y2, 0);
+      ctx.beginPath();
+      ctx.moveTo(a0.x, a0.y);
+      ctx.lineTo(b0.x, b0.y);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.52)";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+
+    if (mode2d) {
+      // Subtle 2D compass cardinal indicators around room perimeter
+      const midX = (x0 + x1) * 0.5;
+      const midY = (y0 + y1) * 0.5;
+      ctx.font = "700 10px ui-monospace, monospace";
+      ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const pn = cam.project(midX, y0 - 0.32, 0);
+      const ps = cam.project(midX, y1 + 0.32, 0);
+      const pe = cam.project(x1 + 0.34, midY, 0);
+      const pw = cam.project(x0 - 0.34, midY, 0);
+      ctx.fillText("N", pn.x, pn.y);
+      ctx.fillText("S", ps.x, ps.y);
+      ctx.fillText("E", pe.x, pe.y);
+      ctx.fillText("W", pw.x, pw.y);
+      ctx.restore();
+      return;
+    }
+
+    const c0 = cam.project(x0, y0, ceilZ);
+    const c1 = cam.project(x1, y0, ceilZ);
+    const c2 = cam.project(x1, y1, ceilZ);
+    const c3 = cam.project(x0, y1, ceilZ);
 
     // Ceiling perimeter
     ctx.strokeStyle = "rgba(56, 189, 248, 0.28)";
@@ -393,18 +426,6 @@
         ctx.stroke();
       }
       ctx.setLineDash([]);
-    }
-
-    // Custom interior walls (for studio/apartment presets if chosen)
-    for (const w of fp.walls || []) {
-      const a0 = cam.project(w.x1, w.y1, 0);
-      const b0 = cam.project(w.x2, w.y2, 0);
-      ctx.beginPath();
-      ctx.moveTo(a0.x, a0.y);
-      ctx.lineTo(b0.x, b0.y);
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
     }
 
     // Vertical Z-axis elevation scale on front-right corner
@@ -469,7 +490,16 @@
   }
 
   function is2DMode() {
-    return state.camPreset === "top" || state.cam.pitch >= 1.38;
+    return state.camPreset === "top" || state.cam.pitch >= 1.38 || (!state.layers.above && !state.layers.below);
+  }
+
+  function syncLayerButtons() {
+    document.querySelectorAll("#layer-group .layer-btn").forEach((b) => {
+      const k = b.dataset.layer;
+      if (k in state.layers) {
+        b.classList.toggle("active", Boolean(state.layers[k]));
+      }
+    });
   }
 
   function syncLegendMode() {
@@ -707,8 +737,8 @@
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, rect.width, rect.height);
 
-    // 1. BELOW Stratum (-3.0m Lower Floor Wireframe + Heatmap)
-    if (state.layers.below && snap?.below_grid?.values) {
+    // 1. BELOW Stratum (-3.0m Lower Floor Wireframe + Heatmap, 3D mode only)
+    if (!mode2d && state.layers.below && snap?.below_grid?.values) {
       drawTopographyStratum(ctx, cam, fp, snap.below_grid, {
         baseZ: -3.0,
         label: "BELOW (-3.0m) | LOWER FLOOR RF SCAN",
@@ -722,11 +752,13 @@
       });
     }
 
-    // 2. CURRENT ROOM Stratum (0.0m Floor Wireframe Terrain + Signal/Motion Heatmap)
+    // 2. CURRENT ROOM Stratum (0.0m Floor Wireframe Terrain + Signal/Motion Heatmap; flat in 2D mode)
     if (state.layers.room && snap?.motion_grid?.values && snap?.coverage_grid?.values) {
       drawTopographyStratum(ctx, cam, fp, snap.motion_grid, {
         baseZ: 0.0,
-        label: `CURRENT ROOM (0.0m) | ${fp.width_m.toFixed(0)}m x ${fp.height_m.toFixed(0)}m`,
+        label: mode2d
+          ? `2D ROOM MAP | ${fp.width_m.toFixed(0)}m x ${fp.height_m.toFixed(0)}m`
+          : `CURRENT ROOM (0.0m) | ${fp.width_m.toFixed(0)}m x ${fp.height_m.toFixed(0)}m`,
         labelColor: "#38bdf8",
         sampleValue: (c, r, cols) => {
           const idx = r * cols + c;
@@ -740,6 +772,7 @@
           mot: (a.mot + b.mot + c.mot + d.mot) * 0.25,
         }),
         heightFn: (v) => {
+          if (mode2d) return 0;
           if (state.reliefMode === "motion") return v.mot * 2.25;
           if (state.reliefMode === "signal") return v.sigNorm * 1.45;
           return v.sigNorm * 0.85 + v.mot * 1.85;
@@ -755,11 +788,11 @@
       });
     }
 
-    // 3. Single-Room 3D Architectural Wireframe Box
-    drawRoomWireframeBox(ctx, cam, fp);
+    // 3. Single-Room Architectural Wireframe Box (2D perimeter when in 2D mode)
+    drawRoomWireframeBox(ctx, cam, fp, mode2d);
 
-    // 4. Animated Volumetric Z-Scan Sweep Slice (sweeps smoothly Below -> Room -> Above)
-    if (state.layers.sweep) {
+    // 4. Animated Volumetric Z-Scan Sweep Slice (3D mode only)
+    if (!mode2d && state.layers.sweep) {
       const minZ = state.layers.below ? -3.0 : 0.0;
       const maxZ = state.layers.above ? 3.6 : 3.2;
       const t = 0.5 - 0.5 * Math.cos(state.sweepPhase);
@@ -793,8 +826,8 @@
         if (!state.layers.above && (z1 > 3.2 || z2 > 3.2)) continue;
         if (!state.layers.below && (z1 < -0.5 || z2 < -0.5)) continue;
 
-        const a = cam.project(lk.x1, lk.y1, z1);
-        const b = cam.project(lk.x2, lk.y2, z2);
+        const a = cam.project(lk.x1, lk.y1, mode2d ? 0 : z1);
+        const b = cam.project(lk.x2, lk.y2, mode2d ? 0 : z2);
         const m = lk.motion_score || 0;
 
         ctx.save();
@@ -821,8 +854,8 @@
       }
     }
 
-    // 6. ABOVE Stratum (+3.6m Upper Floor Wireframe + Heatmap)
-    if (state.layers.above && snap?.above_grid?.values) {
+    // 6. ABOVE Stratum (+3.6m Upper Floor Wireframe + Heatmap, 3D mode only)
+    if (!mode2d && state.layers.above && snap?.above_grid?.values) {
       drawTopographyStratum(ctx, cam, fp, snap.above_grid, {
         baseZ: 3.6,
         label: "ABOVE (+3.4m) | UPPER FLOOR RF SCAN",
@@ -875,8 +908,8 @@
       ctx.restore();
 
       // Highlighted YOU <-> Connected Wi-Fi Range Vector Line
-      const youPos = cam.project(youAnchor.x, youAnchor.y, 1.1);
-      const apPos = cam.project(primaryMesh.x, primaryMesh.y, primaryMesh.z);
+      const youPos = cam.project(youAnchor.x, youAnchor.y, mode2d ? 0 : 1.1);
+      const apPos = cam.project(primaryMesh.x, primaryMesh.y, mode2d ? 0 : primaryMesh.z);
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(youPos.x, youPos.y);
@@ -892,19 +925,21 @@
 
     for (const a of fp.anchors || []) {
       const isYou = a.role === "sensor" && (a.node_id === "local" || a.id === "rx-local" || a.label === "Host Scanner" || a.label === "YOU");
-      const az = a.role === "sensor" ? 1.1 : 1.7;
+      const az = mode2d ? 0 : (a.role === "sensor" ? 1.1 : 1.7);
       const foot = cam.project(a.x, a.y, 0);
       const pos = cam.project(a.x, a.y, az);
 
       ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(foot.x, foot.y);
-      ctx.lineTo(pos.x, pos.y);
-      ctx.strokeStyle = isYou ? "rgba(220, 38, 38, 0.78)" : "rgba(56, 189, 248, 0.55)";
-      ctx.setLineDash([2, 3]);
-      ctx.lineWidth = isYou ? 1.6 : 1.1;
-      ctx.stroke();
-      ctx.setLineDash([]);
+      if (!mode2d) {
+        ctx.beginPath();
+        ctx.moveTo(foot.x, foot.y);
+        ctx.lineTo(pos.x, pos.y);
+        ctx.strokeStyle = isYou ? "rgba(220, 38, 38, 0.78)" : "rgba(56, 189, 248, 0.55)";
+        ctx.setLineDash([2, 3]);
+        ctx.lineWidth = isYou ? 1.6 : 1.1;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
 
       if (isYou) {
         // Dark red pulsing floor locator rings + dark red triangle for YOU
@@ -948,32 +983,35 @@
         if (mn.layer === "below" && !state.layers.below) continue;
         if (mn.layer === "room" && !state.layers.room) continue;
 
-        const pos = cam.project(mn.x, mn.y, mn.z);
+        const pos = cam.project(mn.x, mn.y, mode2d ? 0 : mn.z);
         const foot = cam.project(mn.x, mn.y, 0);
         const loc = describeMeshLocation(mn, youAnchor);
 
-        // Elevation plumb line connecting node to room floor plane (0m)
         ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(foot.x, foot.y);
-        ctx.lineTo(pos.x, pos.y);
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = mn.is_primary
-          ? "rgba(56, 189, 248, 0.72)"
-          : mn.layer === "above"
-          ? "rgba(168, 85, 247, 0.65)"
-          : mn.layer === "below"
-          ? "rgba(245, 158, 11, 0.65)"
-          : "rgba(6, 182, 212, 0.62)";
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (!mode2d) {
+          // Elevation plumb line connecting node to room floor plane (0m)
+          ctx.beginPath();
+          ctx.moveTo(foot.x, foot.y);
+          ctx.lineTo(pos.x, pos.y);
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = mn.is_primary
+            ? "rgba(56, 189, 248, 0.72)"
+            : mn.layer === "above"
+            ? "rgba(168, 85, 247, 0.65)"
+            : mn.layer === "below"
+            ? "rgba(245, 158, 11, 0.65)"
+            : "rgba(6, 182, 212, 0.62)";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-        // Floor shadow footprint square (plus pulsing beacon ring when identifying Router with Mesh OFF)
-        ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
-        ctx.fillRect(foot.x - 2.5, foot.y - 2.5, 5, 5);
+          // Floor shadow footprint square
+          ctx.fillStyle = "rgba(148, 163, 184, 0.45)";
+          ctx.fillRect(foot.x - 2.5, foot.y - 2.5, 5, 5);
+        }
+        // Pulsing beacon ring when identifying Router with Mesh OFF
         if (mn.is_primary && !state.autoMesh) {
-          const rPulse = 7 + 4 * (0.5 + 0.5 * Math.sin(state.sweepPhase * 2.0));
+          const rPulse = (mode2d ? 11 : 7) + 4 * (0.5 + 0.5 * Math.sin(state.sweepPhase * 2.0));
           ctx.beginPath();
           ctx.arc(foot.x, foot.y, rPulse, 0, Math.PI * 2);
           ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
@@ -1028,10 +1066,10 @@
 
     // 9b. Foreground Callouts for YOU (Dark Red Triangle Badge) & Connected Wi-Fi / Router Range Pill
     {
-      const youPos = cam.project(youAnchor.x, youAnchor.y, 1.1);
+      const youPos = cam.project(youAnchor.x, youAnchor.y, mode2d ? 0 : 1.1);
       drawFramedBadge(ctx, youPos.x - 18, youPos.y - 20, "YOU", "#fee2e2", "rgba(127, 29, 29, 0.96)", "#f87171", true);
       if (primaryMesh) {
-        const apPos = cam.project(primaryMesh.x, primaryMesh.y, primaryMesh.z);
+        const apPos = cam.project(primaryMesh.x, primaryMesh.y, mode2d ? 0 : primaryMesh.z);
         const loc = describeMeshLocation(primaryMesh, youAnchor);
         const mx = (youPos.x + apPos.x) * 0.5 + 4;
         const my = (youPos.y + apPos.y) * 0.5 + 22;
@@ -1047,8 +1085,8 @@
       snap.targets.forEach((tg, tgIdx) => {
         const pal = getTargetPalette(tg, tgIdx);
         const isActive = tg.active !== false;
-        const tz = tg.z ?? 1.2;
-        const trailZ = mode2d ? 0.08 : tz * 0.65;
+        const tz = mode2d ? 0 : (tg.z ?? 1.2);
+        const trailZ = mode2d ? 0 : tz * 0.65;
 
         // Dotted movement trail retained for 10 minutes before disappearing
         let latestPt = null;
@@ -1127,14 +1165,16 @@
         }
 
         ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(foot.x, foot.y);
-        ctx.lineTo(p.x, p.y);
-        ctx.strokeStyle = `rgba(${pal.rgb}, 0.6)`;
-        ctx.setLineDash([2, 3]);
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (!mode2d) {
+          ctx.beginPath();
+          ctx.moveTo(foot.x, foot.y);
+          ctx.lineTo(p.x, p.y);
+          ctx.strokeStyle = `rgba(${pal.rgb}, 0.6)`;
+          ctx.setLineDash([2, 3]);
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
 
         // 3D Mode: glowing 3D orb; 2D Mode: flat circle (each in its unique target color)
         if (mode2d) {
@@ -1614,11 +1654,25 @@
   function setCameraPreset(preset) {
     state.camPreset = preset;
     if (preset === "side") {
+      state.last3DCamPreset = "side";
+      state.auto2DFromLayers = false;
+      if (!state.layers.above && !state.layers.below) {
+        state.layers.above = true;
+        state.layers.below = true;
+        syncLayerButtons();
+      }
       state.cam = { yaw: -0.18, pitch: 0.19, zoom: 1.15 };
     } else if (preset === "iso") {
+      state.last3DCamPreset = "iso";
+      state.auto2DFromLayers = false;
+      if (!state.layers.above && !state.layers.below) {
+        state.layers.above = true;
+        state.layers.below = true;
+        syncLayerButtons();
+      }
       state.cam = { yaw: -0.62, pitch: 0.48, zoom: 1.12 };
     } else if (preset === "top") {
-      state.cam = { yaw: 0.0, pitch: 1.50, zoom: 1.16 };
+      state.cam = { yaw: 0.0, pitch: Math.PI / 2, zoom: 1.16 };
     }
     document.querySelectorAll(".cam-btn[data-cam]").forEach((b) => {
       b.classList.toggle("active", b.dataset.cam === preset);
@@ -1708,12 +1762,18 @@
       const dy = e.clientY - state.orbitDrag.y;
       if (Math.hypot(dx, dy) > 3) state.orbitDrag.moved = true;
       state.cam.yaw = state.orbitDrag.yaw + dx * 0.008;
-      state.cam.pitch = Math.max(0.05, Math.min(1.52, state.orbitDrag.pitch + dy * 0.008));
-      if (state.camPreset === "top" && state.cam.pitch < 1.38) {
-        state.camPreset = "iso";
-        document.querySelectorAll(".cam-btn[data-cam]").forEach((b) => {
-          b.classList.toggle("active", b.dataset.cam === "iso");
-        });
+      if (!state.layers.above && !state.layers.below) {
+        // Keep flat 2D plan view while both Above and Below layers are disabled
+        state.cam.pitch = Math.PI / 2;
+      } else {
+        state.cam.pitch = Math.max(0.05, Math.min(Math.PI / 2, state.orbitDrag.pitch + dy * 0.008));
+        if (state.camPreset === "top" && state.cam.pitch < 1.38) {
+          state.camPreset = "iso";
+          state.last3DCamPreset = "iso";
+          document.querySelectorAll(".cam-btn[data-cam]").forEach((b) => {
+            b.classList.toggle("active", b.dataset.cam === "iso");
+          });
+        }
       }
       render3DScene();
       return;
@@ -1809,6 +1869,25 @@
     const key = btn.dataset.layer;
     state.layers[key] = !state.layers[key];
     btn.classList.toggle("active", state.layers[key]);
+
+    // Disabling both top (Above) and bottom (Below) layers switches cleanly into 2D mode
+    if (key === "above" || key === "below") {
+      if (!state.layers.above && !state.layers.below) {
+        if (state.camPreset !== "top") {
+          state.last3DCamPreset = state.camPreset;
+        }
+        state.auto2DFromLayers = true;
+        setCameraPreset("top");
+        showToast("Above & Below layers disabled - switched to 2D mode");
+        return;
+      }
+      if (state.layers[key] && (state.auto2DFromLayers || state.camPreset === "top")) {
+        state.auto2DFromLayers = false;
+        setCameraPreset(state.last3DCamPreset || "side");
+        showToast("Vertical layer enabled - switched back to 3D mode");
+        return;
+      }
+    }
     render3DScene();
   });
 
