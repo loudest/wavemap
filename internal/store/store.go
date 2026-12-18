@@ -18,15 +18,19 @@ import (
 )
 
 const (
-	maxFloorplanBytes     = 2 * 1024 * 1024
-	maxRecordingBytes     = 50 * 1024 * 1024
-	maxReplayFrames       = 20000
-	maxListRecordings     = 256
-	maxRecordingPrefixLen = 48
+	maxFloorplanBytes       = 2 * 1024 * 1024
+	maxRecordingBytes       = 50 * 1024 * 1024
+	maxTotalRecordingBytes  = 512 * 1024 * 1024
+	maxRecordingFiles       = 256
+	maxRecordingLines       = 50000
+	maxReplayFrames         = 20000
+	maxListRecordings       = 256
+	maxScanRecordingEntries = 1024
+	maxRecordingPrefixLen   = 48
 )
 
 func isSafeRecordingFilename(name string) bool {
-	if name == "" || len(name) > 128 || !strings.HasSuffix(name, ".jsonl") {
+	if name == "" || len(name) > 128 || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".jsonl") {
 		return false
 	}
 	if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
@@ -40,28 +44,6 @@ func isSafeRecordingFilename(name string) bool {
 		}
 	}
 	return true
-}
-
-func ensurePrivateDir(dir string) error {
-	if info, err := os.Lstat(dir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return fmt.Errorf("path is not a real directory: %s", dir)
-		}
-	} else if os.IsNotExist(err) {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-	} else {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("path is not a real directory: %s", dir)
-	}
-	return os.Chmod(dir, 0o700)
 }
 
 func readBoundedJSONLLine(r *bufio.Reader, maxLen int) ([]byte, bool, error) {
@@ -105,12 +87,14 @@ func readBoundedJSONLLine(r *bufio.Reader, maxLen int) ([]byte, bool, error) {
 
 // Store manages floorplan JSON persistence and RF session JSONL recordings.
 type Store struct {
-	dataDir      string
-	recordDir    string
-	mu       sync.Mutex
-	recFile  *os.File
-	recName  string
-	recBytes int64
+	dataDir     string
+	recordDir   string
+	fpMu        sync.Mutex
+	recMu       sync.Mutex
+	recFile     *os.File
+	recName     string
+	recBytes    int64
+	recMaxBytes int64
 }
 
 // RecordingInfo describes a saved RF capture log.
@@ -178,12 +162,15 @@ func (s *Store) LoadFloorplan() (model.Floorplan, error) {
 
 // SaveFloorplan persists the floorplan atomically to disk with private 0600 permissions.
 func (s *Store) SaveFloorplan(fp model.Floorplan) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.fpMu.Lock()
+	defer s.fpMu.Unlock()
 	fp.UpdatedAt = time.Now()
 	data, err := json.MarshalIndent(fp, "", "  ")
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > maxFloorplanBytes {
+		return fmt.Errorf("floorplan exceeds maximum size limit")
 	}
 	tmpFile, err := os.CreateTemp(s.dataDir, "floorplan-*.tmp")
 	if err != nil {
@@ -208,15 +195,61 @@ func (s *Store) SaveFloorplan(fp model.Floorplan) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	syncDirNoFollow(s.dataDir)
 	return nil
+}
+
+func (s *Store) recordingQuotaUsage() (int, int64) {
+	dirF, err := os.Open(s.recordDir)
+	if err != nil {
+		return 0, 0
+	}
+	defer dirF.Close()
+	count := 0
+	var totalBytes int64
+	scanned := 0
+	for scanned < maxScanRecordingEntries {
+		batch, err := dirF.ReadDir(256)
+		for _, e := range batch {
+			scanned++
+			if scanned > maxScanRecordingEntries {
+				break
+			}
+			if e.IsDir() || !isSafeRecordingFilename(e.Name()) {
+				continue
+			}
+			info, ierr := e.Info()
+			if ierr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			count++
+			totalBytes += info.Size()
+		}
+		if err != nil {
+			break
+		}
+	}
+	return count, totalBytes
 }
 
 // StartRecording opens a new JSONL file to record incoming SignalFrames.
 func (s *Store) StartRecording(label string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
 	if s.recFile != nil {
 		return s.recName, nil
+	}
+	existingCount, existingBytes := s.recordingQuotaUsage()
+	if existingCount >= maxRecordingFiles {
+		return "", fmt.Errorf("recording file count limit reached")
+	}
+	if existingBytes >= maxTotalRecordingBytes {
+		return "", fmt.Errorf("recording storage quota exceeded")
+	}
+	remQuota := maxTotalRecordingBytes - existingBytes
+	maxFileBytes := int64(maxRecordingBytes)
+	if remQuota < maxFileBytes {
+		maxFileBytes = remQuota
 	}
 	safe := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
@@ -257,13 +290,14 @@ func (s *Store) StartRecording(label string) (string, error) {
 	s.recFile = f
 	s.recName = name
 	s.recBytes = 0
+	s.recMaxBytes = maxFileBytes
 	return name, nil
 }
 
 // AppendFrame writes one SignalFrame if recording is currently active.
 func (s *Store) AppendFrame(frame model.SignalFrame) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
 	if s.recFile == nil {
 		return
 	}
@@ -272,7 +306,7 @@ func (s *Store) AppendFrame(frame model.SignalFrame) {
 		return
 	}
 	addBytes := int64(len(line) + 1)
-	if s.recBytes+addBytes > maxRecordingBytes {
+	if s.recBytes+addBytes > s.recMaxBytes {
 		_ = s.recFile.Close()
 		s.recFile = nil
 		s.recName = ""
@@ -292,8 +326,8 @@ func (s *Store) AppendFrame(frame model.SignalFrame) {
 
 // StopRecording closes the active recording file.
 func (s *Store) StopRecording() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
 	if s.recFile == nil {
 		return ""
 	}
@@ -307,36 +341,51 @@ func (s *Store) StopRecording() string {
 
 // RecordingStatus reports whether a capture is being recorded and its filename.
 func (s *Store) RecordingStatus() (bool, string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
 	return s.recFile != nil, s.recName
 }
 
-// ListRecordings lists all saved JSONL recordings newest first.
+// ListRecordings lists saved JSONL recordings newest first (bounded scan & top-256).
 func (s *Store) ListRecordings() ([]RecordingInfo, error) {
-	entries, err := os.ReadDir(s.recordDir)
+	dirF, err := os.Open(s.recordDir)
 	if err != nil {
 		return nil, err
 	}
+	defer dirF.Close()
 	out := make([]RecordingInfo, 0)
-	for _, e := range entries {
-		if len(out) >= maxListRecordings {
-			break
+	scanned := 0
+	for scanned < maxScanRecordingEntries {
+		batch, rerr := dirF.ReadDir(256)
+		for _, e := range batch {
+			scanned++
+			if scanned > maxScanRecordingEntries {
+				break
+			}
+			if e.IsDir() || !isSafeRecordingFilename(e.Name()) {
+				continue
+			}
+			info, ierr := e.Info()
+			if ierr != nil || !info.Mode().IsRegular() || info.Size() > maxRecordingBytes {
+				continue
+			}
+			out = append(out, RecordingInfo{
+				Name:      e.Name(),
+				SizeBytes: info.Size(),
+				ModTime:   info.ModTime(),
+			})
 		}
-		if e.IsDir() || !isSafeRecordingFilename(e.Name()) {
-			continue
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, rerr
 		}
-		info, err := e.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxRecordingBytes {
-			continue
-		}
-		out = append(out, RecordingInfo{
-			Name:      e.Name(),
-			SizeBytes: info.Size(),
-			ModTime:   info.ModTime(),
-		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ModTime.After(out[j].ModTime) })
+	if len(out) > maxListRecordings {
+		out = out[:maxListRecordings]
+	}
 	return out, nil
 }
 
@@ -358,7 +407,9 @@ func (s *Store) LoadRecording(name string) ([]model.SignalFrame, error) {
 
 	frames := make([]model.SignalFrame, 0)
 	reader := bufio.NewReaderSize(io.LimitReader(f, maxRecordingBytes), 64*1024)
-	for len(frames) < maxReplayFrames {
+	linesRead := 0
+	for len(frames) < maxReplayFrames && linesRead < maxRecordingLines {
+		linesRead++
 		line, oversized, err := readBoundedJSONLLine(reader, 256*1024)
 		if err != nil {
 			if errors.Is(err, io.EOF) {

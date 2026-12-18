@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -87,5 +88,17 @@ func TestStoreAtomicPermissionsAndSymlinkProtection(t *testing.T) {
 
 	if fp.Calibration.WallInference.Mode != "edge" {
 		t.Fatalf("PresetFloorplan must initialize WallInference default mode=edge, got %q", fp.Calibration.WallInference.Mode)
+	}
+
+	// Leading-dot recording filenames must be rejected.
+	if _, err := st.LoadRecording(".hidden.jsonl"); err == nil {
+		t.Fatalf("LoadRecording must reject leading-dot filenames")
+	}
+
+	// Oversized (>2 MiB) floorplan must be rejected before disk write.
+	hugeFP := PresetFloorplan("room")
+	hugeFP.Name = strings.Repeat("A", maxFloorplanBytes+1024)
+	if err := st.SaveFloorplan(hugeFP); err == nil {
+		t.Fatalf("SaveFloorplan must reject payloads larger than maxFloorplanBytes")
 	}
 }

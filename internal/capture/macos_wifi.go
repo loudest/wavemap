@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
@@ -15,6 +14,19 @@ import (
 
 	"wavemap/internal/model"
 	"wavemap/internal/rfmath"
+)
+
+const (
+	macOSIfacesCacheTTL       = 15 * time.Second
+	maxRedactedSlotsPerBucket = 64
+	maxRedactedTotalSlots     = 512
+	maxRedactedPairs          = 4096
+)
+
+var (
+	macOSIfacesCacheMu sync.Mutex
+	macOSIfacesCache   []string
+	macOSIfacesCacheAt time.Time
 )
 
 // MacOSWifiSource scans real Wi-Fi APs on macOS using `system_profiler SPAirPortDataType -json`
@@ -179,7 +191,7 @@ func listMacOSHardwarePorts() []MacHardwarePort {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/sbin/networksetup", "-listallhardwareports").CombinedOutput()
+	out, _, err := runBoundedCommand(ctx, "/usr/sbin/networksetup", "-listallhardwareports")
 	if err != nil {
 		return nil
 	}
@@ -187,16 +199,29 @@ func listMacOSHardwarePorts() []MacHardwarePort {
 }
 
 // DetectMacOSWirelessInterfaces returns verified Wi-Fi device names on MacOS (excluding Ethernet/Thunderbolt/bridges).
+// Results are cached for 15 seconds so high-rate telemetry ticks do not repeatedly fork networksetup.
 func DetectMacOSWirelessInterfaces() []string {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
+	macOSIfacesCacheMu.Lock()
+	if !macOSIfacesCacheAt.IsZero() && time.Since(macOSIfacesCacheAt) < macOSIfacesCacheTTL {
+		out := append([]string(nil), macOSIfacesCache...)
+		macOSIfacesCacheMu.Unlock()
+		return out
+	}
+	macOSIfacesCacheMu.Unlock()
+
 	var ifaces []string
 	for _, p := range listMacOSHardwarePorts() {
-		if p.IsWiFi {
+		if p.IsWiFi && IsValidInterfaceName(p.Device) {
 			ifaces = append(ifaces, p.Device)
 		}
 	}
+	macOSIfacesCacheMu.Lock()
+	macOSIfacesCache = append([]string(nil), ifaces...)
+	macOSIfacesCacheAt = time.Now()
+	macOSIfacesCacheMu.Unlock()
 	return ifaces
 }
 
@@ -220,7 +245,7 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	if iface == "" || iface == "auto" {
+	if iface == "" || strings.EqualFold(iface, "auto") {
 		detected := DetectMacOSWirelessInterfaces()
 		if len(detected) == 0 {
 			return nil
@@ -231,7 +256,7 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/sbin/networksetup", "-listpreferredwirelessnetworks", iface).Output()
+	out, _, err := runBoundedCommand(ctx, "/usr/sbin/networksetup", "-listpreferredwirelessnetworks", iface)
 	if err != nil {
 		return nil
 	}
@@ -284,7 +309,7 @@ func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFram
 	runScan := func() {
 		cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		raw, err := exec.CommandContext(cmdCtx, "/usr/sbin/system_profiler", "SPAirPortDataType", "-json").Output()
+		raw, _, err := runBoundedCommand(cmdCtx, "/usr/sbin/system_profiler", "SPAirPortDataType", "-json")
 		if err != nil {
 			s.setStatus(false, fmt.Sprintf("system_profiler scan failed: %v", err))
 			return
@@ -509,14 +534,25 @@ func (m *RedactedAPMatcher) Assign(raw []RawMacAP, connHint *model.SignalSample,
 		diff float64
 	}
 
+	totalSlots := 0
+	for _, sl := range m.slots {
+		totalSlots += len(sl)
+	}
 	for _, gkey := range keys {
 		obs := grouped[gkey]
 		sort.Slice(obs, func(i, j int) bool { return obs[i].RSSI > obs[j].RSSI })
+		if len(obs) > maxRedactedSlotsPerBucket {
+			obs = obs[:maxRedactedSlotsPerBucket]
+		}
 		slots := m.slots[gkey]
 
 		var pairs []pair
+	pairLoop:
 		for oi, ap := range obs {
 			for si, sl := range slots {
+				if len(pairs) >= maxRedactedPairs {
+					break pairLoop
+				}
 				d := ap.RSSI - sl.rssiEMA
 				if d < 0 {
 					d = -d
@@ -542,9 +578,26 @@ func (m *RedactedAPMatcher) Assign(raw []RawMacAP, connHint *model.SignalSample,
 		for oi, ap := range obs {
 			idx := obsIdx[oi]
 			if idx == 0 {
-				m.nextIdx[gkey]++
-				idx = m.nextIdx[gkey]
-				slots = append(slots, &redactedSlot{idx: idx, rssiEMA: ap.RSSI, lastSeen: now})
+				if totalSlots >= maxRedactedTotalSlots && len(slots) < maxRedactedSlotsPerBucket {
+					idx = oi + 1
+				} else {
+					if len(slots) >= maxRedactedSlotsPerBucket {
+						oldestI := 0
+						for si := 1; si < len(slots); si++ {
+							if slots[si].lastSeen.Before(slots[oldestI].lastSeen) {
+								oldestI = si
+							}
+						}
+						slots = append(slots[:oldestI], slots[oldestI+1:]...)
+						if totalSlots > 0 {
+							totalSlots--
+						}
+					}
+					m.nextIdx[gkey]++
+					idx = m.nextIdx[gkey]
+					slots = append(slots, &redactedSlot{idx: idx, rssiEMA: ap.RSSI, lastSeen: now})
+					totalSlots++
+				}
 			}
 			bssid := fmt.Sprintf("mac:%s:%d", gkey, idx)
 			ssid := strings.TrimSpace(ap.SSID)

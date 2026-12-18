@@ -29,7 +29,7 @@ Run deterministic backend, API/SSE/security, and live browser UI verification be
    ```
 3. Review every section of [eval_rubric.md](../../../harness/eval_rubric.md).
 4. When UI files (`internal/server/web/*`) or capture drivers changed, perform live browser verification:
-   - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on MacOS, live CoreWLAN scanning requires running outside restrictive Mach IPC sandboxes; on Linux, `iw` uses `CAP_NET_ADMIN` / `CAP_NET_RAW`).
+   - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on MacOS, live CoreWLAN scanning requires running outside restrictive Mach IPC sandboxes; on Linux, `iw` uses `CAP_NET_ADMIN`).
    - Open `http://127.0.0.1:8090` at `1440x900` and verify zero console, page, or HTTP errors.
    - Verify camera buttons are ordered **`2D` -> `Side` -> `3D Orbit`**, with **`2D`** active by default and `Above (+Z)` / `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, People = multi-color Circles, `PEOPLE` header chip, 2D legend visible).
    - In `2D` mode, click and drag to verify click-to-center and pan, then click **`Center`** (or press `C` / double-click) to re-center on `YOU`.
@@ -47,5 +47,5 @@ Run deterministic backend, API/SSE/security, and live browser UI verification be
 ## Validation
 
 - `./harness/run.sh all` exits `0` with all stages marked `PASS`.
-- Live security smoke probes verify CSP, nosniff, X-Frame-Options, Referrer-Policy, CORP, COOP, Permissions-Policy (including on `/llm-worker.js`), strict default `/llm-worker.js` CSP, DNS rebinding `403` on `/api/state` and `/api/stream`, cross-site read/CSRF `403` (including `/api/walls/config` and `/api/walls/context`), SSRF `400` on non-loopback/path-injected LLM endpoints, invalid `browser_model` `400`, malformed JSON & trailing JSON smuggling `400`, duplicate `Transfer-Encoding` `400`, interface traversal `400`, trail bounds `400`, deep JSON `400`, and `1 MiB` body cap `413`.
+- Live security smoke probes verify CSP, nosniff, X-Frame-Options, Referrer-Policy, CORP, COOP, Permissions-Policy (including on `/llm-worker.js`), `403` on `/llm-worker.js` when disabled, DNS rebinding `403` on `/api/state` and `/api/stream`, cross-site `GET`/`HEAD`/CSRF `403` across `/api/*` (including `/api/health`, `/api/walls/config`, `/api/walls/context`), SSRF `400` on non-loopback/path-injected/own-port LLM endpoints, active-mode `409` on `/api/walls/refined` and `/api/walls/llm/*`, non-ASCII BSSID `/api/ingest` safety, invalid `browser_model` `400`, malformed JSON & trailing JSON smuggling `400`, duplicate `Transfer-Encoding` `400`, interface traversal `400`, trail bounds `400`, deep JSON `400`, and `1 MiB` body cap `413`.
 - Live browser session reports `0` console errors, `0` page errors, and `0` HTTP 4xx/5xx responses.

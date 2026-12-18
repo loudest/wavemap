@@ -18,7 +18,11 @@ DETECT_ONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --backend)
-      BACKEND="${2:-auto}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --backend requires a value (auto, rust, or go)." >&2
+        exit 1
+      fi
+      BACKEND="$2"
       shift 2
       ;;
     --linux)
@@ -35,6 +39,14 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+case "$BACKEND" in
+  auto|rust|go) ;;
+  *)
+    echo "Error: invalid --backend '$BACKEND' (expected: auto, rust, or go)." >&2
+    exit 1
+    ;;
+esac
 
 HAS_RUST=0
 HAS_GO=0
@@ -101,27 +113,57 @@ fi
 
 mkdir -p "$DIST_DIR"
 
+# Atomically install a built binary via unique temp file (avoids symlink clobber and macOS arm64 vnode SIGKILL).
+install_atomic() {
+  local src="$1"
+  local dst="$2"
+  local tmp
+  tmp="$(mktemp "$DIST_DIR/.wavemap.XXXXXX")"
+  if ! install -m 0755 -- "$src" "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  mv -f -- "$tmp" "$dst"
+}
+
+build_go_to_path() {
+  local dst="$1"
+  local goos="${2:-}"
+  local goarch="${3:-}"
+  local tmp
+  tmp="$(mktemp "$DIST_DIR/.wavemap-go.XXXXXX")"
+  if [[ -n "$goos" && -n "$goarch" ]]; then
+    if ! (cd "$ROOT_DIR" && GOPROXY=off CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -mod=readonly -trimpath -ldflags="-s -w" -o "$tmp" ./cmd/wavemap); then
+      rm -f -- "$tmp"
+      return 1
+    fi
+  else
+    if ! (cd "$ROOT_DIR" && GOPROXY=off CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o "$tmp" ./cmd/wavemap); then
+      rm -f -- "$tmp"
+      return 1
+    fi
+  fi
+  chmod 0755 "$tmp"
+  mv -f -- "$tmp" "$dst"
+}
+
+CARGO_FLAGS=(--release --offline)
+if [[ -f "$ROOT_DIR/rust/Cargo.lock" ]]; then
+  CARGO_FLAGS+=(--locked)
+fi
+
 build_rust_native() {
   echo "Building Rust release backend..."
-  cargo build --release --manifest-path "$ROOT_DIR/rust/Cargo.toml"
-  # Atomic replace (unlink/rename) avoids macOS arm64 vnode code-signature SIGKILL (-9).
-  cp "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/.wavemap-rust.tmp"
-  chmod +x "$DIST_DIR/.wavemap-rust.tmp"
-  mv -f "$DIST_DIR/.wavemap-rust.tmp" "$DIST_DIR/wavemap-rust"
-  cp "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/.wavemap.tmp"
-  chmod +x "$DIST_DIR/.wavemap.tmp"
-  mv -f "$DIST_DIR/.wavemap.tmp" "$DIST_DIR/wavemap"
+  cargo build "${CARGO_FLAGS[@]}" --manifest-path "$ROOT_DIR/rust/Cargo.toml"
+  install_atomic "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/wavemap-rust"
+  install_atomic "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/wavemap"
   echo "Built Rust backend: $DIST_DIR/wavemap (and $DIST_DIR/wavemap-rust)"
 }
 
 build_go_native() {
   echo "Building Go backend..."
-  (cd "$ROOT_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/.wavemap-go.tmp" ./cmd/wavemap)
-  chmod +x "$DIST_DIR/.wavemap-go.tmp"
-  mv -f "$DIST_DIR/.wavemap-go.tmp" "$DIST_DIR/wavemap-go"
-  cp "$DIST_DIR/wavemap-go" "$DIST_DIR/.wavemap.tmp"
-  chmod +x "$DIST_DIR/.wavemap.tmp"
-  mv -f "$DIST_DIR/.wavemap.tmp" "$DIST_DIR/wavemap"
+  build_go_to_path "$DIST_DIR/wavemap-go"
+  install_atomic "$DIST_DIR/wavemap-go" "$DIST_DIR/wavemap"
   echo "Built Go backend: $DIST_DIR/wavemap (and $DIST_DIR/wavemap-go)"
 }
 
@@ -131,28 +173,28 @@ if [[ "$BUILD_LINUX" -eq 1 ]]; then
 
   if [[ "$SELECTED" == "rust" && "$HOST_OS" == "Linux" ]]; then
     echo "Host is Linux with Rust installed; building native Rust Linux binary..."
-    cargo build --release --manifest-path "$ROOT_DIR/rust/Cargo.toml"
+    cargo build "${CARGO_FLAGS[@]}" --manifest-path "$ROOT_DIR/rust/Cargo.toml"
     LINUX_ARCH="amd64"
     if [[ "$HOST_ARCH" == "aarch64" || "$HOST_ARCH" == "arm64" ]]; then
       LINUX_ARCH="arm64"
     fi
-    cp "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/wavemap-rust-linux-$LINUX_ARCH"
-    cp "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/wavemap-linux-$LINUX_ARCH"
+    install_atomic "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/wavemap-rust-linux-$LINUX_ARCH"
+    install_atomic "$ROOT_DIR/rust/target/release/wavemap" "$DIST_DIR/wavemap-linux-$LINUX_ARCH"
     echo "Built Rust Linux binary: $DIST_DIR/wavemap-linux-$LINUX_ARCH"
   elif [[ "$SELECTED" == "rust" ]]; then
     echo "Checking Rust Linux cross-compilation targets on $HOST_OS..."
     BUILT_RUST_CROSS=0
     if command -v rustup >/dev/null 2>&1; then
       if rustup target list --installed | grep -q "x86_64-unknown-linux-musl"; then
-        cargo build --release --target x86_64-unknown-linux-musl --manifest-path "$ROOT_DIR/rust/Cargo.toml"
-        cp "$ROOT_DIR/rust/target/x86_64-unknown-linux-musl/release/wavemap" "$DIST_DIR/wavemap-rust-linux-amd64"
-        cp "$DIST_DIR/wavemap-rust-linux-amd64" "$DIST_DIR/wavemap-linux-amd64"
+        cargo build "${CARGO_FLAGS[@]}" --target x86_64-unknown-linux-musl --manifest-path "$ROOT_DIR/rust/Cargo.toml"
+        install_atomic "$ROOT_DIR/rust/target/x86_64-unknown-linux-musl/release/wavemap" "$DIST_DIR/wavemap-rust-linux-amd64"
+        install_atomic "$DIST_DIR/wavemap-rust-linux-amd64" "$DIST_DIR/wavemap-linux-amd64"
         BUILT_RUST_CROSS=1
       fi
       if rustup target list --installed | grep -q "aarch64-unknown-linux-musl"; then
-        cargo build --release --target aarch64-unknown-linux-musl --manifest-path "$ROOT_DIR/rust/Cargo.toml"
-        cp "$ROOT_DIR/rust/target/aarch64-unknown-linux-musl/release/wavemap" "$DIST_DIR/wavemap-rust-linux-arm64"
-        cp "$DIST_DIR/wavemap-rust-linux-arm64" "$DIST_DIR/wavemap-linux-arm64"
+        cargo build "${CARGO_FLAGS[@]}" --target aarch64-unknown-linux-musl --manifest-path "$ROOT_DIR/rust/Cargo.toml"
+        install_atomic "$ROOT_DIR/rust/target/aarch64-unknown-linux-musl/release/wavemap" "$DIST_DIR/wavemap-rust-linux-arm64"
+        install_atomic "$DIST_DIR/wavemap-rust-linux-arm64" "$DIST_DIR/wavemap-linux-arm64"
         BUILT_RUST_CROSS=1
       fi
     fi
@@ -162,14 +204,14 @@ if [[ "$BUILD_LINUX" -eq 1 ]]; then
       echo "      On Ubuntu, run ./scripts/build.sh to compile the native Rust Linux binary directly."
       if [[ "$HAS_GO" -eq 1 ]]; then
         echo "Falling back to Go cross-compilation for static Linux binaries..."
-        (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/wavemap-linux-amd64" ./cmd/wavemap)
-        (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/wavemap-linux-arm64" ./cmd/wavemap)
+        build_go_to_path "$DIST_DIR/wavemap-linux-amd64" linux amd64
+        build_go_to_path "$DIST_DIR/wavemap-linux-arm64" linux arm64
         echo "Built Go Linux fallback binaries: $DIST_DIR/wavemap-linux-amd64 and $DIST_DIR/wavemap-linux-arm64"
       fi
     fi
   elif [[ "$HAS_GO" -eq 1 ]]; then
-    (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/wavemap-linux-amd64" ./cmd/wavemap)
-    (cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/wavemap-linux-arm64" ./cmd/wavemap)
+    build_go_to_path "$DIST_DIR/wavemap-linux-amd64" linux amd64
+    build_go_to_path "$DIST_DIR/wavemap-linux-arm64" linux arm64
     echo "Built Go Linux binaries: $DIST_DIR/wavemap-linux-amd64 and $DIST_DIR/wavemap-linux-arm64"
   fi
   exit 0

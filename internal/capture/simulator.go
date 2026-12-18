@@ -324,7 +324,12 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 	// Wi-Fi 5 (802.11ac) is strictly 5 GHz-only; pair 2.4 GHz channels with Wi-Fi 4 / Wi-Fi 3.
 	gens := []string{"Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 4", "Wi-Fi 4", "Wi-Fi 3"}
 
-	samples := make([]model.SignalSample, 0, len(aps)*len(sensors))
+	prealloc := len(aps) * len(sensors)
+	if prealloc > maxSamplesPerFrame {
+		prealloc = maxSamplesPerFrame
+	}
+	samples := make([]model.SignalSample, 0, prealloc)
+simOuter:
 	for ai, ap := range aps {
 		bssid := ap.BSSID
 		if bssid == "" {
@@ -342,6 +347,9 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 		gen := gens[ai%len(gens)]
 
 		for si, sensor := range sensors {
+			if len(samples) >= maxSamplesPerFrame {
+				break simOuter
+			}
 			nodeID := sensor.NodeID
 			if nodeID == "" {
 				nodeID = sensor.ID

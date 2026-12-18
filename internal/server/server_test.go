@@ -289,12 +289,12 @@ func TestServerSecurityHardening(t *testing.T) {
 		}
 	}
 
-	// Worker CSP stays strict in edge mode and scopes dynamically in browser_llm mode while / stays strict.
+	// Worker script is blocked (403) with strict CSP in edge mode and served with scoped CSP in browser_llm mode while / stays strict.
 	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/llm-worker.js", nil)
 	rr = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || strings.Contains(rr.Header().Get("Content-Security-Policy"), "huggingface") {
-		t.Fatalf("expected strict worker CSP in edge mode, got %d %q", rr.Code, rr.Header().Get("Content-Security-Policy"))
+	if rr.Code != http.StatusForbidden || strings.Contains(rr.Header().Get("Content-Security-Policy"), "huggingface") {
+		t.Fatalf("expected 403 and strict CSP for /llm-worker.js in edge mode, got %d %q", rr.Code, rr.Header().Get("Content-Security-Policy"))
 	}
 
 	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/config", strings.NewReader(`{"mode":"browser_llm"}`))
@@ -423,5 +423,120 @@ func TestServerSecurityHardening(t *testing.T) {
 				t.Fatalf("llm refine failed: %d %s", rr.Code, rr.Body.String())
 			}
 		}
+	}
+}
+
+func TestServerPass6SecurityRegressions(t *testing.T) {
+	srv, err := New(Config{
+		ListenAddr:  "127.0.0.1:8080",
+		DataDir:     t.TempDir(),
+		InitialMode: model.SourceSimulator,
+		BroadcastHz: 10,
+	})
+	if err != nil {
+		t.Fatalf("New server failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv.StartBackground(ctx)
+
+	// 1. Cross-site GET /api/health and HEAD /api/state must be blocked with 403.
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/api/health"},
+		{"HEAD", "/api/state"},
+		{"HEAD", "/api/health"},
+	} {
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:8080"+tc.path, nil)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-site %s %s, got %d", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	// 2. Empty Sec-Fetch-Site fails closed; bracketed non-IPv6 Host rejected.
+	req := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/state", nil)
+	req.Header.Set("Sec-Fetch-Site", "")
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for empty Sec-Fetch-Site, got %d", rr.Code)
+	}
+
+	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/api/state", nil)
+	req.Host = "[127.0.0.1]:8080"
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for bracketed non-IPv6 Host, got %d", rr.Code)
+	}
+
+	// 3. Mode gates (409 Conflict), self-port SSRF loop block (400), shared single-flight (429).
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/refined", strings.NewReader(`{"source":"browser_llm","walls":[]}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for /api/walls/refined in edge mode, got %d", rr.Code)
+	}
+
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/llm/test", strings.NewReader(`{"local_endpoint":"http://127.0.0.1:8080"}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for LLM probe targeting WaveMap own port, got %d", rr.Code)
+	}
+
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/llm/test", strings.NewReader(`{"local_endpoint":"http://127.0.0.1:1234"}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for /api/walls/llm/test in edge mode, got %d", rr.Code)
+	}
+
+	srv.llmRefineInflight.Store(true)
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/llm/test", strings.NewReader(`{"local_endpoint":"http://127.0.0.1:1234"}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	srv.llmRefineInflight.Store(false)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for concurrent llm/test, got %d", rr.Code)
+	}
+
+	// 4. Ephemeral loopback listen address detection (:0) and explicit LAN IP Host enforcement.
+	if !IsLoopbackListenAddr("127.0.0.1:0") || !IsLoopbackListenAddr("[::1]:0") || !IsLoopbackListenAddr("localhost:0") {
+		t.Fatalf("IsLoopbackListenAddr must accept ephemeral :0 loopback addresses")
+	}
+	lanSrv, err := New(Config{
+		ListenAddr:  "192.168.1.50:8080",
+		DataDir:     t.TempDir(),
+		InitialMode: model.SourceSimulator,
+		BroadcastHz: 10,
+	})
+	if err != nil {
+		t.Fatalf("explicit LAN server failed: %v", err)
+	}
+	req = httptest.NewRequest("GET", "http://192.168.1.50:8080/api/health", nil)
+	rr = httptest.NewRecorder()
+	lanSrv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on explicit LAN listener for matching IP Host, got %d", rr.Code)
+	}
+	req = httptest.NewRequest("GET", "http://attacker.example:8080/api/health", nil)
+	rr = httptest.NewRecorder()
+	lanSrv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on explicit LAN listener for foreign Host, got %d", rr.Code)
+	}
+
+	// 5. parseProposedWallsBytes must drop entries missing explicit coordinates (no silent 0.0 default)
+	// and stripThinkBlocks must scale linearly on repeated tags.
+	walls, parseErr := parseProposedWallsBytes([]byte(`{"walls":[{"x1":1.0,"y1":1.0,"x2":5.0},{"x1":1.0,"y1":1.0,"x2":5.0,"y2":1.0}]}`))
+	if parseErr != nil || len(walls) != 1 {
+		t.Fatalf("expected exactly 1 wall with all 4 coordinates, got err=%v len=%d", parseErr, len(walls))
+	}
+	repeated := strings.Repeat("<think>x</think>", 10000) + `{"walls":[]}`
+	if got := stripThinkBlocks(repeated); got != `{"walls":[]}` {
+		t.Fatalf("stripThinkBlocks mismatch: %q", got)
 	}
 }

@@ -35,7 +35,11 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
         return None;
     }
     let parse_num = |lo: usize, hi: usize| -> Option<i64> {
-        std::str::from_utf8(b.get(lo..hi)?).ok()?.parse::<i64>().ok()
+        let slice = b.get(lo..hi)?;
+        if !slice.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<i64>().ok()
     };
     let year = parse_num(0, 4)?;
     let month = parse_num(5, 7)?;
@@ -43,7 +47,13 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let hour = parse_num(11, 13)?;
     let min = parse_num(14, 16)?;
     let sec = parse_num(17, 19)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
         return None;
     }
     let mut pos = 19;
@@ -75,6 +85,9 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
             } else {
                 parse_num(pos + 3, pos + 5)?
             };
+            if tzh > 23 || tzm > 59 {
+                return None;
+            }
             let mag = tzh * 3600 + tzm * 60;
             if sign == b'+' { mag } else { -mag }
         }
@@ -169,8 +182,14 @@ impl SignalSample {
     }
 
     pub fn from_json(j: &Json) -> Option<Self> {
-        let bssid = j.get_str("bssid")?.to_lowercase();
+        let bssid = crate::capture::sanitize_untrusted_text(j.get_str("bssid")?, 64).to_lowercase();
+        if bssid.is_empty() {
+            return None;
+        }
         let rssi = j.get_f64("rssi")?;
+        if !rssi.is_finite() || rssi < -120.0 || rssi >= 0.0 {
+            return None;
+        }
         let csi = j
             .get("csi")
             .and_then(|v| v.as_arr())
@@ -178,21 +197,46 @@ impl SignalSample {
                 arr.iter()
                     .take(512)
                     .filter_map(|x| x.as_f64())
-                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1_000_000.0)
                     .collect()
             })
             .unwrap_or_default();
+        let raw_ch = j.get_i64("channel").unwrap_or(0);
+        let channel = if (0..=300).contains(&raw_ch) {
+            raw_ch as i32
+        } else {
+            0
+        };
+        let raw_freq = j.get_i64("freq_mhz").unwrap_or(0);
+        let freq_mhz = if (0..=10_000).contains(&raw_freq) {
+            raw_freq as i32
+        } else {
+            0
+        };
+        let mut noise = j.get_f64("noise").unwrap_or(-95.0);
+        if !noise.is_finite() || noise == 0.0 || noise < -120.0 || noise > -10.0 {
+            noise = -95.0;
+        }
+        let mut link_quality = j.get_f64("link_quality").unwrap_or(0.0);
+        if !link_quality.is_finite() {
+            link_quality = 0.0;
+        } else {
+            link_quality = link_quality.clamp(0.0, 1.0);
+        }
         Some(Self {
             bssid,
-            ssid: j.get_str("ssid").unwrap_or("").to_string(),
-            channel: j.get_i64("channel").unwrap_or(0) as i32,
-            freq_mhz: j.get_i64("freq_mhz").unwrap_or(0) as i32,
-            wifi_gen: j.get_str("wifi_gen").unwrap_or("").to_string(),
+            ssid: crate::capture::sanitize_untrusted_text(j.get_str("ssid").unwrap_or(""), 64),
+            channel,
+            freq_mhz,
+            wifi_gen: crate::capture::normalize_wifi_gen(j.get_str("wifi_gen").unwrap_or("")),
             rssi,
-            noise: j.get_f64("noise").unwrap_or(-95.0),
-            link_quality: j.get_f64("link_quality").unwrap_or(0.0),
+            noise,
+            link_quality,
             csi,
-            source_node: j.get_str("source_node").unwrap_or("").to_string(),
+            source_node: crate::capture::sanitize_untrusted_text(
+                j.get_str("source_node").unwrap_or(""),
+                64,
+            ),
         })
     }
 }
@@ -224,20 +268,33 @@ impl SignalFrame {
             .get("samples")?
             .as_arr()?
             .iter()
+            .take(256)
             .filter_map(SignalSample::from_json)
             .collect();
         let mode = j
             .get_str("source_mode")
             .and_then(SourceMode::from_str)
             .unwrap_or(SourceMode::UdpCsi);
-        let ts_ms = j
+        let now = now_ms();
+        let mut ts_ms = j
             .get_i64("timestamp_ms")
             .or_else(|| j.get_str("timestamp").and_then(parse_rfc3339_ms))
-            .unwrap_or_else(now_ms);
+            .unwrap_or(now);
+        if ts_ms <= 0 || ts_ms > now.saturating_add(60_000) {
+            ts_ms = now;
+        }
+        let iface = crate::capture::sanitize_untrusted_text(
+            j.get_str("interface").unwrap_or("replay"),
+            32,
+        );
         Some(Self {
             timestamp_ms: ts_ms,
             source_mode: mode,
-            interface: j.get_str("interface").unwrap_or("replay").to_string(),
+            interface: if iface.is_empty() {
+                "replay".to_string()
+            } else {
+                iface
+            },
             samples,
         })
     }
@@ -481,7 +538,7 @@ impl WallInferenceConfig {
             .to_string();
         let auto_refine_sec = match j.get_i64("auto_refine_sec").unwrap_or(0) {
             v if v <= 0 => 0,
-            v => (v as i32).clamp(15, 300),
+            v => v.clamp(15, 300) as i32,
         };
         Self {
             mode,
@@ -596,7 +653,7 @@ impl CalibrationConfig {
             trail_retention_min: j
                 .get_i64("trail_retention_min")
                 .filter(|&v| v >= 1)
-                .map(|v| (v as i32).clamp(1, 60))
+                .map(|v| v.clamp(1, 60) as i32)
                 .unwrap_or(d.trail_retention_min),
             wall_inference,
         }

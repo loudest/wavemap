@@ -14,23 +14,48 @@ const MAX_SCAN_SAMPLES: usize = 512;
 const MAX_MLO_LINKS: usize = 16;
 const MAX_PROC_IFACES: usize = 64;
 const MAX_CSI_SUBCARRIERS: usize = 512;
+const MAX_CSI_AMPLITUDE: f64 = 1_000_000.0;
 const MAX_UDP_PACKET_BYTES: usize = 65_535;
 const MAX_UDP_PACKETS_PER_SEC: u64 = 500;
 const MAX_CMD_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Runs an external command with a wall-clock timeout and bounded stdout/stderr capture.
-/// Kills and reaps the child process if it exceeds `timeout`.
+#[cfg(unix)]
+unsafe extern "C" {
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Runs an external command with a sanitized environment, isolated process group,
+/// wall-clock timeout, and bounded stdout/stderr capture.
+/// Kills the entire child process group and reaps the child if it exceeds `timeout`.
 pub fn run_command_with_timeout(
     prog: &str,
     args: &[&str],
     timeout: Duration,
 ) -> std::io::Result<Output> {
-    let mut child = Command::new(prog)
-        .args(args)
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/sbin:/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    let child_pid = child.id();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -50,10 +75,24 @@ pub fn run_command_with_timeout(
         buf
     });
 
+    let kill_child_group = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            const SIGKILL: i32 = 9;
+            if child_pid > 0 && child_pid <= i32::MAX as u32 {
+                unsafe {
+                    kill(-(child_pid as i32), SIGKILL);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait()? {
-            Some(status) => {
+        match child.try_wait() {
+            Ok(Some(status)) => {
                 let stdout = out_handle.join().unwrap_or_default();
                 let stderr = err_handle.join().unwrap_or_default();
                 return Ok(Output {
@@ -62,10 +101,11 @@ pub fn run_command_with_timeout(
                     stderr,
                 });
             }
-            None => {
+            Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_group(&mut child);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!("{prog} timed out after {}ms", timeout.as_millis()),
@@ -73,6 +113,12 @@ pub fn run_command_with_timeout(
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(rem.min(Duration::from_millis(15)));
+            }
+            Err(e) => {
+                kill_child_group(&mut child);
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(e);
             }
         }
     }
@@ -136,8 +182,8 @@ pub fn is_valid_udp_addr(addr: &str) -> bool {
 }
 
 /// Checks that a candidate binary is an absolute path to a regular, executable file
-/// inside a non-group/world-writable directory and is not group- or world-writable itself
-/// (prevents privileged PATH/symlink/binary hijacking).
+/// whose ancestor directories (both original and canonical) are trusted and non-writable
+/// by group/others, and is not group- or world-writable itself.
 pub fn is_trusted_executable_path(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
@@ -151,13 +197,33 @@ pub fn is_trusted_executable_path(path: &Path) -> bool {
         let my_uid = unsafe { geteuid() };
         let allowed_uid = |uid: u32| uid == 0 || uid == my_uid;
 
-        if let Some(orig_parent) = path.parent() {
-            let Ok(opmeta) = fs::metadata(orig_parent) else {
-                return false;
-            };
-            if (opmeta.permissions().mode() & 0o022) != 0 || !allowed_uid(opmeta.uid()) {
-                return false;
+        let check_ancestors = |target: &Path| -> bool {
+            let mut cur = target.parent();
+            let mut depth = 0usize;
+            while let Some(dir) = cur {
+                let Ok(dmeta) = fs::metadata(dir) else {
+                    return false;
+                };
+                if !dmeta.is_dir() || !allowed_uid(dmeta.uid()) {
+                    return false;
+                }
+                let dmode = dmeta.permissions().mode();
+                let sticky = (dmode & 0o1000) != 0;
+                if (dmode & 0o022) != 0 && (depth == 0 || !sticky) {
+                    return false;
+                }
+                depth += 1;
+                let next = dir.parent();
+                if next == Some(dir) {
+                    break;
+                }
+                cur = next;
             }
+            depth > 0
+        };
+
+        if !check_ancestors(path) {
+            return false;
         }
         let Ok(canon) = fs::canonicalize(path) else {
             return false;
@@ -172,15 +238,7 @@ pub fn is_trusted_executable_path(path: &Path) -> bool {
         if (mode & 0o111) == 0 || (mode & 0o022) != 0 || !allowed_uid(meta.uid()) {
             return false;
         }
-        if let Some(parent) = canon.parent() {
-            let Ok(pmeta) = fs::metadata(parent) else {
-                return false;
-            };
-            if (pmeta.permissions().mode() & 0o022) != 0 || !allowed_uid(pmeta.uid()) {
-                return false;
-            }
-        }
-        return true;
+        check_ancestors(&canon)
     }
     #[cfg(not(unix))]
     {
@@ -195,12 +253,19 @@ pub fn is_trusted_executable_path(path: &Path) -> bool {
 }
 
 /// Resolves the first trusted system binary from a fixed list of absolute paths
-/// instead of consulting an untrusted `$PATH` while holding Linux capabilities.
-pub fn resolve_trusted_binary<'a>(candidates: &[&'a str]) -> Option<&'a str> {
-    candidates
-        .iter()
-        .copied()
-        .find(|cand| is_trusted_executable_path(Path::new(cand)))
+/// and returns its canonical path so callers execute the exact verified target.
+pub fn resolve_trusted_binary(candidates: &[&str]) -> Option<String> {
+    for &cand in candidates {
+        let p = Path::new(cand);
+        if is_trusted_executable_path(p) {
+            if let Ok(canon) = fs::canonicalize(p) {
+                if let Some(s) = canon.to_str() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 const TRUSTED_IW_PATHS: &[&str] = &["/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", "/bin/iw"];
@@ -961,11 +1026,15 @@ pub fn parse_nmcli(raw: &str, source_node: &str) -> Vec<SignalSample> {
             break;
         }
         let line = line.trim();
-        if line.len() < 18 {
+        let bytes = line.as_bytes();
+        if bytes.len() < 18 || bytes[17] != b':' {
             continue;
         }
-        let bssid = line[..17].to_lowercase();
-        if !is_mac_address(&bssid) || line.as_bytes().get(17) != Some(&b':') {
+        let Ok(raw_mac) = std::str::from_utf8(&bytes[..17]) else {
+            continue;
+        };
+        let bssid = raw_mac.to_ascii_lowercase();
+        if !is_mac_address(&bssid) {
             continue;
         }
         let rest: Vec<&str> = line[18..].split(':').collect();
@@ -1200,7 +1269,8 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
                 if sm.channel == 0 && sm.freq_mhz > 0 {
                     sm.channel = freq_mhz_to_channel(sm.freq_mhz);
                 }
-                sm.csi.retain(|v| v.is_finite());
+                sm.csi
+                    .retain(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_CSI_AMPLITUDE);
                 if sm.csi.len() > MAX_CSI_SUBCARRIERS {
                     sm.csi.truncate(MAX_CSI_SUBCARRIERS);
                 }
@@ -1249,7 +1319,7 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
                 arr.iter()
                     .take(MAX_CSI_SUBCARRIERS)
                     .filter_map(|x| x.as_f64())
-                    .filter(|v| v.is_finite())
+                    .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_CSI_AMPLITUDE)
                     .collect()
             })
             .unwrap_or_default();
@@ -1371,7 +1441,7 @@ pub fn run_linux_iw_loop(
     }
 
     // Seed immediately with a fast cached dump so APs appear right away.
-    let initial_seed = seed_cached_linux_scan(&iface, iw_bin, nmcli_bin);
+    let initial_seed = seed_cached_linux_scan(&iface, iw_bin.as_deref(), nmcli_bin.as_deref());
     let scan_state = Arc::new(Mutex::new(BgScanState {
         seq: if initial_seed.is_empty() { 0 } else { 1 },
         samples: initial_seed,
@@ -1382,10 +1452,17 @@ pub fn run_linux_iw_loop(
     let bg_stop = stop.clone();
     let bg_state = scan_state.clone();
     let bg_iface = iface.clone();
+    let bg_iw_bin = iw_bin.clone();
+    let bg_nmcli_bin = nmcli_bin.clone();
     thread::spawn(move || {
-        let mut iw_active_permitted = iw_bin.is_some();
+        let mut iw_active_permitted = bg_iw_bin.is_some();
         while !bg_stop.load(Ordering::Relaxed) {
-            let res = active_linux_scan(&bg_iface, iw_bin, nmcli_bin, &mut iw_active_permitted);
+            let res = active_linux_scan(
+                &bg_iface,
+                bg_iw_bin.as_deref(),
+                bg_nmcli_bin.as_deref(),
+                &mut iw_active_permitted,
+            );
             if let Ok(mut st) = bg_state.lock() {
                 match res {
                     Ok(samples) if !samples.is_empty() => {
@@ -1437,7 +1514,7 @@ pub fn run_linux_iw_loop(
         let mut frame_samples = fresh_scan.unwrap_or_default();
         let mut has_live_link = false;
 
-        if let Some(iw_path) = iw_bin {
+        if let Some(iw_path) = iw_bin.as_deref() {
             if let Ok(mut link_samples) = poll_iw_link_samples(iw_path, &iface) {
                 has_live_link = !link_samples.is_empty();
                 let mut connected_ssid = String::new();
@@ -1563,7 +1640,7 @@ fn active_linux_scan(
         if let Ok(nm_samples) = scan_with_nmcli(nmcli_path, iface, true) {
             // NetworkManager rescan refreshes the kernel BSS cache; prefer `iw scan dump`
             // for consistent true hardware dBm, filling any missing SSIDs from nmcli.
-            if let Some(iw_path) = iw_bin {
+            if let Some(iw_path) = iw_bin.as_deref() {
                 if let Ok(mut iw_samples) = scan_iw_dump(iw_path, iface) {
                     if !iw_samples.is_empty() {
                         let nm_ssids: std::collections::HashMap<String, String> = nm_samples
@@ -2128,8 +2205,8 @@ impl SimulatorController {
         let phase = inner.phase;
         let walkers_snap = inner.walkers.clone();
 
-        let mut samples = Vec::with_capacity(aps.len() * sensors.len());
-        for (ai, ap) in aps.iter().enumerate() {
+        let mut samples = Vec::with_capacity((aps.len() * sensors.len()).min(MAX_SAMPLES_PER_FRAME));
+        'sim_outer: for (ai, ap) in aps.iter().enumerate() {
             let bssid = if ap.bssid.is_empty() {
                 format!("aa:bb:cc:11:22:{:02x}", ai + 1)
             } else {
@@ -2147,6 +2224,9 @@ impl SimulatorController {
             let wifi_gen = gens[ai % gens.len()];
 
             for (si, sensor) in sensors.iter().enumerate() {
+                if samples.len() >= MAX_SAMPLES_PER_FRAME {
+                    break 'sim_outer;
+                }
                 let node_id = if sensor.node_id.is_empty() {
                     sensor.id.clone()
                 } else {
@@ -2536,8 +2616,21 @@ mod tests {
 
         let good_str = good.to_string_lossy().to_string();
         let bad_str = bad_ww.to_string_lossy().to_string();
+        let expected_canon = fs::canonicalize(&good)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let picked = resolve_trusted_binary(&[bad_str.as_str(), good_str.as_str()]);
-        assert_eq!(picked, Some(good_str.as_str()));
+        assert_eq!(picked, Some(expected_canon));
+
+        // Non-sticky world-writable grandparent must also be rejected.
+        let nested_parent = ww_dir.join("safe-child");
+        fs::create_dir_all(&nested_parent).unwrap();
+        fs::set_permissions(&nested_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_grandparent_bin = nested_parent.join("tool");
+        fs::write(&bad_grandparent_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bad_grandparent_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_trusted_executable_path(&bad_grandparent_bin));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2614,5 +2707,9 @@ mod tests {
         assert_eq!(normalize_wifi_gen("Wi-Fi 8"), "Wi-Fi 8");
         assert_eq!(normalize_wifi_gen("Wi-Fi 99"), "");
         assert_eq!(normalize_wifi_gen("<script>alert(1)</script>"), "");
+
+        // Adversarial non-ASCII UTF-8 lines in nmcli output must never panic on byte-index slicing.
+        let non_ascii_nmcli = format!("{}:EvilSSID:6:2437:80\n", "\u{00e9}".repeat(10));
+        assert!(parse_nmcli(&non_ascii_nmcli, "local").is_empty());
     }
 }

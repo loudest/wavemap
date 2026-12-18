@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -1062,5 +1063,100 @@ func TestWallInferenceModesAndLLMGuardrails(t *testing.T) {
 	ctx, sysP, usrP := m.BuildWallLLMContext()
 	if ctx["walk_samples"] == nil || !strings.Contains(sysP, "ONLY valid JSON") || !strings.Contains(usrP, "Legend: W=walked floor") {
 		t.Fatalf("unexpected LLM context output")
+	}
+}
+
+func TestEngineSecurityMacOUICSIOverflowAndLocalEvictionProtection(t *testing.T) {
+	evilBSSID := "aa:bb:x\u00e9xxxxxxxx"
+	if len(evilBSSID) != 17 {
+		t.Fatalf("expected 17-byte UTF-8 test vector, got %d", len(evilBSSID))
+	}
+	if got := goMacOUI(evilBSSID); got != "" {
+		t.Fatalf("goMacOUI must reject non-ASCII MAC, got %q", got)
+	}
+	if got := goMacOUI("AA:BB:CC:11:22:33"); got != "aa:bb:cc" {
+		t.Fatalf("goMacOUI expected aa:bb:cc, got %q", got)
+	}
+
+	m := NewMapper(sampleFloorplan())
+	t0 := time.Now()
+	m.ProcessFrame(model.SignalFrame{
+		Timestamp:  t0,
+		SourceMode: model.SourceMacOSWifi,
+		Interface:  "en0",
+		Samples: []model.SignalSample{{
+			SourceNode:  "local",
+			BSSID:       "aa:bb:cc:11:22:01",
+			SSID:        "TrustedRouter (connected)",
+			Channel:     36,
+			FreqMHz:     5180,
+			WiFiGen:     "Wi-Fi 6",
+			RSSI:        -46,
+			Noise:       -95,
+			LinkQuality: 0.9,
+		}},
+	})
+
+	m.ProcessFrame(model.SignalFrame{
+		Timestamp:  t0.Add(100 * time.Millisecond),
+		SourceMode: model.SourceUDPCSI,
+		Interface:  "udp",
+		Samples: []model.SignalSample{{
+			SourceNode:  "ext-attacker",
+			BSSID:       evilBSSID,
+			SSID:        "Evil",
+			Channel:     6,
+			FreqMHz:     2437,
+			WiFiGen:     "Wi-Fi 99",
+			RSSI:        -52,
+			Noise:       -95,
+			LinkQuality: 0.8,
+			CSI:         []float64{1e200, 1e308, 25.0},
+		}},
+	})
+
+	snap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if math.IsNaN(snap.MotionIndex) || math.IsInf(snap.MotionIndex, 0) {
+		t.Fatalf("motion_index must stay finite after extreme CSI, got %v", snap.MotionIndex)
+	}
+	for _, s := range snap.Signals {
+		if math.IsNaN(s.MotionScore) || math.IsInf(s.MotionScore, 0) {
+			t.Fatalf("signal motion_score must stay finite, got %+v", s)
+		}
+	}
+
+	// Flood 600 untrusted external BSSIDs; trusted local AP must not be evicted.
+	for batch := 0; batch < 3; batch++ {
+		flood := make([]model.SignalSample, 0, 200)
+		for i := 0; i < 200; i++ {
+			id := batch*200 + i
+			flood = append(flood, model.SignalSample{
+				SourceNode:  "ext-flood",
+				BSSID:       fmt.Sprintf("de:ad:%02x:%02x:%02x:01", (id>>16)&0xff, (id>>8)&0xff, id&0xff),
+				SSID:        "FloodAP",
+				Channel:     6,
+				FreqMHz:     2437,
+				RSSI:        -60,
+				Noise:       -95,
+				LinkQuality: 0.6,
+			})
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(200+batch*50) * time.Millisecond),
+			SourceMode: model.SourceUDPCSI,
+			Interface:  "udp",
+			Samples:    flood,
+		})
+	}
+	afterFlood := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	foundLocal := false
+	for _, s := range afterFlood.Signals {
+		if s.SourceNode == "local" && s.BSSID == "aa:bb:cc:11:22:01" {
+			foundLocal = true
+			break
+		}
+	}
+	if !foundLocal {
+		t.Fatalf("trusted local Wi-Fi AP must be protected from external UDP/HTTP flood eviction")
 	}
 }

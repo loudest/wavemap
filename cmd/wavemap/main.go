@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -51,8 +52,18 @@ func main() {
 		}
 	}
 
+	listen := strings.TrimSpace(*listenAddr)
+	if listen == "" {
+		listen = "127.0.0.1:8080"
+	}
+
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		log.Fatalf("failed to bind %s: %v", listen, err)
+	}
+
 	srv, err := server.New(server.Config{
-		ListenAddr:  *listenAddr,
+		ListenAddr:  listen,
 		DataDir:     *dataDir,
 		InitialMode: mode,
 		Interface:   *iface,
@@ -60,8 +71,10 @@ func main() {
 		BroadcastHz: broadcastHz,
 	})
 	if err != nil {
+		_ = ln.Close()
 		log.Fatalf("failed to initialize WaveMap server: %v", err)
 	}
+	srv.SetBoundAddr(ln.Addr())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -69,7 +82,7 @@ func main() {
 	srv.StartBackground(ctx)
 
 	httpServer := &http.Server{
-		Addr:              *listenAddr,
+		Addr:              listen,
 		Handler:           srv.Handler(),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
@@ -77,8 +90,9 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 	}
 
-	if !server.IsLoopbackListenAddr(*listenAddr) {
-		log.Printf("SECURITY WARNING: binding unauthenticated HTTP API to %s; prefer 127.0.0.1:8080 or protect with a firewall/reverse proxy.", *listenAddr)
+	boundStr := ln.Addr().String()
+	if !server.IsLoopbackListenAddr(boundStr) {
+		log.Printf("SECURITY WARNING: binding unauthenticated HTTP API to %s; prefer 127.0.0.1:8080 or protect with a firewall/reverse proxy.", boundStr)
 	}
 	if mode == model.SourceUDPCSI && !server.IsLoopbackListenAddr(*udpAddr) {
 		log.Printf("SECURITY WARNING: binding unauthenticated UDP CSI ingest to non-loopback address %s; restrict with a firewall or bind to 127.0.0.1:5500.", *udpAddr)
@@ -91,15 +105,65 @@ func main() {
 		_ = httpServer.Shutdown(shutdownCtx)
 	}()
 
-	displayURL := "http://" + *listenAddr
-	if len(*listenAddr) > 0 && (*listenAddr)[0] == ':' {
-		displayURL = "http://localhost" + *listenAddr
-	}
+	displayURL := "http://" + boundStr
 	log.Printf("WaveMap Wi-Fi Room Mapper & Movement Tracker starting on %s (mode=%s, os=%s/%s)",
 		displayURL, mode, runtime.GOOS, runtime.GOARCH)
-	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	limitedLn := newLimitListener(ln, 128)
+	if err := httpServer.Serve(limitedLn); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("HTTP server error: %v", err)
 	}
+}
+
+type limitListener struct {
+	net.Listener
+	sem       chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newLimitListener(l net.Listener, maxConns int) net.Listener {
+	return &limitListener{
+		Listener: l,
+		sem:      make(chan struct{}, maxConns),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	case l.sem <- struct{}{}:
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitListenerConn{Conn: c, sem: l.sem}, nil
+}
+
+func (l *limitListener) Close() error {
+	var err error
+	l.closeOnce.Do(func() {
+		close(l.done)
+		err = l.Listener.Close()
+	})
+	return err
+}
+
+type limitListenerConn struct {
+	net.Conn
+	sem       chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *limitListenerConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		<-c.sem
+	})
+	return err
 }
 
 func resolveMode(flagVal string) model.SourceMode {

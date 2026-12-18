@@ -85,8 +85,8 @@ function parseWallsFromLLMText(raw) {
             y1,
             x2,
             y2,
-            kind: typeof w.kind === "string" ? w.kind : "partition",
-            material: typeof w.material === "string" ? w.material : "drywall",
+            kind: typeof w.kind === "string" ? w.kind.slice(0, 32) : "partition",
+            material: typeof w.material === "string" ? w.material.slice(0, 32) : "drywall",
             confidence: Number.isFinite(conf) ? conf : 0.78,
           };
         })

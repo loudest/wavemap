@@ -201,6 +201,11 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\x08' => out.push_str("\\b"),
             '\x0c' => out.push_str("\\f"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -521,5 +526,15 @@ mod tests {
         assert!(parse("\"hello\x00world\"").is_err(), "unescaped NUL must be rejected");
         assert!(parse("\"\\u+041\"").is_err(), "signed unicode escape must be rejected");
         assert_eq!(parse("\"\\u0041\"").unwrap(), Json::Str("A".into()));
+
+        // HTML-safe and JS line-separator escaping on serialization.
+        let encoded = Json::Str("</script><img&a\u{2028}b\u{2029}c>".into()).to_json_string();
+        assert!(!encoded.contains('<') && !encoded.contains('>') && !encoded.contains('&'));
+        assert!(encoded.contains("\\u003c") && encoded.contains("\\u003e") && encoded.contains("\\u0026"));
+        assert!(encoded.contains("\\u2028") && encoded.contains("\\u2029"));
+        assert_eq!(
+            parse(&encoded).unwrap(),
+            Json::Str("</script><img&a\u{2028}b\u{2029}c>".into())
+        );
     }
 }

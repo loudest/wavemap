@@ -26,6 +26,7 @@ type loopbackEndpoint struct {
 	DisplayBase string
 	HostHeader  string
 	ConnectAddr string
+	Port        int
 }
 
 // parseLoopbackEndpoint strictly validates a loopback-only OpenAI-compatible HTTP endpoint.
@@ -86,6 +87,7 @@ func parseLoopbackEndpoint(raw string) (loopbackEndpoint, error) {
 		DisplayBase: fmt.Sprintf("http://%s:%d", hostDisplay, port),
 		HostHeader:  fmt.Sprintf("%s:%d", hostDisplay, port),
 		ConnectAddr: connectAddr,
+		Port:        port,
 	}, nil
 }
 
@@ -95,7 +97,9 @@ func newLoopbackHTTPClient(ep loopbackEndpoint, timeout time.Duration) *http.Cli
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "tcp", ep.ConnectAddr)
 		},
-		DisableKeepAlives: true,
+		DisableKeepAlives:      true,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16 * 1024,
 	}
 	return &http.Client{
 		Transport: transport,
@@ -106,18 +110,19 @@ func newLoopbackHTTPClient(ep loopbackEndpoint, timeout time.Duration) *http.Cli
 	}
 }
 
-func probeLocalLLMModels(endpointURL string) (string, []string, error) {
+func probeLocalLLMModels(ctx context.Context, endpointURL string) (string, []string, error) {
 	ep, err := parseLoopbackEndpoint(endpointURL)
 	if err != nil {
 		return "", nil, err
 	}
 	client := newLoopbackHTTPClient(ep, 5*time.Second)
-	req, err := http.NewRequest(http.MethodGet, ep.DisplayBase+"/v1/models", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.DisplayBase+"/v1/models", nil)
 	if err != nil {
 		return "", nil, err
 	}
 	req.Host = ep.HostHeader
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -150,7 +155,11 @@ func probeLocalLLMModels(endpointURL string) (string, []string, error) {
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", nil, errors.New("local LLM server returned invalid JSON on /v1/models")
 	}
-	models := make([]string, 0, len(parsed.Data)+len(parsed.Models))
+	capHint := len(parsed.Data) + len(parsed.Models)
+	if capHint > 64 {
+		capHint = 64
+	}
+	models := make([]string, 0, capHint)
 	seen := make(map[string]struct{})
 	for _, d := range parsed.Data {
 		id := sanitizeLLMText(d.ID, 128)
@@ -201,14 +210,14 @@ func sanitizeLLMText(raw string, maxRunes int) string {
 	return strings.TrimSpace(b.String())
 }
 
-func refineWallsViaLocalLLM(endpointURL, requestedModel, systemPrompt, userPrompt string) (string, []model.ProposedWall, string, error) {
+func refineWallsViaLocalLLM(ctx context.Context, endpointURL, requestedModel, systemPrompt, userPrompt string) (string, []model.ProposedWall, string, error) {
 	ep, err := parseLoopbackEndpoint(endpointURL)
 	if err != nil {
 		return "", nil, "", err
 	}
 	modelName := sanitizeLLMText(requestedModel, 128)
 	if modelName == "" {
-		if _, models, probeErr := probeLocalLLMModels(ep.DisplayBase); probeErr == nil && len(models) > 0 {
+		if _, models, probeErr := probeLocalLLMModels(ctx, ep.DisplayBase); probeErr == nil && len(models) > 0 {
 			modelName = models[0]
 		}
 	}
@@ -232,13 +241,14 @@ func refineWallsViaLocalLLM(endpointURL, requestedModel, systemPrompt, userPromp
 	}
 
 	client := newLoopbackHTTPClient(ep, 45*time.Second)
-	req, err := http.NewRequest(http.MethodPost, ep.DisplayBase+"/v1/chat/completions", bytes.NewReader(rawBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.DisplayBase+"/v1/chat/completions", bytes.NewReader(rawBody))
 	if err != nil {
 		return "", nil, "", err
 	}
 	req.Host = ep.HostHeader
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -309,15 +319,24 @@ func extractProposedWallsFromText(raw string) ([]model.ProposedWall, error) {
 }
 
 func parseProposedWallsBytes(data []byte) ([]model.ProposedWall, error) {
+	type rawProposedWall struct {
+		X1         *float64 `json:"x1"`
+		Y1         *float64 `json:"y1"`
+		X2         *float64 `json:"x2"`
+		Y2         *float64 `json:"y2"`
+		Kind       string   `json:"kind"`
+		Material   string   `json:"material"`
+		Confidence float64  `json:"confidence"`
+	}
 	trimmed := bytes.TrimSpace(data)
-	var rawList []model.ProposedWall
+	var rawList []rawProposedWall
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		if err := json.Unmarshal(trimmed, &rawList); err != nil {
 			return nil, err
 		}
 	} else {
 		var wrapper struct {
-			Walls []model.ProposedWall `json:"walls"`
+			Walls []rawProposedWall `json:"walls"`
 		}
 		if err := json.Unmarshal(trimmed, &wrapper); err != nil {
 			return nil, err
@@ -328,27 +347,46 @@ func parseProposedWallsBytes(data []byte) ([]model.ProposedWall, error) {
 		rawList = wrapper.Walls
 	}
 
-	out := make([]model.ProposedWall, 0, len(rawList))
-	for _, w := range rawList {
-		if len(out) >= 64 {
+	capHint := len(rawList)
+	if capHint > 64 {
+		capHint = 64
+	}
+	out := make([]model.ProposedWall, 0, capHint)
+	for i, rw := range rawList {
+		if i >= 256 || len(out) >= 64 {
 			break
 		}
-		if math.IsNaN(w.X1) || math.IsInf(w.X1, 0) ||
-			math.IsNaN(w.Y1) || math.IsInf(w.Y1, 0) ||
-			math.IsNaN(w.X2) || math.IsInf(w.X2, 0) ||
-			math.IsNaN(w.Y2) || math.IsInf(w.Y2, 0) {
+		if rw.X1 == nil || rw.Y1 == nil || rw.X2 == nil || rw.Y2 == nil {
 			continue
 		}
-		if strings.TrimSpace(w.Kind) == "" {
-			w.Kind = "partition"
+		x1, y1, x2, y2 := *rw.X1, *rw.Y1, *rw.X2, *rw.Y2
+		if math.IsNaN(x1) || math.IsInf(x1, 0) ||
+			math.IsNaN(y1) || math.IsInf(y1, 0) ||
+			math.IsNaN(x2) || math.IsInf(x2, 0) ||
+			math.IsNaN(y2) || math.IsInf(y2, 0) {
+			continue
 		}
-		if strings.TrimSpace(w.Material) == "" {
-			w.Material = "drywall"
+		kind := strings.ToLower(strings.TrimSpace(rw.Kind))
+		if kind == "" {
+			kind = "partition"
 		}
-		if w.Confidence <= 0 || math.IsNaN(w.Confidence) || math.IsInf(w.Confidence, 0) {
-			w.Confidence = 0.78
+		mat := strings.ToLower(strings.TrimSpace(rw.Material))
+		if mat == "" {
+			mat = "drywall"
 		}
-		out = append(out, w)
+		conf := rw.Confidence
+		if conf <= 0 || math.IsNaN(conf) || math.IsInf(conf, 0) {
+			conf = 0.78
+		}
+		out = append(out, model.ProposedWall{
+			X1:         x1,
+			Y1:         y1,
+			X2:         x2,
+			Y2:         y2,
+			Kind:       kind,
+			Material:   mat,
+			Confidence: conf,
+		})
 	}
 	return out, nil
 }
@@ -364,21 +402,25 @@ func asciiLowerBytes(s string) string {
 }
 
 func stripThinkBlocks(s string) string {
-	cur := s
+	lower := asciiLowerBytes(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
 	for {
-		lower := asciiLowerBytes(cur)
-		start := strings.Index(lower, "<think>")
-		if start < 0 {
+		relStart := strings.Index(lower[pos:], "<think>")
+		if relStart < 0 {
+			b.WriteString(s[pos:])
 			break
 		}
+		start := pos + relStart
+		b.WriteString(s[pos:start])
 		if relEnd := strings.Index(lower[start:], "</think>"); relEnd >= 0 {
-			cur = cur[:start] + cur[start+relEnd+len("</think>"):]
+			pos = start + relEnd + len("</think>")
 		} else {
-			cur = cur[:start]
 			break
 		}
 	}
-	return cur
+	return b.String()
 }
 
 func extractCodeFence(s string) string {

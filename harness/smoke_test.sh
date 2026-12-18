@@ -238,10 +238,14 @@ try:
 
     expect_status("GET", "/api/state", b"", {"Host": f"attacker.example:{port}"}, 403)
     expect_status("GET", "/api/stream", b"", {"Host": f"attacker.example:{port}"}, 403)
+    expect_status("GET", "/api/health", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
+    expect_status("HEAD", "/api/state", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("GET", "/api/state", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("GET", "/api/stream", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("GET", "/api/walls/config", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("GET", "/api/walls/context", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
+    expect_status("GET", "/api/state", b"", {"Sec-Fetch-Site": ""}, 403)
+    expect_status("GET", "/api/state", b"", {"Host": f"[127.0.0.1]:{port}"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Origin": "https://evil.example"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"linux_iw","interface":"../etc/passwd"}', {"Content-Type": "application/json"}, 400)
@@ -250,6 +254,8 @@ try:
     expect_status("POST", "/api/ingest", ("[" * 120 + "]" * 120).encode("utf-8"), {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", b'{"a":"' + (b"x" * (1024 * 1024 + 1024)) + b'"}', {"Content-Type": "application/json"}, 413)
     expect_status("POST", "/api/ingest", b'{"source_node":"n1","samples":[{"bssid":"aa:bb:cc:11:22:01"}]}', {"Content-Type": "application/json"}, 400)
+    # Non-ASCII 17-byte BSSID (byte 8 mid-UTF-8 char) + extreme CSI amplitude must never crash or produce NaN.
+    expect_status("POST", "/api/ingest", '{"source_node":"n1","bssid":"aa:bb:x\u00e9xxxxxxxx","rssi":-55.0,"csi":[1e300,25.0]}'.encode("utf-8"), {"Content-Type": "application/json"}, 202)
     expect_status("PUT", "/api/floorplan", b'"not-an-object"', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}{"evil":1}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/calibration/baseline", b'{bad json', {"Content-Type": "application/json"}, 400)
@@ -266,12 +272,13 @@ try:
             f"expected HTTP 400 or 501 on duplicate Transfer-Encoding, got {raw_head!r}"
         )
 
-    # 7b. Wall inference mode default, scoped worker CSP, SSRF guard, model allowlist, and guardrails
+    # 7b. Wall inference mode default, worker 403 gating, tightened worker CSP, SSRF + own-port loop guard, mode gates, model allowlist, and guardrails
     wcfg = req_json("GET", "/api/walls/config")
     assert wcfg.get("mode") == "edge", f"expected default wall inference mode=edge, got {wcfg}"
-    with urllib.request.urlopen(base_url + "/llm-worker.js", timeout=5.0) as wresp:
-        whdrs = {k.lower(): v for k, v in wresp.headers.items()}
-        assert "huggingface" not in whdrs.get("content-security-policy", ""), f"edge mode leaked CDN CSP on worker: {whdrs}"
+    expect_status("GET", "/llm-worker.js", b"", {}, 403)
+    expect_status("POST", "/api/walls/refined", b'{"source":"browser_llm","walls":[]}', {"Content-Type": "application/json"}, 409)
+    expect_status("POST", "/api/walls/llm/test", b'{"local_endpoint":"http://127.0.0.1:1234"}', {"Content-Type": "application/json"}, 409)
+    expect_status("POST", "/api/walls/llm/test", f'{{"local_endpoint":"http://127.0.0.1:{port}"}}'.encode("ascii"), {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/walls/config", b'{"mode":"local_llm","local_endpoint":"http://169.254.169.254:80"}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/walls/config", b'{"mode":"local_llm","local_endpoint":"http://127.0.0.1:8080/api/floorplan"}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/walls/config", b'{"mode":"browser_llm","browser_model":"evil-untrusted-model"}', {"Content-Type": "application/json"}, 400)
@@ -283,8 +290,11 @@ try:
         whdrs2 = {k.lower(): v for k, v in wresp2.headers.items()}
         wcsp = whdrs2.get("content-security-policy", "")
         assert "default-src 'none'" in wcsp, f"browser_llm worker CSP must set default-src 'none': {whdrs2}"
-        assert "huggingface.co" in wcsp and "https://hf.co" in wcsp and "data:" in wcsp, f"browser_llm missing scoped worker CSP directives: {whdrs2}"
-        assert "connect-src 'self'" not in wcsp, f"browser_llm worker CSP must not grant connect-src 'self': {whdrs2}"
+        assert "https://cdn.jsdelivr.net/npm/" in wcsp and "huggingface.co" in wcsp and "https://hf.co" in wcsp and "data:" in wcsp, (
+            f"browser_llm missing scoped worker CSP directives: {whdrs2}"
+        )
+        assert "esm.run" not in wcsp and "'self'" not in wcsp, f"browser_llm worker CSP must omit esm.run and 'self': {whdrs2}"
+        assert "frame-ancestors 'none'" in wcsp, f"browser_llm worker CSP must set frame-ancestors 'none': {whdrs2}"
         assert whdrs2.get("x-frame-options", "").upper() == "DENY", f"worker missing X-Frame-Options DENY: {whdrs2}"
         assert "camera=()" in whdrs2.get("permissions-policy", ""), f"worker missing Permissions-Policy: {whdrs2}"
     with urllib.request.urlopen(base_url + "/", timeout=5.0) as main_resp:

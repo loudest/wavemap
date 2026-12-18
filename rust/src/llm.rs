@@ -237,6 +237,36 @@ pub fn refine_walls_via_local_llm(
     Ok((used_model, proposals, content.to_string()))
 }
 
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !data.is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("timed out writing request to local LLM server".into());
+        }
+        let rem = deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        let _ = stream.set_write_timeout(Some(rem));
+        match stream.write(data) {
+            Ok(0) => return Err("local LLM server closed connection while writing request".into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err("timed out writing request to local LLM server".into());
+            }
+            Err(e) => return Err(format!("failed sending request to local LLM server: {e}")),
+        }
+    }
+    Ok(())
+}
+
 fn loopback_http_request(
     ep: &LoopbackEndpoint,
     method: &str,
@@ -247,7 +277,6 @@ fn loopback_http_request(
     let mut stream = TcpStream::connect_timeout(&ep.connect_addr, CONNECT_TIMEOUT)
         .map_err(|e| format!("unable to reach local LLM server at {}: {e}", ep.display_base))?;
     let _ = stream.set_read_timeout(Some(read_timeout));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\n\
@@ -263,13 +292,10 @@ fn loopback_http_request(
     }
     req.push_str("\r\n");
 
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("failed sending request to local LLM server: {e}"))?;
+    let write_deadline = Instant::now() + Duration::from_secs(5);
+    write_all_with_deadline(&mut stream, req.as_bytes(), write_deadline)?;
     if let Some(b) = body {
-        stream
-            .write_all(b)
-            .map_err(|e| format!("failed sending body to local LLM server: {e}"))?;
+        write_all_with_deadline(&mut stream, b, write_deadline)?;
     }
     let _ = stream.flush();
 
@@ -284,7 +310,10 @@ fn loopback_http_request(
         if now >= deadline {
             return Err("local LLM server timed out".into());
         }
-        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
+        let rem = deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -294,6 +323,9 @@ fn loopback_http_request(
                 raw.extend_from_slice(&buf[..n]);
                 if parsed_hdr.is_none() {
                     if let Some(hdr_end) = find_crlf_crlf(&raw) {
+                        if hdr_end > 16 * 1024 {
+                            return Err("local LLM server response headers too large".into());
+                        }
                         let (status, is_chunked, content_len) =
                             parse_llm_response_headers(&raw[..hdr_end])?;
                         parsed_hdr = Some((hdr_end, status, is_chunked, content_len));
@@ -329,6 +361,9 @@ fn loopback_http_request(
             let Some(hdr_end) = find_crlf_crlf(&raw) else {
                 return Err("malformed HTTP response from local LLM server".into());
             };
+            if hdr_end > 16 * 1024 {
+                return Err("local LLM server response headers too large".into());
+            }
             let (status, is_chunked, content_len) = parse_llm_response_headers(&raw[..hdr_end])?;
             (hdr_end, status, is_chunked, content_len)
         }
@@ -381,31 +416,43 @@ fn parse_llm_response_headers(hdr_bytes: &[u8]) -> Result<(u16, bool, Option<usi
     let mut is_chunked = false;
     let mut content_length: Option<usize> = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("transfer-encoding") {
-                if is_chunked || !val.eq_ignore_ascii_case("chunked") {
-                    return Err("unsupported Transfer-Encoding from local LLM server".into());
-                }
-                is_chunked = true;
-            } else if key.eq_ignore_ascii_case("content-length") {
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("invalid Content-Length from local LLM server".into());
-                }
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|_| "invalid Content-Length from local LLM server".to_string())?;
-                if parsed > MAX_LLM_RESPONSE_BYTES {
-                    return Err("local LLM server response body too large".into());
-                }
-                if let Some(prev) = content_length {
-                    if prev != parsed {
-                        return Err("conflicting Content-Length from local LLM server".into());
-                    }
-                }
-                content_length = Some(parsed);
+        let Some((key, v)) = line.split_once(':') else {
+            return Err("malformed response header from local LLM server".into());
+        };
+        if key.is_empty()
+            || !key.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                            | b'^' | b'_' | b'`' | b'|' | b'~'
+                    )
+            })
+        {
+            return Err("invalid response header name from local LLM server".into());
+        }
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            if is_chunked || !val.eq_ignore_ascii_case("chunked") {
+                return Err("unsupported Transfer-Encoding from local LLM server".into());
             }
+            is_chunked = true;
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid Content-Length from local LLM server".into());
+            }
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| "invalid Content-Length from local LLM server".to_string())?;
+            if parsed > MAX_LLM_RESPONSE_BYTES {
+                return Err("local LLM server response body too large".into());
+            }
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err("conflicting Content-Length from local LLM server".into());
+                }
+            }
+            content_length = Some(parsed);
         }
     }
     if is_chunked && content_length.is_some() {
@@ -417,12 +464,17 @@ fn parse_llm_response_headers(hdr_bytes: &[u8]) -> Result<(u16, bool, Option<usi
 fn chunked_stream_complete(input: &[u8]) -> bool {
     let mut pos = 0usize;
     let mut chunks = 0usize;
+    let mut decoded_bytes = 0usize;
     while pos < input.len() {
         let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
             return false;
         };
         let size_line = String::from_utf8_lossy(&input[pos..pos + rel_end]);
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let hex_part = size_line
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c| c == ' ' || c == '\t');
         if hex_part.is_empty()
             || hex_part.len() > 16
             || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
@@ -439,7 +491,8 @@ fn chunked_stream_complete(input: &[u8]) -> bool {
             return rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n");
         }
         chunks += 1;
-        if chunks > MAX_LLM_CHUNKS {
+        decoded_bytes = decoded_bytes.saturating_add(sz);
+        if chunks > MAX_LLM_CHUNKS || sz > MAX_LLM_RESPONSE_BYTES || decoded_bytes > MAX_LLM_RESPONSE_BYTES {
             return true;
         }
         if pos.saturating_add(sz).saturating_add(2) > input.len() {
@@ -464,7 +517,11 @@ fn decode_chunked_body(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String
             return Err("truncated chunk size line from local LLM server".into());
         };
         let size_line = String::from_utf8_lossy(&input[pos..pos + rel_end]);
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let hex_part = size_line
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c| c == ' ' || c == '\t');
         if hex_part.is_empty()
             || hex_part.len() > 16
             || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
@@ -583,21 +640,23 @@ pub fn parse_proposed_walls_json(j: &Json) -> Result<Vec<ProposedWall>, String> 
 }
 
 fn strip_think_blocks(s: &str) -> String {
-    let mut cur = s.to_string();
-    loop {
-        let lower = cur.to_ascii_lowercase();
-        let Some(start) = lower.find("<think>") else {
-            break;
-        };
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while let Some(rel_start) = lower[pos..].find("<think>") {
+        let start = pos + rel_start;
+        out.push_str(&s[pos..start]);
         if let Some(rel_end) = lower[start..].find("</think>") {
-            let end = start + rel_end + "</think>".len();
-            cur.replace_range(start..end, "");
+            pos = start + rel_end + "</think>".len();
         } else {
-            cur.truncate(start);
+            pos = s.len();
             break;
         }
     }
-    cur
+    if pos < s.len() {
+        out.push_str(&s[pos..]);
+    }
+    out
 }
 
 fn extract_code_fence(s: &str) -> Option<String> {
@@ -662,5 +721,11 @@ mod tests {
         assert!(decode_chunked_body(b"-4\r\ntest\r\n0\r\n\r\n", 1024).is_err(), "signed - hex must fail");
         assert!(decode_chunked_body(b"zzzz\r\ntest\r\n0\r\n\r\n", 1024).is_err(), "non-hex must fail");
         assert!(decode_chunked_body(b"10\r\n0123456789abcdef\r\n0\r\n\r\n", 8).is_err(), "cap exceeded must fail");
+        assert!(decode_chunked_body(b" 4\r\ntest\r\n0\r\n\r\n", 1024).is_err(), "leading space on chunk size must fail");
+
+        // Single-pass O(N) strip_think_blocks stress test (no quadratic blowup).
+        let repeated = "<think>x</think>".repeat(10_000) + r#"{"walls":[]}"#;
+        let stripped = strip_think_blocks(&repeated);
+        assert_eq!(stripped, r#"{"walls":[]}"#);
     }
 }

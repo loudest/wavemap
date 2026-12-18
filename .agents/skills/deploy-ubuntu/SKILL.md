@@ -12,15 +12,16 @@ Deploy WaveMap as a hardened, non-root Linux systemd service preferring the nati
 
 ## Steps
 
-1. Prepare binaries or source on the Ubuntu host:
-   - Recommended: copy this repository to the Ubuntu machine and let the installer compile the native Rust release binary if `cargo`/`rustc` are installed.
-   - Pre-built fallback: build Linux binaries locally via `./scripts/build.sh --linux` (`dist/wavemap-linux-amd64`, `dist/wavemap-linux-arm64`).
-2. Run the Ubuntu installer:
+1. Build the Linux binary as your regular unprivileged user (never run compilers as root):
+   - Recommended on Ubuntu: build natively with `./scripts/build.sh` (auto-selects Rust over Go, `--locked --offline` / `GOPROXY=off`).
+   - Pre-built cross-compile fallback from another host: `./scripts/build.sh --linux` (`dist/wavemap-linux-amd64`, `dist/wavemap-linux-arm64`).
+2. Run the Ubuntu installer on the pre-built binary:
    ```bash
    chmod +x scripts/build.sh scripts/install-ubuntu.sh
-   sudo ./scripts/install-ubuntu.sh
+   ./scripts/build.sh
+   sudo ./scripts/install-ubuntu.sh ./dist/wavemap
    ```
-   The installer verifies root execution, rejects symlink binary arguments, installs `iw`, provisions the `wavemap` system user/group first, builds or selects the best binary (Rust preferred over Go; if Rust is in `~/.cargo/bin`, build first as your regular user and pass `./dist/wavemap`), installs it to `/usr/local/bin/wavemap` as `root:wavemap` mode `0750` (without conflicting file `setcap` bits), provisions `0700` `/var/lib/wavemap` with `chown -hR`, and installs the hardened [wavemap.service](../../../deploy/wavemap.service) bound to `127.0.0.1:8080`. The systemd unit grants `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW` + `NoNewPrivileges=true` cleanly to the non-root `wavemap` process and its child `iw` invocations.
+   The installer verifies root execution, refuses to run compilers as root, rejects symlinks on source binaries, parent directories, unit files, and `/var/lib/wavemap`, stages the ELF-verified binary and unit file into a root-owned `0700` temp directory before running `apt-get install --no-install-recommends iw`, creates the `wavemap` system user/group, installs `/usr/local/bin/wavemap` as `root:wavemap` mode `0750` (without conflicting file `setcap` bits), provisions `0700` `/var/lib/wavemap`, and enables/restarts the hardened [wavemap.service](../../../deploy/wavemap.service) bound to `127.0.0.1:8080`. The systemd unit grants `AmbientCapabilities=CAP_NET_ADMIN` + `NoNewPrivileges=true` cleanly to the non-root `wavemap` process and its child `iw` invocations.
 3. Verify the running service locally:
    ```bash
    sudo systemctl status wavemap
@@ -40,9 +41,9 @@ Deploy WaveMap as a hardened, non-root Linux systemd service preferring the nati
 
 ## Security Notes
 
-- WaveMap resolves `iw` and `nmcli` strictly from symlink-canonicalized, root-or-euid-owned, non-writable regular binaries inside non-writable system directories (`/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`) so `CAP_NET_ADMIN` / `CAP_NET_RAW` cannot be hijacked via `$PATH`.
+- WaveMap resolves `iw` and `nmcli` strictly from full-ancestor-verified, symlink-canonicalized, root-or-euid-owned, non-writable regular binaries (`/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`) and executes the canonical path with a sanitized environment and isolated process group so `CAP_NET_ADMIN` cannot be hijacked via `$PATH`.
 - `/usr/local/bin/wavemap` is installed `root:wavemap` mode `0750` without file `setcap` bits (Linux kernel `commoncap.c` clears `AmbientCapabilities` when file caps and `NoNewPrivileges=true` coexist).
-- `deploy/wavemap.service` enables `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`, `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectClock`, `ProtectHostname`, `ProtectKernelLogs`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictRealtime`, `LockPersonality`, `RestrictNamespaces`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`, and `UMask=0077`.
+- `deploy/wavemap.service` enables `AmbientCapabilities=CAP_NET_ADMIN`, `CapabilityBoundingSet=CAP_NET_ADMIN` (no `CAP_NET_RAW`), `NoNewPrivileges=true`, `StateDirectory=wavemap`, `StateDirectoryMode=0700`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`, `ProtectClock`, `ProtectHostname`, `ProtectKernelLogs`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `RestrictSUIDSGID`, `RestrictRealtime`, `LockPersonality`, `RestrictNamespaces`, `MemoryDenyWriteExecute`, `RemoveIPC`, `PrivateIPC`, `KeyringMode=private`, `SystemCallArchitectures=native`, `SystemCallFilter=@system-service`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`, `LimitCORE=0`, `TasksMax=64`, `MemoryMax=512M`, and `UMask=0077`.
 
 ## Validation
 

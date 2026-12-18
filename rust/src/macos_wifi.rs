@@ -1,9 +1,17 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MACOS_IFACE_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_REDACTED_SLOTS_PER_BUCKET: usize = 64;
+const MAX_REDACTED_TOTAL_SLOTS: usize = 512;
+const MAX_REDACTED_PAIRS: usize = 4096;
+
+#[cfg(target_os = "macos")]
+static MACOS_IFACE_CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
 
 use crate::capture::{SourceHealth, is_valid_interface_name, sanitize_untrusted_text};
 use crate::json;
@@ -107,7 +115,7 @@ pub fn list_macos_preferred_ssids(iface: &str) -> Vec<String> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    let resolved = if iface.is_empty() || iface == "auto" {
+    let resolved = if iface.is_empty() || iface.eq_ignore_ascii_case("auto") {
         match detect_macos_wireless_interfaces().into_iter().next() {
             Some(d) => d,
             None => return Vec::new(),
@@ -272,7 +280,7 @@ fn collect_macos_wifi_ifaces(corewlan_ifaces: &[String], ports: &[MacHardwarePor
     let mut out = Vec::new();
     for dev in corewlan_ifaces {
         let d = dev.trim();
-        if d.is_empty() || d.starts_with("awdl") || d.starts_with("llw") {
+        if !is_valid_interface_name(d) || d.starts_with("awdl") || d.starts_with("llw") {
             continue;
         }
         // If networksetup explicitly classifies this device as non-Wi-Fi (e.g. Ethernet), skip it.
@@ -284,7 +292,7 @@ fn collect_macos_wifi_ifaces(corewlan_ifaces: &[String], ports: &[MacHardwarePor
         }
     }
     for p in ports {
-        if p.is_wifi && !out.iter().any(|x| x == &p.device) {
+        if p.is_wifi && is_valid_interface_name(&p.device) && !out.iter().any(|x| x == &p.device) {
             out.push(p.device.clone());
         }
     }
@@ -351,12 +359,25 @@ fn list_macos_hardware_ports() -> Vec<MacHardwarePort> {
 }
 
 /// Discovers verified MacOS Wi-Fi interface names (excluding Ethernet/Thunderbolt/bridges).
+/// Results are cached for 15 seconds so high-rate telemetry ticks do not repeatedly fork `networksetup`.
 pub fn detect_macos_wireless_interfaces() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
+        let cache = MACOS_IFACE_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, ref ifaces)) = *guard {
+                if at.elapsed() < MACOS_IFACE_CACHE_TTL {
+                    return ifaces.clone();
+                }
+            }
+        }
         let cw = corewlan::list_interfaces();
         let ports = list_macos_hardware_ports();
-        return collect_macos_wifi_ifaces(&cw, &ports);
+        let ifaces = collect_macos_wifi_ifaces(&cw, &ports);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), ifaces.clone()));
+        }
+        return ifaces;
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -735,13 +756,21 @@ impl RedactedApMatcher {
             grouped.entry(gkey).or_default().push(ap);
         }
 
-        // 5. Match observations to existing slots by minimum |RSSI diff| (<= 12 dB gate).
+        // 5. Match observations to existing slots by minimum |RSSI diff| (<= 12 dB gate),
+        // with strict caps on pairs, per-bucket slots, and total tracked slots.
+        let mut total_slots: usize = self.slots.values().map(Vec::len).sum();
         for (gkey, mut obs) in grouped {
             obs.sort_by(|a, b| b.rssi.total_cmp(&a.rssi));
+            if obs.len() > MAX_REDACTED_SLOTS_PER_BUCKET {
+                obs.truncate(MAX_REDACTED_SLOTS_PER_BUCKET);
+            }
             let slots = self.slots.entry(gkey.clone()).or_default();
             let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
-            for (oi, ap) in obs.iter().enumerate() {
+            'pair_loop: for (oi, ap) in obs.iter().enumerate() {
                 for (si, sl) in slots.iter().enumerate() {
+                    if pairs.len() >= MAX_REDACTED_PAIRS {
+                        break 'pair_loop;
+                    }
                     let diff = (ap.rssi - sl.rssi_ema).abs();
                     if diff <= 12.0 {
                         pairs.push((oi, si, diff));
@@ -765,7 +794,22 @@ impl RedactedApMatcher {
             for (oi, ap) in obs.into_iter().enumerate() {
                 let idx = if let Some(existing) = obs_assigned[oi] {
                     existing
+                } else if total_slots >= MAX_REDACTED_TOTAL_SLOTS
+                    && slots.len() < MAX_REDACTED_SLOTS_PER_BUCKET
+                {
+                    // Total slot budget exhausted; emit deterministic transient slot without growing state.
+                    oi + 1
                 } else {
+                    if slots.len() >= MAX_REDACTED_SLOTS_PER_BUCKET {
+                        if let Some((oldest_i, _)) = slots
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, s)| s.last_seen_ms)
+                        {
+                            slots.remove(oldest_i);
+                            total_slots = total_slots.saturating_sub(1);
+                        }
+                    }
                     *next_counter += 1;
                     let fresh = *next_counter;
                     slots.push(RedactedSlot {
@@ -773,6 +817,7 @@ impl RedactedApMatcher {
                         rssi_ema: ap.rssi,
                         last_seen_ms: now_ms,
                     });
+                    total_slots += 1;
                     fresh
                 };
 
@@ -1049,11 +1094,37 @@ fn set_health(health: &Arc<RwLock<SourceHealth>>, healthy: bool, iface: &str, ms
 mod corewlan {
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::mem::transmute;
+    use std::sync::Mutex;
 
     use super::{RawMacAp, channel_to_freq_mhz, is_redacted};
     use crate::capture::sanitize_untrusted_text;
     use crate::model::SignalSample;
     use crate::rfmath::rssi_to_quality;
+
+    // ObjC BOOL is C99 _Bool (bool) on macOS arm64 and signed char (i8) on macOS x86_64.
+    #[cfg(target_arch = "aarch64")]
+    type ObjcBool = bool;
+    #[cfg(not(target_arch = "aarch64"))]
+    type ObjcBool = i8;
+
+    #[cfg(target_arch = "aarch64")]
+    const OBJC_YES: ObjcBool = true;
+    #[cfg(not(target_arch = "aarch64"))]
+    const OBJC_YES: ObjcBool = 1;
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn objc_bool_to_rust(v: ObjcBool) -> bool {
+        v
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline]
+    fn objc_bool_to_rust(v: ObjcBool) -> bool {
+        v != 0
+    }
+
+    // Serializes access to CWWiFiClient.sharedWiFiClient across HTTP/SSE and capture threads.
+    static COREWLAN_LOCK: Mutex<()> = Mutex::new(());
 
     #[link(name = "objc")]
     unsafe extern "C" {
@@ -1069,6 +1140,36 @@ mod corewlan {
 
     #[link(name = "CoreWLAN", kind = "framework")]
     unsafe extern "C" {}
+
+    struct AutoreleasePoolGuard(*mut c_void);
+
+    impl AutoreleasePoolGuard {
+        unsafe fn push() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { objc_autoreleasePoolPop(self.0) };
+            }
+        }
+    }
+
+    struct ObjcReleaseGuard(*mut c_void);
+
+    impl Drop for ObjcReleaseGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let release_fn: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                        transmute(objc_msgSend as *const ());
+                    release_fn(self.0, sel("release"));
+                }
+            }
+        }
+    }
 
     unsafe fn cls(name: &str) -> *mut c_void {
         let c = CString::new(name).unwrap();
@@ -1111,9 +1212,9 @@ mod corewlan {
         if obj.is_null() {
             return false;
         }
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> ObjcBool =
             unsafe { transmute(objc_msgSend as *const ()) };
-        unsafe { f(obj, sel(selector)) != 0 }
+        objc_bool_to_rust(unsafe { f(obj, sel(selector)) })
     }
 
     unsafe fn msg1_ptr(obj: *mut c_void, selector: &str, arg: *mut c_void) -> *mut c_void {
@@ -1138,9 +1239,9 @@ mod corewlan {
         if obj.is_null() {
             return false;
         }
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> ObjcBool =
             unsafe { transmute(objc_msgSend as *const ()) };
-        unsafe { f(obj, sel(selector), arg) != 0 }
+        objc_bool_to_rust(unsafe { f(obj, sel(selector), arg) })
     }
 
     unsafe fn nsstring_from_str(s: &str) -> *mut c_void {
@@ -1177,9 +1278,9 @@ mod corewlan {
         if target_sel.is_null() {
             return false;
         }
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8 =
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> ObjcBool =
             unsafe { transmute(objc_msgSend as *const ()) };
-        unsafe { f(obj, sel("respondsToSelector:"), target_sel) != 0 }
+        objc_bool_to_rust(unsafe { f(obj, sel("respondsToSelector:"), target_sel) })
     }
 
     unsafe fn get_cw_interface_from_client(client: *mut c_void, iface_name: &str) -> *mut c_void {
@@ -1289,8 +1390,9 @@ mod corewlan {
     }
 
     pub fn list_interfaces() -> Vec<String> {
+        let _lock = COREWLAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let pool = objc_autoreleasePoolPush();
+            let _pool = AutoreleasePoolGuard::push();
             let mut out = Vec::new();
             let client_cls = cls("CWWiFiClient");
             let client = msg0_ptr(client_cls, "sharedWiFiClient");
@@ -1314,87 +1416,90 @@ mod corewlan {
                     }
                 }
             }
-            objc_autoreleasePoolPop(pool);
             out.sort();
             out
         }
     }
 
     pub fn poll_connected_link(iface_name: &str) -> Option<SignalSample> {
+        let _lock = COREWLAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let result = (|| {
-                let iface = get_cw_interface(iface_name);
-                if iface.is_null() || !msg0_bool(iface, "powerOn") {
-                    return None;
-                }
-                let rssi = msg0_isize(iface, "rssiValue") as f64;
-                if rssi == 0.0 || rssi < -110.0 || rssi > -5.0 {
-                    return None;
-                }
-                let mut noise = msg0_isize(iface, "noiseMeasurement") as f64;
-                if noise == 0.0 || noise > -20.0 {
-                    noise = -95.0;
-                }
-                let real_iface = nsstring_to_string(msg0_ptr(iface, "interfaceName"))
-                    .unwrap_or_else(|| iface_name.to_string());
-                let chan_obj = msg0_ptr(iface, "wlanChannel");
-                let ch = msg0_isize(chan_obj, "channelNumber") as i32;
-                let band_num = msg0_isize(chan_obj, "channelBand");
-                let band = channel_band_label(band_num, ch);
-                let freq = channel_to_freq_mhz(ch, band);
-                let phy_num = msg0_isize(iface, "activePHYMode");
-                let wifi_gen = phy_mode_to_wifi_gen(phy_num, band).to_string();
+            let _pool = AutoreleasePoolGuard::push();
+            let iface = get_cw_interface(iface_name);
+            if iface.is_null() || !msg0_bool(iface, "powerOn") {
+                return None;
+            }
+            let rssi = msg0_isize(iface, "rssiValue") as f64;
+            if rssi == 0.0 || rssi < -110.0 || rssi > -5.0 {
+                return None;
+            }
+            let mut noise = msg0_isize(iface, "noiseMeasurement") as f64;
+            if noise == 0.0 || noise < -120.0 || noise > -20.0 {
+                noise = -95.0;
+            }
+            let real_iface = nsstring_to_string(msg0_ptr(iface, "interfaceName"))
+                .unwrap_or_else(|| iface_name.to_string());
+            let chan_obj = msg0_ptr(iface, "wlanChannel");
+            let ch = msg0_isize(chan_obj, "channelNumber") as i32;
+            let band_num = msg0_isize(chan_obj, "channelBand");
+            let band = channel_band_label(band_num, ch);
+            let freq = channel_to_freq_mhz(ch, band);
+            let phy_num = msg0_isize(iface, "activePHYMode");
+            let wifi_gen = phy_mode_to_wifi_gen(phy_num, band).to_string();
 
-                let raw_ssid = sanitize_untrusted_text(
-                    &nsstring_to_string(msg0_ptr(iface, "ssid")).unwrap_or_default(),
-                    64,
-                );
-                let raw_bssid = sanitize_untrusted_text(
-                    &nsstring_to_string(msg0_ptr(iface, "bssid")).unwrap_or_default(),
-                    64,
-                )
-                .to_lowercase();
+            let raw_ssid = sanitize_untrusted_text(
+                &nsstring_to_string(msg0_ptr(iface, "ssid")).unwrap_or_default(),
+                64,
+            );
+            let raw_bssid = sanitize_untrusted_text(
+                &nsstring_to_string(msg0_ptr(iface, "bssid")).unwrap_or_default(),
+                64,
+            )
+            .to_lowercase();
 
-                let btag = super::band_short_tag(band);
-                let bssid = if !raw_bssid.is_empty() && !is_redacted(&raw_bssid) {
-                    raw_bssid
-                } else {
-                    format!("mac:{real_iface}:connected:{btag}:ch{ch}")
-                };
-                let ssid = if !raw_ssid.is_empty() && !is_redacted(&raw_ssid) {
-                    format!("{raw_ssid} (connected)")
-                } else {
-                    format!("Connected AP (Ch{ch} {band})")
-                };
+            let btag = super::band_short_tag(band);
+            let bssid = if !raw_bssid.is_empty() && !is_redacted(&raw_bssid) {
+                raw_bssid
+            } else {
+                format!("mac:{real_iface}:connected:{btag}:ch{ch}")
+            };
+            let ssid = if !raw_ssid.is_empty() && !is_redacted(&raw_ssid) {
+                format!("{raw_ssid} (connected)")
+            } else {
+                format!("Connected AP (Ch{ch} {band})")
+            };
 
-                Some(SignalSample {
-                    bssid,
-                    ssid,
-                    channel: ch,
-                    freq_mhz: freq,
-                    wifi_gen,
-                    rssi,
-                    noise,
-                    link_quality: rssi_to_quality(rssi),
-                    csi: Vec::new(),
-                    source_node: "local".to_string(),
-                })
-            })();
-            objc_autoreleasePoolPop(pool);
-            result
+            Some(SignalSample {
+                bssid,
+                ssid,
+                channel: ch,
+                freq_mhz: freq,
+                wifi_gen,
+                rssi,
+                noise,
+                link_quality: rssi_to_quality(rssi),
+                csi: Vec::new(),
+                source_node: "local".to_string(),
+            })
         }
     }
 
     pub fn scan_nearby_aps_raw(iface_name: &str) -> Vec<RawMacAp> {
         unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let mut raw_list: Vec<RawMacAp> = Vec::new();
-            // Use a dedicated CWWiFiClient instance on the background scan thread to avoid
-            // unsynchronized concurrent XPC access to sharedWiFiClient alongside 4 Hz polls.
+            // Allocate dedicated CWWiFiClient BEFORE pushing the autorelease pool so reverse-order
+            // RAII Drop always drains autoreleased CWInterface/CWNetwork objects BEFORE releasing bg_client.
             let client_cls = cls("CWWiFiClient");
             let alloc_client = msg0_ptr(client_cls, "alloc");
             let bg_client = msg0_ptr(alloc_client, "init");
+            let _bg_client_guard = ObjcReleaseGuard(bg_client);
+            let _shared_lock = if bg_client.is_null() {
+                Some(COREWLAN_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
+            let _pool = AutoreleasePoolGuard::push();
+
+            let mut raw_list: Vec<RawMacAp> = Vec::new();
             let iface = if !bg_client.is_null() {
                 get_cw_interface_from_client(bg_client, iface_name)
             } else {
@@ -1408,14 +1513,14 @@ mod corewlan {
                         *mut c_void,
                         *mut c_void,
                         *mut c_void,
-                        i8,
+                        ObjcBool,
                         *mut *mut c_void,
                     ) -> *mut c_void = transmute(objc_msgSend as *const ());
                     scan_hidden_fn(
                         iface,
                         sel("scanForNetworksWithName:includeHidden:error:"),
                         std::ptr::null_mut(),
-                        1,
+                        OBJC_YES,
                         &mut err_ptr,
                     )
                 } else {
@@ -1450,7 +1555,7 @@ mod corewlan {
                             continue;
                         }
                         let mut noise = msg0_isize(net, "noiseMeasurement") as f64;
-                        if noise == 0.0 || noise > -20.0 {
+                        if noise == 0.0 || noise < -120.0 || noise > -20.0 {
                             noise = -95.0;
                         }
                         let chan_obj = msg0_ptr(net, "wlanChannel");
@@ -1484,12 +1589,6 @@ mod corewlan {
                     raw_list.sort_by(|a, b| a.channel.cmp(&b.channel));
                 }
             }
-            if !bg_client.is_null() {
-                let release_fn: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-                    transmute(objc_msgSend as *const ());
-                release_fn(bg_client, sel("release"));
-            }
-            objc_autoreleasePoolPop(pool);
             raw_list
         }
     }

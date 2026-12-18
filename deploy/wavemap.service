@@ -14,16 +14,21 @@ ExecStart=/usr/local/bin/wavemap --listen 127.0.0.1:8080 --data-dir /var/lib/wav
 Restart=on-failure
 RestartSec=3
 
-# Allow Wi-Fi scanning via iw / nl80211 without running as full root
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+# Allow Wi-Fi scanning via iw / nl80211 (AF_NETLINK) without CAP_NET_RAW or full root.
+# Note: PrivateUsers=true is omitted because CAP_NET_ADMIN must apply to the host network namespace;
+# ProcSubset=pid is omitted because LinuxProc mode reads /proc/net/wireless.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=true
 
-# Systemd filesystem & kernel sandboxing
+# Systemd filesystem, IPC, resource, and kernel sandboxing
+StateDirectory=wavemap
+StateDirectoryMode=0700
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
+ProtectProc=invisible
 ReadWritePaths=/var/lib/wavemap
 ProtectClock=true
 ProtectHostname=true
@@ -36,8 +41,17 @@ RestrictRealtime=true
 LockPersonality=true
 RestrictNamespaces=true
 MemoryDenyWriteExecute=true
+RemoveIPC=true
+PrivateIPC=true
+KeyringMode=private
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @raw-io @module @debug @obsolete @cpu-emulation
+SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+LimitCORE=0
+TasksMax=64
+MemoryMax=512M
 UMask=0077
 
 [Install]

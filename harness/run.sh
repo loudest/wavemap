@@ -76,19 +76,70 @@ run_lint() {
     issues+=("swift files detected (Swift is prohibited)")
   fi
 
-  # 2. Zero external Rust crates in rust/Cargo.toml
+  # 2. Zero external Rust crates across all Cargo.toml dependency tables (dependencies, dev, build, target.*, patch)
   if [[ -f "$ROOT_DIR/rust/Cargo.toml" ]]; then
-    if awk '/^\[dependencies\]/{flag=1;next}/^\[/{flag=0}flag && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/{found=1}END{exit !found}' "$ROOT_DIR/rust/Cargo.toml"; then
+    if command -v python3 >/dev/null 2>&1; then
+      if ! python3 - "$ROOT_DIR/rust/Cargo.toml" <<'PY'
+import re, sys
+
+path = sys.argv[1]
+raw = open(path, "r", encoding="utf-8").read()
+try:
+    import tomllib  # Python 3.11+
+    data = tomllib.loads(raw)
+    dep_keys = ("dependencies", "dev-dependencies", "build-dependencies")
+    for k in dep_keys:
+        if data.get(k):
+            sys.exit(1)
+    if data.get("patch"):
+        sys.exit(1)
+    ws = data.get("workspace")
+    if isinstance(ws, dict) and ws.get("dependencies"):
+        sys.exit(1)
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for cfg in targets.values():
+            if isinstance(cfg, dict):
+                for k in dep_keys:
+                    if cfg.get(k):
+                        sys.exit(1)
+except ImportError:
+    # Python < 3.11 fallback: inspect all dependency/patch headers and dotted keys.
+    in_dep_section = False
+    sec_re = re.compile(r"^\[([^\]]+)\]$")
+    dep_sec_re = re.compile(r"^(?:(?:target\.[^.]+\.|workspace\.)?(?:dev-|build-)?dependencies(?:\.|$)|patch(?:\.|$))")
+    dotted_dep_re = re.compile(r"^(?:(?:target\.[^.]+\.|workspace\.)?(?:dev-|build-)?dependencies|patch)\s*[.=]")
+    for line in raw.splitlines():
+        code = line.split("#", 1)[0].strip()
+        if not code:
+            continue
+        m = sec_re.match(code)
+        if m:
+            sec_name = m.group(1).strip()
+            in_dep_section = bool(dep_sec_re.match(sec_name))
+            # Subtable like [dependencies.foo] itself declares a dependency!
+            if in_dep_section and ("dependencies." in sec_name or sec_name.startswith("patch.")):
+                sys.exit(1)
+            continue
+        if in_dep_section and "=" in code:
+            sys.exit(1)
+        if dotted_dep_re.match(code):
+            sys.exit(1)
+PY
+      then
+        issues+=("external crates found in rust/Cargo.toml")
+      fi
+    elif awk '/^\[.*(dependencies|patch)/{flag=1;next}/^\[/{flag=0}flag && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/{found=1}END{exit !found}' "$ROOT_DIR/rust/Cargo.toml"; then
       issues+=("external crates found in rust/Cargo.toml")
     fi
   else
     issues+=("missing rust/Cargo.toml")
   fi
 
-  # 3. Zero external Go modules in go.mod
+  # 3. Zero external Go modules in go.mod (blocks require, require(, replace, and tool directives)
   if [[ -f "$ROOT_DIR/go.mod" ]]; then
-    if grep -Eq '^[[:space:]]*require[[:space:]]' "$ROOT_DIR/go.mod"; then
-      issues+=("external Go modules found in go.mod")
+    if grep -Eq '^[[:space:]]*(require|replace|tool)([[:space:]]|\()' "$ROOT_DIR/go.mod"; then
+      issues+=("external Go modules or replace/tool directives found in go.mod")
     fi
   else
     issues+=("missing go.mod")
@@ -193,17 +244,29 @@ PY
     fi
   fi
 
-  # 6. Validate JS syntax when node is present and runnable in this environment
-  if command -v node >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  # 6. Validate JS syntax when node or macOS JavaScriptCore (jsc) is runnable
+  if command -v python3 >/dev/null 2>&1; then
     if ! python3 - "$ROOT_DIR/internal/server/web/app.js" "$ROOT_DIR/internal/server/web/llm-worker.js" <<'PY'
-import subprocess, sys
-probe = subprocess.run(["node", "-e", "process.exit(0)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-if probe.returncode != 0:
-    sys.exit(0)  # Node cannot start in restricted sandbox; skip optional JS check
-for js_path in sys.argv[1:]:
-    chk = subprocess.run(["node", "--check", js_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if chk.returncode != 0:
-        sys.exit(chk.returncode)
+import json, os, shutil, subprocess, sys
+
+js_files = sys.argv[1:]
+node_bin = shutil.which("node")
+if node_bin:
+    probe = subprocess.run([node_bin, "-e", "process.exit(0)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if probe.returncode == 0:
+        for js_path in js_files:
+            chk = subprocess.run([node_bin, "--check", js_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if chk.returncode != 0:
+                sys.exit(chk.returncode)
+        sys.exit(0)
+
+jsc_bin = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
+if os.path.isfile(jsc_bin) and os.access(jsc_bin, os.X_OK):
+    for js_path in js_files:
+        expr = f"checkSyntax({json.dumps(js_path)});"
+        chk = subprocess.run([jsc_bin, "-e", expr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if chk.returncode != 0:
+            sys.exit(chk.returncode)
 PY
     then
       issues+=("JavaScript syntax error in internal/server/web/*.js")

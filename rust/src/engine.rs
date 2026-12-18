@@ -424,6 +424,7 @@ struct MapperInner {
     walk_samples: usize,
     wall_extract_ticks: u64,
     next_wall_seq: u64,
+    mesh_coverage_sig: u64,
     room_states: HashMap<String, RoomStatus>,
     history: Vec<HistoryPoint>,
     events: Vec<MotionEvent>,
@@ -478,6 +479,7 @@ impl Mapper {
             walk_samples: 0,
             wall_extract_ticks: 0,
             next_wall_seq: 0,
+            mesh_coverage_sig: 0,
             room_states: HashMap::new(),
             history: Vec::new(),
             events: Vec::new(),
@@ -873,6 +875,7 @@ impl Mapper {
         for v in &mut inner.below_grid.values {
             *v = 0.0;
         }
+        inner.mesh_coverage_sig = 0;
         inner.clear_wall_inference();
     }
 
@@ -965,11 +968,16 @@ impl Mapper {
         if sums.is_empty() {
             return Err("no live Wi-Fi signals available yet to record a fingerprint".into());
         }
+        let mut avg_entries: Vec<(String, f64)> = sums
+            .iter()
+            .map(|(bssid, s)| (bssid.clone(), round1(s / counts[bssid] as f64)))
+            .collect();
+        avg_entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        avg_entries.truncate(MAX_FINGERPRINT_SIGNALS);
         let mut signals = BTreeMap::new();
         let mut total = 0.0;
-        for (bssid, s) in &sums {
-            let avg = round1(s / counts[bssid] as f64);
-            signals.insert(bssid.clone(), avg);
+        for (bssid, avg) in avg_entries {
+            signals.insert(bssid, avg);
             total += avg;
         }
         let cx = clamp(x, 0.0, inner.floorplan.width_m);
@@ -1081,11 +1089,15 @@ impl Mapper {
 
     pub fn process_frame(&self, frame: SignalFrame) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let now = if frame.timestamp_ms > 0 {
+        let wall_now = now_ms();
+        let mut now = if frame.timestamp_ms > 0 {
             frame.timestamp_ms
         } else {
-            now_ms()
+            wall_now
         };
+        if frame.source_mode == crate::model::SourceMode::UdpCsi && now > wall_now + 60_000 {
+            now = wall_now;
+        }
         let mut dt = if inner.last_frame_ms > 0 {
             (now - inner.last_frame_ms) as f64 / 1000.0
         } else {
@@ -1141,15 +1153,21 @@ impl Mapper {
         let mut best_csi_energy = 0.0;
         let mut best_csi_spectrum: Vec<f64> = Vec::new();
         let mut seen_in_frame: HashSet<String> = HashSet::with_capacity(frame.samples.len());
+        if inner.signals.len() >= MAX_TRACKED_SIGNALS {
+            inner
+                .signals
+                .retain(|_, v| now.saturating_sub(v.last_seen_ms) <= SIGNAL_EVICT_AGE_MS);
+        }
 
         for sm in &frame.samples {
             if !sm.rssi.is_finite() || sm.rssi < -120.0 || sm.rssi > 0.0 {
                 continue;
             }
-            let node = if sm.source_node.is_empty() {
+            let cleaned_node = crate::capture::sanitize_untrusted_text(&sm.source_node, 64);
+            let node = if cleaned_node.is_empty() {
                 "local".to_string()
             } else {
-                crate::capture::sanitize_untrusted_text(&sm.source_node, 64)
+                cleaned_node
             };
             let bssid = crate::capture::sanitize_untrusted_text(&sm.bssid, 64).to_lowercase();
             if bssid.is_empty() {
@@ -1159,11 +1177,16 @@ impl Mapper {
             seen_in_frame.insert(key.clone());
 
             if !inner.signals.contains_key(&key) && inner.signals.len() >= MAX_TRACKED_SIGNALS {
-                // Evict expired trackers first, then oldest unseen entry to keep memory bounded.
-                inner
+                // Protect trusted local capture signals from eviction by untrusted non-local UDP/HTTP frames.
+                let oldest_ext = inner
                     .signals
-                    .retain(|_, v| now - v.last_seen_ms <= SIGNAL_EVICT_AGE_MS);
-                if inner.signals.len() >= MAX_TRACKED_SIGNALS {
+                    .iter()
+                    .filter(|(_, v)| v.source_node != "local")
+                    .min_by_key(|(_, v)| v.last_seen_ms)
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_key) = oldest_ext {
+                    inner.signals.remove(&evict_key);
+                } else if node == "local" {
                     if let Some(oldest_key) = inner
                         .signals
                         .iter()
@@ -1172,6 +1195,8 @@ impl Mapper {
                     {
                         inner.signals.remove(&oldest_key);
                     }
+                } else {
+                    continue;
                 }
             }
 
@@ -1203,8 +1228,9 @@ impl Mapper {
                 last_seen_ms: now,
             });
 
-            if !sm.ssid.is_empty() {
-                st.ssid = sm.ssid.clone();
+            let clean_ssid = crate::capture::sanitize_untrusted_text(&sm.ssid, 64);
+            if !clean_ssid.is_empty() {
+                st.ssid = clean_ssid;
             }
             if sm.channel > 0 {
                 st.channel = sm.channel;
@@ -1212,8 +1238,9 @@ impl Mapper {
             if sm.freq_mhz > 0 {
                 st.freq_mhz = sm.freq_mhz;
             }
-            if !sm.wifi_gen.is_empty() {
-                st.wifi_gen = sm.wifi_gen.clone();
+            let clean_gen = crate::capture::normalize_wifi_gen(&sm.wifi_gen);
+            if !clean_gen.is_empty() {
+                st.wifi_gen = clean_gen;
             }
             st.raw_rssi = sm.rssi;
             st.filtered_rssi = st.kf.update(sm.rssi);
@@ -1225,11 +1252,13 @@ impl Mapper {
             }
             st.std_dev = compute_std_dev(&st.window);
 
+            const MAX_CSI_AMPLITUDE: f64 = 1_000_000.0;
             let clean_csi: Vec<f64> = sm
                 .csi
                 .iter()
+                .take(512)
                 .copied()
-                .filter(|v| v.is_finite() && *v >= 0.0)
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_CSI_AMPLITUDE)
                 .collect();
             if !clean_csi.is_empty() {
                 if st.baseline_csi.len() != clean_csi.len() {
@@ -1247,8 +1276,16 @@ impl Mapper {
                         frame_diff += fd * fd;
                     }
                 }
-                let rel_dev = (sq_diff / base_sq).sqrt();
-                let rel_step = (frame_diff / base_sq).sqrt();
+                let rel_dev = if sq_diff.is_finite() && base_sq > 0.0 && base_sq.is_finite() {
+                    (sq_diff / base_sq).sqrt()
+                } else {
+                    0.0
+                };
+                let rel_step = if frame_diff.is_finite() && base_sq > 0.0 && base_sq.is_finite() {
+                    (frame_diff / base_sq).sqrt()
+                } else {
+                    0.0
+                };
                 let csi_e = clamp(
                     (rel_dev - 0.025).max(0.0) * 2.1 + (rel_step - 0.02).max(0.0) * 1.8,
                     0.0,
@@ -1658,6 +1695,7 @@ impl MapperInner {
     }
 
     fn rebuild_static_grids(&mut self) {
+        self.mesh_coverage_sig = 0;
         let cols = self.coverage_grid.cols;
         let rows = self.coverage_grid.rows;
         if cols == 0 || rows == 0 {
@@ -1740,7 +1778,7 @@ impl MapperInner {
                         continue;
                     }
                     let intensity = clamp((excess - 4.0) / 14.0, 0.0, 1.0);
-                    let steps = (d / 0.3).max(6.0) as usize;
+                    let steps = ((d / 0.3).max(6.0) as usize).min(64);
                     for s in 1..steps {
                         let t = s as f64 / steps as f64;
                         let px = ap.x + (fp.x - ap.x) * t;
@@ -2147,6 +2185,37 @@ impl MapperInner {
         }
     }
 
+    fn compute_mesh_coverage_sig(&self) -> u64 {
+        let mut h: u64 = 14695981039346656037;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(1099511628211);
+        };
+        mix(self.coverage_grid.cols as u64);
+        mix(self.coverage_grid.rows as u64);
+        mix(self.floorplan.width_m.to_bits());
+        mix(self.floorplan.height_m.to_bits());
+        mix(self.floorplan.calibration.path_loss_exponent.to_bits());
+        mix(self.floorplan.calibration.default_tx_power_1m.to_bits());
+        mix(self.floorplan.walls.len() as u64);
+        for w in &self.floorplan.walls {
+            mix(w.x1.to_bits());
+            mix(w.y1.to_bits());
+            mix(w.x2.to_bits());
+            mix(w.y2.to_bits());
+            mix(w.attenuation_db.to_bits());
+        }
+        mix(self.mesh_nodes.len() as u64);
+        for mn in &self.mesh_nodes {
+            mix(mn.x.to_bits());
+            mix(mn.y.to_bits());
+            mix(mn.z.to_bits());
+            mix(stable_hash(&mn.layer));
+            mix(stable_hash(&mn.band));
+        }
+        if h == 0 { 1 } else { h }
+    }
+
     fn update_vertical_grids(&mut self) {
         let cols = self.above_grid.cols;
         let rows = self.above_grid.rows;
@@ -2158,9 +2227,17 @@ impl MapperInner {
         let path_loss = self.floorplan.calibration.path_loss_exponent;
         let default_tx = self.floorplan.calibration.default_tx_power_1m;
 
-        // Refresh room coverage grid dynamically if auto-mapped Mesh nodes exist and no manual APs exist.
+        // Refresh room coverage grid dynamically ONLY when no manual APs/fingerprints exist
+        // AND mesh node positions or wall geometry changed (avoids per-frame wall raycast CPU DoS).
         let has_manual_aps = self.floorplan.anchors.iter().any(|a| a.role != "sensor");
         let fps_empty = self.floorplan.fingerprints.is_empty();
+        let want_room_cov = !has_manual_aps && fps_empty && !self.mesh_nodes.is_empty();
+        let next_cov_sig = if want_room_cov {
+            self.compute_mesh_coverage_sig()
+        } else {
+            0
+        };
+        let recompute_room_cov = want_room_cov && next_cov_sig != self.mesh_coverage_sig;
 
         for r in 0..rows {
             let cy = (r as f64 + 0.5) * cell_h;
@@ -2177,32 +2254,49 @@ impl MapperInner {
                     let sig_norm = clamp((mn.rssi + 92.0) / 52.0, 0.12, 1.0);
                     let kernel = (-(d2 * d2) / 6.5).exp();
                     let energy = clamp(sig_norm * 0.62 + mn.motion_score * 0.72, 0.0, 1.0) * kernel;
-                    let mn_tx = match mn.band.as_str() {
-                        "2.4GHz" => default_tx + 5.0,
-                        "6GHz" => default_tx - 2.0,
-                        _ => default_tx,
-                    };
 
                     match mn.layer.as_str() {
                         "above" => {
                             above_val = above_val.max(energy);
-                            let d3 = d2.hypot((mn.z - 1.2).abs());
-                            let bleed = predict_rssi(mn_tx, path_loss, d3, 11.0);
-                            room_best_dbm = room_best_dbm.max(bleed);
+                            if recompute_room_cov {
+                                let mn_tx = match mn.band.as_str() {
+                                    "2.4GHz" => default_tx + 5.0,
+                                    "6GHz" => default_tx - 2.0,
+                                    _ => default_tx,
+                                };
+                                let d3 = d2.hypot((mn.z - 1.2).abs());
+                                let bleed = predict_rssi(mn_tx, path_loss, d3, 11.0);
+                                room_best_dbm = room_best_dbm.max(bleed);
+                            }
                         }
                         "below" => {
                             below_val = below_val.max(energy);
-                            let d3 = d2.hypot((mn.z - 1.2).abs());
-                            let bleed = predict_rssi(mn_tx, path_loss, d3, 12.0);
-                            room_best_dbm = room_best_dbm.max(bleed);
+                            if recompute_room_cov {
+                                let mn_tx = match mn.band.as_str() {
+                                    "2.4GHz" => default_tx + 5.0,
+                                    "6GHz" => default_tx - 2.0,
+                                    _ => default_tx,
+                                };
+                                let d3 = d2.hypot((mn.z - 1.2).abs());
+                                let bleed = predict_rssi(mn_tx, path_loss, d3, 12.0);
+                                room_best_dbm = room_best_dbm.max(bleed);
+                            }
                         }
                         _ => {
                             // In-room APs create strong room signal + faint vertical floor/ceiling bleed.
                             above_val = above_val.max(energy * 0.24);
                             below_val = below_val.max(energy * 0.22);
-                            let w_loss = wall_attenuation_along_ray(mn.x, mn.y, cx, cy, &self.floorplan.walls);
-                            let rssi = predict_rssi(mn_tx, path_loss, d2, w_loss);
-                            room_best_dbm = room_best_dbm.max(rssi);
+                            if recompute_room_cov {
+                                let mn_tx = match mn.band.as_str() {
+                                    "2.4GHz" => default_tx + 5.0,
+                                    "6GHz" => default_tx - 2.0,
+                                    _ => default_tx,
+                                };
+                                let w_loss =
+                                    wall_attenuation_along_ray(mn.x, mn.y, cx, cy, &self.floorplan.walls);
+                                let rssi = predict_rssi(mn_tx, path_loss, d2, w_loss);
+                                room_best_dbm = room_best_dbm.max(rssi);
+                            }
                         }
                     }
                 }
@@ -2215,10 +2309,13 @@ impl MapperInner {
                 self.above_grid.values[idx] = round3(0.55 * self.above_grid.values[idx] + 0.45 * above_val);
                 self.below_grid.values[idx] = round3(0.55 * self.below_grid.values[idx] + 0.45 * below_val);
 
-                if !has_manual_aps && fps_empty && !self.mesh_nodes.is_empty() {
+                if recompute_room_cov {
                     self.coverage_grid.values[idx] = round1(room_best_dbm);
                 }
             }
+        }
+        if recompute_room_cov {
+            self.mesh_coverage_sig = next_cov_sig;
         }
     }
 
@@ -4233,11 +4330,20 @@ fn strip_connected_suffix(ssid: &str) -> String {
 }
 
 fn mac_oui(bssid: &str) -> Option<String> {
-    if bssid.len() == 17 && bssid.as_bytes()[2] == b':' && bssid.as_bytes()[5] == b':' {
-        Some(bssid[..8].to_lowercase())
-    } else {
-        None
+    let bytes = bssid.as_bytes();
+    if bytes.len() != 17 {
+        return None;
     }
+    for (i, &c) in bytes.iter().enumerate() {
+        if i % 3 == 2 {
+            if c != b':' {
+                return None;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    Some(bssid[..8].to_ascii_lowercase())
 }
 
 fn stable_hash(s: &str) -> u64 {
@@ -5464,5 +5570,97 @@ mod tests {
         assert!(ctx_json.get("ascii_grid").and_then(|v| v.as_arr()).map(|a| !a.is_empty()).unwrap_or(false));
         assert!(sys_p.contains("ONLY valid JSON"));
         assert!(usr_p.contains("Legend: W=walked floor"));
+    }
+
+    #[test]
+    fn test_engine_security_mac_oui_csi_overflow_and_local_eviction_protection() {
+        // 1. Critical SEC-C1 regression: 17-byte UTF-8 BSSID where byte 8 splits a multi-byte char must NEVER panic.
+        let evil_bssid = "aa:bb:x\u{00e9}xxxxxxxx";
+        assert_eq!(evil_bssid.len(), 17);
+        assert!(!evil_bssid.is_char_boundary(8));
+        assert_eq!(mac_oui(evil_bssid), None);
+        assert_eq!(mac_oui("AA:BB:CC:11:22:33"), Some("aa:bb:cc".into()));
+
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // 2. Seed a trusted local Wi-Fi AP, then send adversarial non-ASCII BSSID + extreme 1e300 CSI amplitudes.
+        m.process_frame(SignalFrame {
+            timestamp_ms: t0,
+            source_mode: SourceMode::MacOSWifi,
+            interface: "en0".into(),
+            samples: vec![SignalSample {
+                source_node: "local".into(),
+                bssid: "aa:bb:cc:11:22:01".into(),
+                ssid: "TrustedRouter (connected)".into(),
+                channel: 36,
+                freq_mhz: 5180,
+                wifi_gen: "Wi-Fi 6".into(),
+                rssi: -46.0,
+                noise: -95.0,
+                link_quality: 0.9,
+                csi: Vec::new(),
+            }],
+        });
+
+        m.process_frame(SignalFrame {
+            timestamp_ms: t0 + 100,
+            source_mode: SourceMode::UdpCsi,
+            interface: "udp".into(),
+            samples: vec![SignalSample {
+                source_node: "ext-attacker".into(),
+                bssid: evil_bssid.into(),
+                ssid: "Evil".into(),
+                channel: 6,
+                freq_mhz: 2437,
+                wifi_gen: "Wi-Fi 99".into(),
+                rssi: -52.0,
+                noise: -95.0,
+                link_quality: 0.8,
+                csi: vec![1e200, 1e308, 25.0],
+            }],
+        });
+
+        let snap = m.snapshot(cs.clone(), ss.clone());
+        assert!(snap.motion_index.is_finite(), "motion_index must remain finite after extreme CSI");
+        for s in &snap.signals {
+            assert!(s.motion_score.is_finite(), "signal motion_score must stay finite");
+        }
+
+        // 3. Flood 600 unique untrusted external BSSIDs; trusted local AP must NEVER be evicted.
+        let mut flood = Vec::with_capacity(200);
+        for batch in 0..3 {
+            flood.clear();
+            for i in 0..200 {
+                let id = batch * 200 + i;
+                flood.push(SignalSample {
+                    source_node: "ext-flood".into(),
+                    bssid: format!("de:ad:{:02x}:{:02x}:{:02x}:01", (id >> 16) & 0xff, (id >> 8) & 0xff, id & 0xff),
+                    ssid: "FloodAP".into(),
+                    channel: 6,
+                    freq_mhz: 2437,
+                    wifi_gen: String::new(),
+                    rssi: -60.0,
+                    noise: -95.0,
+                    link_quality: 0.6,
+                    csi: Vec::new(),
+                });
+            }
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + 200 + (batch as i64) * 50,
+                source_mode: SourceMode::UdpCsi,
+                interface: "udp".into(),
+                samples: flood.clone(),
+            });
+        }
+        let after_flood = m.snapshot(cs, ss);
+        assert!(
+            after_flood
+                .signals
+                .iter()
+                .any(|s| s.source_node == "local" && s.bssid == "aa:bb:cc:11:22:01"),
+            "trusted local Wi-Fi AP must be protected from external UDP/HTTP flood eviction"
+        );
     }
 }

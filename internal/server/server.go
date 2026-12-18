@@ -29,7 +29,7 @@ const (
 	maxRequestBodyBytes = 1024 * 1024
 	maxSSESubscribers   = 32
 	cspHeaderValue      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-	workerCSPBrowserLLM = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src blob: data: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'"
+	workerCSPBrowserLLM = "default-src 'none'; script-src https://cdn.jsdelivr.net/npm/ 'wasm-unsafe-eval'; worker-src 'none'; connect-src https://cdn.jsdelivr.net/npm/ https://raw.githubusercontent.com/mlc-ai/binary-mlc-llm-libs/ https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 )
 
 //go:embed web/*
@@ -48,13 +48,17 @@ type Config struct {
 // Server orchestrates capture sources, signal mapping, persistence, HTTP APIs, and SSE clients.
 type Server struct {
 	cfg          Config
+	boundMu      sync.RWMutex
 	loopbackOnly bool
+	boundIP      net.IP
+	boundPort    int
 	store        *store.Store
 	mapper       *engine.Mapper
 	sim          *capture.SimulatorSource
 	frameCh      chan model.SignalFrame
 
 	rootCtx      context.Context
+	switchMu     sync.Mutex
 	mu           sync.RWMutex
 	activeMode   model.SourceMode
 	activeIface  string
@@ -69,6 +73,7 @@ type Server struct {
 	subscribers map[chan []byte]struct{}
 
 	llmRefineInflight atomic.Bool
+	replayLoading     atomic.Bool
 
 	mux *http.ServeMux
 }
@@ -102,9 +107,12 @@ func New(cfg Config) (*Server, error) {
 	mapper := engine.NewMapper(fp)
 	sim := capture.NewSimulatorSource(mapper.GetFloorplan, 125*time.Millisecond)
 
+	initBoundIP, initBoundPort := parseListenIPPort(cfg.ListenAddr)
 	s := &Server{
 		cfg:          cfg,
 		loopbackOnly: IsLoopbackListenAddr(cfg.ListenAddr),
+		boundIP:      initBoundIP,
+		boundPort:    initBoundPort,
 		store:        st,
 		mapper:       mapper,
 		sim:          sim,
@@ -119,6 +127,45 @@ func New(cfg Config) (*Server, error) {
 
 	s.registerRoutes()
 	return s, nil
+}
+
+// SetBoundAddr updates the server's active listen address from an OS-bound net.Listener.
+func (s *Server) SetBoundAddr(addr net.Addr) {
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok || tcpAddr == nil {
+		return
+	}
+	s.boundMu.Lock()
+	s.boundIP = tcpAddr.IP
+	s.boundPort = tcpAddr.Port
+	if tcpAddr.IP != nil {
+		s.loopbackOnly = tcpAddr.IP.IsLoopback()
+	}
+	s.boundMu.Unlock()
+}
+
+func (s *Server) boundState() (bool, net.IP, int) {
+	s.boundMu.RLock()
+	defer s.boundMu.RUnlock()
+	return s.loopbackOnly, s.boundIP, s.boundPort
+}
+
+func parseListenIPPort(addr string) (net.IP, int) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return nil, 0
+	}
+	port := 0
+	if isValidPortStrOpts(portStr, false) {
+		for i := 0; i < len(portStr); i++ {
+			port = port*10 + int(portStr[i]-'0')
+		}
+	}
+	var ip net.IP
+	if host != "" {
+		ip = net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
+	}
+	return ip, port
 }
 
 // Handler returns the HTTP handler wrapped with security headers, CSRF origin guards, and body size caps.
@@ -153,7 +200,7 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
-func isValidPortStr(p string) bool {
+func isValidPortStrOpts(p string, allowZero bool) bool {
 	if p == "" || len(p) > 5 {
 		return false
 	}
@@ -164,6 +211,9 @@ func isValidPortStr(p string) bool {
 		}
 		n = n*10 + int(p[i]-'0')
 	}
+	if allowZero {
+		return n >= 0 && n <= 65535
+	}
 	return n >= 1 && n <= 65535
 }
 
@@ -173,7 +223,7 @@ func IsLoopbackListenAddr(addr string) bool {
 	if a == "" || strings.HasPrefix(a, ":") {
 		return false
 	}
-	host, _, ok := splitHostPortDefault(a, "80")
+	host, _, ok := splitHostPortDefaultOpts(a, "80", true)
 	if !ok {
 		return false
 	}
@@ -181,22 +231,51 @@ func IsLoopbackListenAddr(addr string) bool {
 }
 
 func splitHostPortDefault(authority, defaultPort string) (string, string, bool) {
+	return splitHostPortDefaultOpts(authority, defaultPort, false)
+}
+
+func splitHostPortDefaultOpts(authority, defaultPort string, allowZeroPort bool) (string, string, bool) {
 	a := strings.TrimSpace(authority)
-	if a == "" || strings.ContainsAny(a, " \t\r\n/@") {
+	if a == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(a); i++ {
+		b := a[i]
+		if b <= 0x20 || b >= 0x7f || b == '/' || b == '@' || b == '?' || b == '#' || b == '\\' {
+			return "", "", false
+		}
+	}
+	if strings.HasPrefix(a, "[") {
+		rb := strings.IndexByte(a, ']')
+		if rb <= 1 {
+			return "", "", false
+		}
+		inner := a[1:rb]
+		ip := net.ParseIP(inner)
+		if ip == nil || ip.To4() != nil || !strings.Contains(inner, ":") {
+			return "", "", false
+		}
+		after := a[rb+1:]
+		port := defaultPort
+		if after != "" {
+			if !strings.HasPrefix(after, ":") {
+				return "", "", false
+			}
+			port = after[1:]
+			if !isValidPortStrOpts(port, allowZeroPort) {
+				return "", "", false
+			}
+		}
+		return strings.ToLower(inner), port, true
+	}
+	if strings.ContainsAny(a, "[]") {
 		return "", "", false
 	}
 	if host, port, err := net.SplitHostPort(a); err == nil {
-		if host == "" || !isValidPortStr(port) {
+		if host == "" || strings.Contains(host, ":") || !isValidPortStrOpts(port, allowZeroPort) {
 			return "", "", false
 		}
 		return strings.ToLower(host), port, true
-	}
-	if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(a, "["), "]")
-		if inner == "" {
-			return "", "", false
-		}
-		return strings.ToLower(inner), defaultPort, true
 	}
 	if strings.Contains(a, ":") {
 		return "", "", false
@@ -204,9 +283,9 @@ func splitHostPortDefault(authority, defaultPort string) (string, string, bool) 
 	return strings.ToLower(a), defaultPort, true
 }
 
-func checkHostHeader(r *http.Request, loopbackOnly bool) error {
+func checkHostHeader(r *http.Request, loopbackOnly bool, boundIP net.IP) error {
 	if strings.TrimSpace(r.Host) == "" {
-		if loopbackOnly {
+		if loopbackOnly || (boundIP != nil && !boundIP.IsUnspecified()) {
 			return errors.New("missing Host header")
 		}
 		return nil
@@ -215,8 +294,15 @@ func checkHostHeader(r *http.Request, loopbackOnly bool) error {
 	if !ok {
 		return errors.New("invalid Host header")
 	}
-	if loopbackOnly && !isLoopbackHost(hHost) {
-		return errors.New("host header not allowed on loopback listener")
+	if loopbackOnly {
+		if !isLoopbackHost(hHost) {
+			return errors.New("host header not allowed on loopback listener")
+		}
+	} else if boundIP != nil && !boundIP.IsUnspecified() {
+		parsed := net.ParseIP(hHost)
+		if (parsed == nil || !parsed.Equal(boundIP)) && !isLoopbackHost(hHost) {
+			return errors.New("host header does not match bound address")
+		}
 	}
 	return nil
 }
@@ -227,10 +313,9 @@ func checkSameOrigin(r *http.Request) error {
 		return errors.New("duplicate Sec-Fetch-Site header")
 	}
 	if len(sfsVals) == 1 {
-		if sfs := strings.ToLower(strings.TrimSpace(sfsVals[0])); sfs != "" {
-			if sfs != "same-origin" && sfs != "none" {
-				return errors.New("cross-origin request blocked")
-			}
+		sfs := strings.ToLower(strings.TrimSpace(sfsVals[0]))
+		if sfs != "same-origin" && sfs != "none" {
+			return errors.New("cross-origin request blocked")
 		}
 	}
 	originVals := r.Header.Values("Origin")
@@ -239,15 +324,19 @@ func checkSameOrigin(r *http.Request) error {
 	}
 	if len(originVals) == 1 {
 		origin := strings.TrimSpace(originVals[0])
-		if origin == "" {
+		if origin == "" || strings.ContainsAny(origin, "?#\\@") {
 			return errors.New("invalid Origin header")
 		}
 		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || u.User != nil {
+			return errors.New("invalid Origin header")
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if (scheme != "http" && scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return errors.New("invalid Origin header")
 		}
 		defOriginPort := "80"
-		if u.Scheme == "https" {
+		if scheme == "https" {
 			defOriginPort = "443"
 		}
 		defHostPort := "80"
@@ -269,8 +358,19 @@ func checkSameOrigin(r *http.Request) error {
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+		if r.URL.Path != "/api/stream" {
+			writeDur := 10 * time.Second
+			if r.URL.Path == "/api/walls/llm/refine" {
+				writeDur = 60 * time.Second
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(writeDur))
+		}
+
 		setSecurityHeaders(w)
-		if err := checkHostHeader(r, s.loopbackOnly); err != nil {
+		loopbackOnly, boundIP, _ := s.boundState()
+		if err := checkHostHeader(r, loopbackOnly, boundIP); err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 			return
 		}
@@ -279,12 +379,8 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPatch
-		isSensitiveRead := r.Method == http.MethodGet && (r.URL.Path == "/api/state" ||
-			r.URL.Path == "/api/stream" ||
-			r.URL.Path == "/api/recordings" ||
-			r.URL.Path == "/api/walls/config" ||
-			r.URL.Path == "/api/walls/context")
-		if isMutating || isSensitiveRead {
+		isAPIRead := (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/api/")
+		if isMutating || isAPIRead {
 			if err := checkSameOrigin(r); err != nil {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 				return
@@ -380,6 +476,9 @@ func (s *Server) StartBackground(ctx context.Context) {
 
 // SwitchSource cleanly stops the previous source and starts the requested capture source.
 func (s *Server) SwitchSource(parentCtx context.Context, mode model.SourceMode, iface, udpAddr string) error {
+	s.switchMu.Lock()
+	defer s.switchMu.Unlock()
+
 	s.mu.Lock()
 	if s.sourceCancel != nil {
 		s.sourceCancel()
@@ -549,9 +648,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/walls/llm/refine", s.handleRefineLocalLLM)
 	s.mux.HandleFunc("GET /llm-worker.js", func(w http.ResponseWriter, r *http.Request) {
 		cfg := s.mapper.GetWallInferenceConfig()
-		if cfg.Mode == "browser_llm" {
-			w.Header().Set("Content-Security-Policy", workerCSPBrowserLLM)
+		if cfg.Mode != "browser_llm" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "browser LLM mode is disabled"})
+			return
 		}
+		w.Header().Set("Content-Security-Policy", workerCSPBrowserLLM)
 		w.Header().Set("Cache-Control", "no-store")
 		fileServer.ServeHTTP(w, r)
 	})
@@ -609,6 +710,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		s.subMu.Unlock()
 	}()
 
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -616,6 +720,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	// Send initial snapshot immediately.
 	if initData, err := json.Marshal(s.currentSnapshot()); err == nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", initData); err != nil {
 			return
 		}
@@ -636,11 +741,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case <-rootCtx.Done():
 			return
 		case payload := <-ch:
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
 				return
 			}
 			flusher.Flush()
 		case <-keepalive.C:
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
@@ -896,6 +1003,12 @@ func (s *Server) handleReplayRecording(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
+	if !s.replayLoading.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "recording replay load already in progress"})
+		return
+	}
+	defer s.replayLoading.Store(false)
+
 	frames, err := s.store.LoadRecording(req.Name)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
@@ -906,6 +1019,7 @@ func (s *Server) handleReplayRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.switchMu.Lock()
 	s.mu.Lock()
 	if s.sourceCancel != nil {
 		s.sourceCancel()
@@ -922,6 +1036,7 @@ func (s *Server) handleReplayRecording(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	s.mapper.ResetSignals()
+	s.switchMu.Unlock()
 
 	go func() {
 		defer func() {
@@ -1037,9 +1152,25 @@ func (s *Server) handleApplyRefinedWalls(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `expected JSON object with "walls" array`})
 		return
 	}
-	walls := make([]model.ProposedWall, 0, len(req.Walls))
-	for _, rw := range req.Walls {
-		if len(walls) >= 64 {
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = "browser_llm"
+	} else if source != "browser_llm" && source != "local_llm" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid refinement source"})
+		return
+	}
+	cfg := s.mapper.GetWallInferenceConfig()
+	if cfg.Mode != source {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "wall inference mode does not match refinement source"})
+		return
+	}
+	prealloc := len(req.Walls)
+	if prealloc > 64 {
+		prealloc = 64
+	}
+	walls := make([]model.ProposedWall, 0, prealloc)
+	for i, rw := range req.Walls {
+		if i >= 256 || len(walls) >= 64 {
 			break
 		}
 		if rw.X1 == nil || rw.Y1 == nil || rw.X2 == nil || rw.Y2 == nil {
@@ -1054,10 +1185,6 @@ func (s *Server) handleApplyRefinedWalls(w http.ResponseWriter, r *http.Request)
 			Material:   rw.Material,
 			Confidence: rw.Confidence,
 		})
-	}
-	source := "browser_llm"
-	if req.Source == "local_llm" {
-		source = "local_llm"
 	}
 	accepted, rejected, status := s.mapper.ApplyLLMRefinedWalls(source, walls, req.Model)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1112,17 +1239,33 @@ func (s *Server) handleTestLocalLLM(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSONBody(w, r, &req) {
 		return
 	}
-	ep := strings.TrimSpace(req.LocalEndpoint)
-	if ep == "" {
-		ep = s.mapper.GetWallInferenceConfig().LocalEndpoint
+	cfg := s.mapper.GetWallInferenceConfig()
+	epStr := strings.TrimSpace(req.LocalEndpoint)
+	if epStr == "" {
+		epStr = cfg.LocalEndpoint
 	}
-	if _, err := parseLoopbackEndpoint(ep); err != nil {
+	ep, err := parseLoopbackEndpoint(epStr)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	base, models, err := probeLocalLLMModels(ep)
+	if _, _, bp := s.boundState(); bp != 0 && ep.Port == bp {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "local LLM endpoint cannot target WaveMap's own listen port"})
+		return
+	}
+	if !s.llmRefineInflight.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "local LLM request already in progress"})
+		return
+	}
+	defer s.llmRefineInflight.Store(false)
+	if cfg.Mode != "local_llm" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "local LLM mode is not enabled"})
+		return
+	}
+	base, models, err := probeLocalLLMModels(r.Context(), epStr)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		log.Printf("local LLM probe failed: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "local LLM server unreachable or returned an invalid response"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1133,12 +1276,6 @@ func (s *Server) handleTestLocalLLM(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRefineLocalLLM(w http.ResponseWriter, r *http.Request) {
-	if !s.llmRefineInflight.CompareAndSwap(false, true) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "local LLM refinement already in progress"})
-		return
-	}
-	defer s.llmRefineInflight.Store(false)
-
 	var req struct {
 		LocalEndpoint string `json:"local_endpoint"`
 		LocalModel    string `json:"local_model"`
@@ -1147,22 +1284,37 @@ func (s *Server) handleRefineLocalLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.mapper.GetWallInferenceConfig()
-	ep := strings.TrimSpace(req.LocalEndpoint)
-	if ep == "" {
-		ep = cfg.LocalEndpoint
+	epStr := strings.TrimSpace(req.LocalEndpoint)
+	if epStr == "" {
+		epStr = cfg.LocalEndpoint
 	}
 	mdl := strings.TrimSpace(req.LocalModel)
 	if mdl == "" {
 		mdl = cfg.LocalModel
 	}
-	if _, err := parseLoopbackEndpoint(ep); err != nil {
+	ep, err := parseLoopbackEndpoint(epStr)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if _, _, bp := s.boundState(); bp != 0 && ep.Port == bp {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "local LLM endpoint cannot target WaveMap's own listen port"})
+		return
+	}
+	if !s.llmRefineInflight.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "local LLM refinement already in progress"})
+		return
+	}
+	defer s.llmRefineInflight.Store(false)
+	if cfg.Mode != "local_llm" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "local LLM mode is not enabled"})
+		return
+	}
 	_, sysPrompt, userPrompt := s.mapper.BuildWallLLMContext()
-	usedModel, proposals, _, err := refineWallsViaLocalLLM(ep, mdl, sysPrompt, userPrompt)
+	usedModel, proposals, _, err := refineWallsViaLocalLLM(r.Context(), epStr, mdl, sysPrompt, userPrompt)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		log.Printf("local LLM refine failed: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "local LLM refinement failed or returned an invalid response"})
 		return
 	}
 	accepted, rejected, status := s.mapper.ApplyLLMRefinedWalls("local_llm", proposals, usedModel)

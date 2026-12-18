@@ -293,9 +293,32 @@ func TestResolveTrustedBinaryRejectsWorldWritable(t *testing.T) {
 	if IsTrustedExecutablePath("relative/iw") {
 		t.Fatalf("relative path must be rejected")
 	}
+	expectedCanon, err := filepath.EvalSymlinks(good)
+	if err != nil {
+		t.Fatal(err)
+	}
 	picked, ok := ResolveTrustedBinary([]string{badWW, good})
-	if !ok || picked != good {
-		t.Fatalf("expected %s to be picked over world-writable candidate, got %q ok=%v", good, picked, ok)
+	if !ok || picked != expectedCanon {
+		t.Fatalf("expected %s to be picked over world-writable candidate, got %q ok=%v", expectedCanon, picked, ok)
+	}
+
+	// Non-sticky world-writable grandparent must also be rejected.
+	nestedParent := filepath.Join(wwDir, "safe-child")
+	if err := os.MkdirAll(nestedParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nestedParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badGrandparentBin := filepath.Join(nestedParent, "tool")
+	if err := os.WriteFile(badGrandparentBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badGrandparentBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if IsTrustedExecutablePath(badGrandparentBin) {
+		t.Fatalf("binary under non-sticky world-writable grandparent must be rejected")
 	}
 }
 
@@ -351,5 +374,11 @@ BSS 00:11:22:33:44:08(on wlan0)
 	link8, err := ParseIWLinkSamples("Connected to 00:11:22:33:44:08 (on wlan0)\n\tMLD addr: 00:11:22:33:44:08\n\tSSID: NextGen8-UHR\n\tLink 0 BSSID 00:11:22:33:44:18\n\t\tfreq: 5180.0\n\t\tsignal: -42 dBm\n\t\ttx bitrate: 5764.8 MBit/s 320MHz UHR-MCS 13 UHR-NSS 2\n", "local")
 	if err != nil || len(link8) != 1 || link8[0].WiFiGen != "Wi-Fi 8" {
 		t.Fatalf("expected Wi-Fi 8 MLO link, got %+v err=%v", link8, err)
+	}
+
+	// Adversarial non-ASCII UTF-8 lines in nmcli output must be rejected cleanly.
+	nonASCII := strings.Repeat("\u00e9", 10) + ":EvilSSID:6:2437:80\n"
+	if gotBad := ParseNMCLI(nonASCII, "local"); len(gotBad) != 0 {
+		t.Fatalf("expected non-ASCII nmcli line to be rejected, got %+v", gotBad)
 	}
 }

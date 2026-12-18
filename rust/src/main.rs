@@ -120,12 +120,24 @@ fn main() {
             eprintln!("WARNING: {msg}");
         }
     }
-    let bind_addr = if listen_addr.starts_with(':') {
+    let bind_addr = if listen_addr.trim().is_empty() {
+        "127.0.0.1:8080".to_string()
+    } else if listen_addr.starts_with(':') {
         format!("0.0.0.0{listen_addr}")
     } else {
         listen_addr.clone()
     };
-    let loopback_only = is_loopback_listen_addr(&bind_addr);
+    let listener = match TcpListener::bind(&bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("failed to bind {bind_addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let bound_addr = listener.local_addr().ok();
+    let loopback_only = bound_addr
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or_else(|| is_loopback_listen_addr(&bind_addr));
     if !loopback_only {
         eprintln!(
             "SECURITY WARNING: binding unauthenticated HTTP API to {bind_addr}; prefer 127.0.0.1:8080 or protect with a firewall/reverse proxy."
@@ -136,7 +148,9 @@ fn main() {
             "SECURITY WARNING: binding unauthenticated UDP CSI ingest to non-loopback address {udp_addr}; restrict with a firewall or bind to 127.0.0.1:5500."
         );
     }
-    let display_url = if listen_addr.starts_with(':') {
+    let display_url = if let Some(addr) = bound_addr {
+        format!("http://{addr}")
+    } else if listen_addr.starts_with(':') {
         format!("http://localhost{listen_addr}")
     } else {
         format!("http://{listen_addr}")
@@ -149,18 +163,11 @@ fn main() {
         udp_addr,
         broadcast_hz: hz,
         loopback_only,
+        bound_addr,
     }) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("failed to initialize WaveMap Rust server: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    let listener = match TcpListener::bind(&bind_addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("failed to bind {bind_addr}: {e}");
             std::process::exit(1);
         }
     };

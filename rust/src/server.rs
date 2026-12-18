@@ -25,9 +25,11 @@ const LLM_WORKER_JS: &str = include_str!("../../internal/server/web/llm-worker.j
 
 const MAX_REQUEST_LINE_BYTES: usize = 4096;
 const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_TOTAL_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_QUERY_PARAMS: usize = 64;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const READ_BODY_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_CHUNKS: usize = 4096;
 const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_CONNS: usize = 128;
@@ -43,7 +45,7 @@ Cross-Origin-Opener-Policy: same-origin\r\n\
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n";
 
 const WORKER_CSP_BROWSER_LLM: &str = "\
-Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src blob: data: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'\r\n\
+Content-Security-Policy: default-src 'none'; script-src https://cdn.jsdelivr.net/npm/ 'wasm-unsafe-eval'; worker-src 'none'; connect-src https://cdn.jsdelivr.net/npm/ https://raw.githubusercontent.com/mlc-ai/binary-mlc-llm-libs/ https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n\
 X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
 Referrer-Policy: no-referrer\r\n\
@@ -59,6 +61,7 @@ pub struct ServerConfig {
     pub udp_addr: String,
     pub broadcast_hz: u64,
     pub loopback_only: bool,
+    pub bound_addr: Option<std::net::SocketAddr>,
 }
 
 struct ActiveSourceState {
@@ -74,15 +77,19 @@ struct ActiveSourceState {
 
 pub struct AppServer {
     cfg: ServerConfig,
+    loopback_only: AtomicBool,
+    bound_addr: RwLock<Option<std::net::SocketAddr>>,
     store: Arc<Store>,
     mapper: Arc<Mapper>,
     sim: Arc<SimulatorController>,
     frame_tx: SyncSender<SignalFrame>,
+    switch_lock: Mutex<()>,
     source_state: Mutex<ActiveSourceState>,
     subscribers: Arc<Mutex<HashMap<u64, SyncSender<Arc<String>>>>>,
     next_sub_id: AtomicU64,
     active_conns: Arc<AtomicUsize>,
     llm_refine_inflight: Arc<AtomicBool>,
+    replay_loading: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -123,6 +130,11 @@ impl AppServer {
         let (frame_tx, frame_rx) = mpsc::sync_channel::<SignalFrame>(128);
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        let initial_loopback = cfg
+            .bound_addr
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or(cfg.loopback_only);
+        let initial_bound = cfg.bound_addr;
         let srv = Arc::new(Self {
             source_state: Mutex::new(ActiveSourceState {
                 mode: cfg.initial_mode,
@@ -134,15 +146,19 @@ impl AppServer {
                 replay_id: 0,
                 replay_stop: None,
             }),
+            loopback_only: AtomicBool::new(initial_loopback),
+            bound_addr: RwLock::new(initial_bound),
             cfg,
             store: store.clone(),
             mapper: mapper.clone(),
             sim,
             frame_tx,
+            switch_lock: Mutex::new(()),
             subscribers: Arc::new(Mutex::new(HashMap::new())),
             next_sub_id: AtomicU64::new(1),
             active_conns: Arc::new(AtomicUsize::new(0)),
             llm_refine_inflight: Arc::new(AtomicBool::new(false)),
+            replay_loading: Arc::new(AtomicBool::new(false)),
             shutdown: shutdown.clone(),
         });
 
@@ -208,7 +224,23 @@ impl AppServer {
         }
     }
 
+    pub fn set_bound_addr(&self, addr: std::net::SocketAddr) {
+        self.loopback_only
+            .store(addr.ip().is_loopback(), Ordering::Release);
+        let mut guard = self.bound_addr.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(addr);
+    }
+
+    fn bound_ip_and_port(&self) -> (Option<IpAddr>, u16) {
+        let guard = self.bound_addr.read().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(a) => (Some(a.ip()), a.port()),
+            None => (None, 0),
+        }
+    }
+
     pub fn switch_source(self: &Arc<Self>, mode: SourceMode, iface: String, udp_addr: String) {
+        let _switch_guard = self.switch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.source_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = st.stop.take() {
             prev.store(true, Ordering::Relaxed);
@@ -358,6 +390,9 @@ impl AppServer {
 
     /// Runs the blocking TCP HTTP/1.1 + SSE accept loop on an existing TcpListener.
     pub fn serve_listener(self: &Arc<Self>, listener: TcpListener) {
+        if let Ok(local) = listener.local_addr() {
+            self.set_bound_addr(local);
+        }
         let _ = listener.set_nonblocking(true);
         while !self.shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -366,7 +401,8 @@ impl AppServer {
                     if prev >= MAX_CONCURRENT_CONNS {
                         self.active_conns.fetch_sub(1, Ordering::Relaxed);
                         let (code, ct, body) = json_err(503, "server busy");
-                        // Best-effort non-blocking 503 so slow clients cannot stall the accept loop.
+                        // Explicitly set non-blocking on accepted socket (Linux does not inherit O_NONBLOCK).
+                        let _ = stream.set_nonblocking(true);
                         let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
                         continue;
                     }
@@ -401,29 +437,43 @@ impl AppServer {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "http-client".into());
 
-        let req = match read_http_request(&mut stream) {
-            Ok(r) => r,
-            Err(HttpReadError::Closed) => return,
-            Err(err) => {
-                let (code, ct, body) = match err {
-                    HttpReadError::PayloadTooLarge => json_err(413, "request body too large"),
-                    HttpReadError::HeaderTooLarge => json_err(431, "request headers too large"),
-                    HttpReadError::RequestTimeout => json_err(408, "request timeout"),
-                    HttpReadError::BadRequest | HttpReadError::Closed => {
-                        json_err(400, "malformed HTTP request")
-                    }
-                };
-                let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
+        let deadline = Instant::now() + REQUEST_READ_DEADLINE;
+        let req = {
+            let mut reader = BufReader::new(&mut stream);
+            let head = match read_http_headers(&mut reader, deadline) {
+                Ok(h) => h,
+                Err(HttpReadError::Closed) => return,
+                Err(err) => {
+                    drop(reader);
+                    send_http_read_err(&mut stream, err);
+                    return;
+                }
+            };
+
+            // Enforce Host and same-origin guards BEFORE emitting 100 Continue or reading the body.
+            if let Err((status, content_type, body)) = self.check_head_guards(&head.method, &head.path, &head.headers) {
+                drop(reader);
+                let _ = write_http_response(&mut stream, status, content_type, body.as_bytes());
                 let _ = stream.shutdown(std::net::Shutdown::Write);
                 return;
             }
-        };
 
-        if let Err((status, content_type, body)) = self.check_request_guards(&req) {
-            let _ = write_http_response(&mut stream, status, content_type, body.as_bytes());
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            return;
-        }
+            match read_http_body(&mut reader, &head, deadline) {
+                Ok(body) => HttpRequest {
+                    method: head.method,
+                    path: head.path,
+                    query: head.query,
+                    headers: head.headers,
+                    body,
+                },
+                Err(HttpReadError::Closed) => return,
+                Err(err) => {
+                    drop(reader);
+                    send_http_read_err(&mut stream, err);
+                    return;
+                }
+            }
+        };
 
         if req.method == "GET" && req.path == "/api/stream" {
             self.handle_sse(stream);
@@ -431,12 +481,17 @@ impl AppServer {
         }
 
         if req.method == "GET" && req.path == "/llm-worker.js" {
-            let hdrs = self.worker_security_headers();
+            let cfg = self.mapper.get_wall_inference_config();
+            if cfg.mode != "browser_llm" {
+                let (code, ct, body) = json_err(403, "browser LLM mode is disabled");
+                let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
+                return;
+            }
             let _ = write_http_response_with_headers(
                 &mut stream,
                 200,
                 "application/javascript; charset=utf-8",
-                hdrs,
+                WORKER_CSP_BROWSER_LLM,
                 LLM_WORKER_JS.as_bytes(),
             );
             return;
@@ -446,6 +501,7 @@ impl AppServer {
         let _ = write_http_response(&mut stream, status, content_type, body.as_bytes());
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn worker_security_headers(&self) -> &'static str {
         let cfg = self.mapper.get_wall_inference_config();
         if cfg.mode == "browser_llm" {
@@ -455,22 +511,25 @@ impl AppServer {
         }
     }
 
-    fn check_request_guards(&self, req: &HttpRequest) -> Result<(), (u16, &'static str, String)> {
-        check_host_header(req, self.cfg.loopback_only)?;
-        let is_mutating = matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
-        let is_sensitive_read = req.method == "GET"
-            && matches!(
-                req.path.as_str(),
-                "/api/state"
-                    | "/api/stream"
-                    | "/api/recordings"
-                    | "/api/walls/config"
-                    | "/api/walls/context"
-            );
-        if is_mutating || is_sensitive_read {
-            check_same_origin(req)?;
+    fn check_head_guards(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<(), (u16, &'static str, String)> {
+        let loopback_only = self.loopback_only.load(Ordering::Acquire);
+        let (bound_ip, _) = self.bound_ip_and_port();
+        check_host_header(headers, loopback_only, bound_ip)?;
+        let is_mutating = matches!(method, "POST" | "PUT" | "DELETE" | "PATCH");
+        let is_api_read = matches!(method, "GET" | "HEAD") && path.starts_with("/api/");
+        if is_mutating || is_api_read {
+            check_same_origin(headers)?;
         }
         Ok(())
+    }
+
+    fn check_request_guards(&self, req: &HttpRequest) -> Result<(), (u16, &'static str, String)> {
+        self.check_head_guards(&req.method, &req.path, &req.headers)
     }
 
     fn handle_sse(self: &Arc<Self>, mut stream: TcpStream) {
@@ -545,7 +604,14 @@ impl AppServer {
             ("GET", "/") | ("GET", "/index.html") => (200, "text/html; charset=utf-8", INDEX_HTML.into()),
             ("GET", "/styles.css") => (200, "text/css; charset=utf-8", STYLES_CSS.into()),
             ("GET", "/app.js") => (200, "application/javascript; charset=utf-8", APP_JS.into()),
-            ("GET", "/llm-worker.js") => (200, "application/javascript; charset=utf-8", LLM_WORKER_JS.into()),
+            ("GET", "/llm-worker.js") => {
+                let cfg = self.mapper.get_wall_inference_config();
+                if cfg.mode != "browser_llm" {
+                    json_err(403, "browser LLM mode is disabled")
+                } else {
+                    (200, "application/javascript; charset=utf-8", LLM_WORKER_JS.into())
+                }
+            }
 
             ("GET", "/api/health") => {
                 let mut m = Json::obj();
@@ -817,6 +883,14 @@ impl AppServer {
                 let Ok(j) = json::parse(&req.body) else {
                     return json_err(400, "invalid JSON");
                 };
+                if self
+                    .replay_loading
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return json_err(429, "recording replay load already in progress");
+                }
+                let _load_guard = InflightGuard(self.replay_loading.clone());
                 let name = j.get_str("name").unwrap_or("");
                 let frames = match self.store.load_recording(name) {
                     Ok(f) => f,
@@ -827,6 +901,7 @@ impl AppServer {
                 }
                 let frame_count = frames.len();
                 let replay_stop = Arc::new(AtomicBool::new(false));
+                let _switch_guard = self.switch_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let my_replay_id = {
                     let mut st = self.source_state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(s) = st.stop.take() {
@@ -841,6 +916,7 @@ impl AppServer {
                     st.replay_id
                 };
                 self.mapper.reset_signals();
+                drop(_switch_guard);
 
                 let srv = self.clone();
                 thread::spawn(move || {
@@ -852,7 +928,7 @@ impl AppServer {
                         }
                         let mut delay_ms = 120u64;
                         if i + 1 < frames.len() {
-                            let delta = frames[i + 1].timestamp_ms - frames[i].timestamp_ms;
+                            let delta = frames[i + 1].timestamp_ms.saturating_sub(frames[i].timestamp_ms);
                             if delta > 20 && delta < 1500 {
                                 delay_ms = delta as u64;
                             }
@@ -860,7 +936,17 @@ impl AppServer {
                         let mut fr = frames[i].clone();
                         fr.timestamp_ms = now_ms();
                         let _ = srv.frame_tx.try_send(fr);
-                        thread::sleep(Duration::from_millis(delay_ms));
+                        let mut remaining = delay_ms;
+                        while remaining > 0 {
+                            if replay_stop.load(Ordering::Relaxed)
+                                || srv.shutdown.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            let step = remaining.min(25);
+                            thread::sleep(Duration::from_millis(step));
+                            remaining -= step;
+                        }
                     }
                     if let Ok(mut st) = srv.source_state.lock() {
                         if st.replay_id == my_replay_id {
@@ -925,10 +1011,15 @@ impl AppServer {
                 let Ok(j) = json::parse(&req.body) else {
                     return json_err(400, "invalid JSON");
                 };
-                let source = match j.get_str("source").unwrap_or("browser_llm") {
+                let source = match j.get_str("source").unwrap_or("").trim() {
+                    "" | "browser_llm" => "browser_llm",
                     "local_llm" => "local_llm",
-                    _ => "browser_llm",
+                    _ => return json_err(400, "invalid refinement source"),
                 };
+                let cfg = self.mapper.get_wall_inference_config();
+                if cfg.mode != source {
+                    return json_err(409, "wall inference mode does not match refinement source");
+                }
                 let model_label = j.get_str("model").unwrap_or("");
                 let proposed = match crate::llm::parse_proposed_walls_json(&j) {
                     Ok(w) => w,
@@ -950,7 +1041,6 @@ impl AppServer {
             }
 
             ("POST", "/api/walls/llm/test") => {
-                let cfg = self.mapper.get_wall_inference_config();
                 let parsed_req = if req.body.trim().is_empty() {
                     None
                 } else {
@@ -959,13 +1049,30 @@ impl AppServer {
                         Err(_) => return json_err(400, "invalid JSON"),
                     }
                 };
+                let cfg = self.mapper.get_wall_inference_config();
                 let req_ep = parsed_req
                     .as_ref()
                     .and_then(|j| j.get_str("local_endpoint").map(str::to_string))
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(cfg.local_endpoint);
-                if let Err(msg) = crate::llm::parse_loopback_endpoint(&req_ep) {
-                    return json_err(400, &msg);
+                let ep = match crate::llm::parse_loopback_endpoint(&req_ep) {
+                    Ok(e) => e,
+                    Err(msg) => return json_err(400, &msg),
+                };
+                let (_, bound_port) = self.bound_ip_and_port();
+                if bound_port != 0 && ep.connect_addr.port() == bound_port {
+                    return json_err(400, "local LLM endpoint cannot target WaveMap's own listen port");
+                }
+                if self
+                    .llm_refine_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return json_err(429, "local LLM request already in progress");
+                }
+                let _inflight = InflightGuard(self.llm_refine_inflight.clone());
+                if cfg.mode != "local_llm" {
+                    return json_err(409, "local LLM mode is not enabled");
                 }
                 match crate::llm::probe_local_llm_models(&req_ep) {
                     Ok((endpoint, models)) => {
@@ -978,21 +1085,14 @@ impl AppServer {
                         );
                         (200, "application/json", Json::Obj(m).to_json_string())
                     }
-                    Err(msg) => json_err(502, &msg),
+                    Err(msg) => {
+                        eprintln!("local LLM probe failed: {msg}");
+                        json_err(502, "local LLM server unreachable or returned an invalid response")
+                    }
                 }
             }
 
             ("POST", "/api/walls/llm/refine") => {
-                if self
-                    .llm_refine_inflight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return json_err(429, "local LLM refinement already in progress");
-                }
-                let _inflight = InflightGuard(self.llm_refine_inflight.clone());
-
-                let cfg = self.mapper.get_wall_inference_config();
                 let parsed_req = if req.body.trim().is_empty() {
                     None
                 } else {
@@ -1001,6 +1101,7 @@ impl AppServer {
                         Err(_) => return json_err(400, "invalid JSON"),
                     }
                 };
+                let cfg = self.mapper.get_wall_inference_config();
                 let req_ep = parsed_req
                     .as_ref()
                     .and_then(|j| j.get_str("local_endpoint").map(str::to_string))
@@ -1012,8 +1113,24 @@ impl AppServer {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(cfg.local_model);
 
-                if let Err(msg) = crate::llm::parse_loopback_endpoint(&req_ep) {
-                    return json_err(400, &msg);
+                let ep = match crate::llm::parse_loopback_endpoint(&req_ep) {
+                    Ok(e) => e,
+                    Err(msg) => return json_err(400, &msg),
+                };
+                let (_, bound_port) = self.bound_ip_and_port();
+                if bound_port != 0 && ep.connect_addr.port() == bound_port {
+                    return json_err(400, "local LLM endpoint cannot target WaveMap's own listen port");
+                }
+                if self
+                    .llm_refine_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return json_err(429, "local LLM refinement already in progress");
+                }
+                let _inflight = InflightGuard(self.llm_refine_inflight.clone());
+                if cfg.mode != "local_llm" {
+                    return json_err(409, "local LLM mode is not enabled");
                 }
                 let (_, system_prompt, user_prompt) = self.mapper.build_wall_llm_context();
                 match crate::llm::refine_walls_via_local_llm(
@@ -1041,7 +1158,10 @@ impl AppServer {
                         m.insert("status".into(), status.to_json());
                         (200, "application/json", Json::Obj(m).to_json_string())
                     }
-                    Err(msg) => json_err(502, &msg),
+                    Err(msg) => {
+                        eprintln!("local LLM refine failed: {msg}");
+                        json_err(502, "local LLM refinement failed or returned an invalid response")
+                    }
                 }
             }
 
@@ -1068,6 +1188,17 @@ fn json_err(code: u16, msg: &str) -> (u16, &'static str, String) {
     (code, "application/json", Json::Obj(m).to_json_string())
 }
 
+struct HttpHead {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    version: String,
+    content_length: Option<usize>,
+    is_chunked: bool,
+    expect_continue: bool,
+}
+
 struct HttpRequest {
     method: String,
     path: String,
@@ -1082,6 +1213,21 @@ enum HttpReadError {
     PayloadTooLarge,
     HeaderTooLarge,
     RequestTimeout,
+    ExpectationFailed,
+}
+
+fn send_http_read_err(stream: &mut TcpStream, err: HttpReadError) {
+    let (code, ct, body) = match err {
+        HttpReadError::PayloadTooLarge => json_err(413, "request body too large"),
+        HttpReadError::HeaderTooLarge => json_err(431, "request headers too large"),
+        HttpReadError::RequestTimeout => json_err(408, "request timeout"),
+        HttpReadError::ExpectationFailed => json_err(417, "expectation failed"),
+        HttpReadError::BadRequest | HttpReadError::Closed => {
+            json_err(400, "malformed HTTP request")
+        }
+    };
+    let _ = write_http_response(stream, code, ct, body.as_bytes());
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1102,25 +1248,40 @@ pub fn is_loopback_listen_addr(addr: &str) -> bool {
     if a.is_empty() || a.starts_with(':') {
         return false;
     }
-    match split_host_port(a, "80") {
+    match split_host_port_opts(a, "80", true) {
         Some((h, _)) => is_loopback_host(&h),
         None => false,
     }
 }
 
-fn check_host_header(req: &HttpRequest, loopback_only: bool) -> Result<(), (u16, &'static str, String)> {
-    match req.headers.get("host") {
+fn check_host_header(
+    headers: &HashMap<String, String>,
+    loopback_only: bool,
+    bound_ip: Option<IpAddr>,
+) -> Result<(), (u16, &'static str, String)> {
+    match headers.get("host") {
         Some(host_hdr) => {
             let Some((h_host, _)) = split_host_port(host_hdr, "80") else {
                 return Err(json_err(403, "invalid Host header"));
             };
-            if loopback_only && !is_loopback_host(&h_host) {
-                return Err(json_err(403, "host header not allowed on loopback listener"));
+            if loopback_only {
+                if !is_loopback_host(&h_host) {
+                    return Err(json_err(403, "host header not allowed on loopback listener"));
+                }
+            } else if let Some(ip) = bound_ip.filter(|ip| !ip.is_unspecified()) {
+                let bare = h_host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&h_host);
+                let matches_bound = bare.parse::<IpAddr>().map(|parsed| parsed == ip).unwrap_or(false);
+                if !matches_bound && !is_loopback_host(&h_host) {
+                    return Err(json_err(403, "host header does not match bound address"));
+                }
             }
             Ok(())
         }
         None => {
-            if loopback_only {
+            if loopback_only || bound_ip.map(|ip| !ip.is_unspecified()).unwrap_or(false) {
                 Err(json_err(403, "missing Host header"))
             } else {
                 Ok(())
@@ -1130,19 +1291,33 @@ fn check_host_header(req: &HttpRequest, loopback_only: bool) -> Result<(), (u16,
 }
 
 fn split_host_port(authority: &str, default_port: &str) -> Option<(String, String)> {
+    split_host_port_opts(authority, default_port, false)
+}
+
+fn split_host_port_opts(
+    authority: &str,
+    default_port: &str,
+    allow_zero_port: bool,
+) -> Option<(String, String)> {
     let a = authority.trim();
-    if a.is_empty() || a.bytes().any(|b| b <= 0x20 || b == b'/' || b == b'@') {
+    if a.is_empty()
+        || a.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'@' | b'?' | b'#' | b'\\')
+        })
+    {
         return None;
     }
     let valid_port = |p: &str| -> bool {
         !p.is_empty()
             && p.len() <= 5
             && p.bytes().all(|b| b.is_ascii_digit())
-            && p.parse::<u16>().map(|n| n >= 1).unwrap_or(false)
+            && p.parse::<u16>()
+                .map(|n| allow_zero_port || n >= 1)
+                .unwrap_or(false)
     };
     if let Some(rest) = a.strip_prefix('[') {
         let (ip, after) = rest.split_once(']')?;
-        if ip.is_empty() {
+        if ip.is_empty() || ip.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
         let port = if let Some(p) = after.strip_prefix(':') {
@@ -1157,11 +1332,11 @@ fn split_host_port(authority: &str, default_port: &str) -> Option<(String, Strin
         };
         return Some((format!("[{}]", ip.to_ascii_lowercase()), port.to_string()));
     }
+    if a.contains('[') || a.contains(']') {
+        return None;
+    }
     if let Some((h, p)) = a.rsplit_once(':') {
-        if h.contains(':') {
-            return Some((a.to_ascii_lowercase(), default_port.to_string()));
-        }
-        if h.is_empty() || !valid_port(p) {
+        if h.contains(':') || h.is_empty() || !valid_port(p) {
             return None;
         }
         return Some((h.to_ascii_lowercase(), p.to_string()));
@@ -1169,29 +1344,40 @@ fn split_host_port(authority: &str, default_port: &str) -> Option<(String, Strin
     Some((a.to_ascii_lowercase(), default_port.to_string()))
 }
 
-fn check_same_origin(req: &HttpRequest) -> Result<(), (u16, &'static str, String)> {
-    if let Some(sfs) = req.headers.get("sec-fetch-site") {
+fn check_same_origin(headers: &HashMap<String, String>) -> Result<(), (u16, &'static str, String)> {
+    if let Some(sfs) = headers.get("sec-fetch-site") {
         let v = sfs.trim().to_ascii_lowercase();
-        if !v.is_empty() && v != "same-origin" && v != "none" {
+        if v != "same-origin" && v != "none" {
             return Err(json_err(403, "cross-origin request blocked"));
         }
     }
-    if let Some(origin) = req.headers.get("origin") {
+    if let Some(origin) = headers.get("origin") {
         let o = origin.trim();
-        let (scheme_port, rest) = if o.len() > 7 && o[..7].eq_ignore_ascii_case("http://") {
+        let bytes = o.as_bytes();
+        let (scheme_port, rest) = if bytes
+            .get(..7)
+            .map(|p| p.eq_ignore_ascii_case(b"http://"))
+            .unwrap_or(false)
+            && bytes.len() > 7
+        {
             ("80", &o[7..])
-        } else if o.len() > 8 && o[..8].eq_ignore_ascii_case("https://") {
+        } else if bytes
+            .get(..8)
+            .map(|p| p.eq_ignore_ascii_case(b"https://"))
+            .unwrap_or(false)
+            && bytes.len() > 8
+        {
             ("443", &o[8..])
         } else {
             return Err(json_err(403, "invalid Origin header"));
         };
-        if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        if rest.bytes().any(|b| matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@')) {
             return Err(json_err(403, "invalid Origin header"));
         }
         let Some((o_host, o_port)) = split_host_port(rest, scheme_port) else {
             return Err(json_err(403, "invalid Origin header"));
         };
-        let Some(host_hdr) = req.headers.get("host") else {
+        let Some(host_hdr) = headers.get("host") else {
             return Err(json_err(403, "missing Host header"));
         };
         // WaveMap's direct listener serves plain HTTP, so an omitted Host port defaults to 80 (never Origin's 443).
@@ -1299,13 +1485,15 @@ fn read_bounded_line<R: DeadlineRead>(
         .map_err(|_| HttpReadError::BadRequest)
 }
 
-fn read_exact_deadline<R: DeadlineRead>(
+fn read_exact_incremental<R: DeadlineRead>(
     reader: &mut BufReader<R>,
-    dst: &mut [u8],
+    out: &mut Vec<u8>,
+    expected_len: usize,
     deadline: Instant,
 ) -> Result<(), HttpReadError> {
-    let mut filled = 0usize;
-    while filled < dst.len() {
+    let mut remaining = expected_len;
+    let mut scratch = [0u8; READ_BODY_CHUNK_BYTES];
+    while remaining > 0 {
         let now = Instant::now();
         if now >= deadline {
             return Err(HttpReadError::RequestTimeout);
@@ -1313,9 +1501,13 @@ fn read_exact_deadline<R: DeadlineRead>(
         reader
             .get_mut()
             .set_deadline_timeout(deadline.saturating_duration_since(now));
-        match reader.read(&mut dst[filled..]) {
+        let want = remaining.min(scratch.len());
+        match reader.read(&mut scratch[..want]) {
             Ok(0) => return Err(HttpReadError::BadRequest),
-            Ok(n) => filled += n,
+            Ok(n) => {
+                out.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -1329,21 +1521,29 @@ fn read_exact_deadline<R: DeadlineRead>(
     Ok(())
 }
 
-fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpReadError> {
-    let deadline = Instant::now() + REQUEST_READ_DEADLINE;
-    let mut reader = BufReader::new(stream);
+fn read_http_headers<R: DeadlineRead>(
+    reader: &mut BufReader<R>,
+    deadline: Instant,
+) -> Result<HttpHead, HttpReadError> {
     let Some(req_line) = read_bounded_line(
-        &mut reader,
+        reader,
         MAX_REQUEST_LINE_BYTES,
         deadline,
         HttpReadError::HeaderTooLarge,
     )? else {
         return Err(HttpReadError::Closed);
     };
+    let mut total_header_bytes = req_line.len();
+    if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
+        return Err(HttpReadError::HeaderTooLarge);
+    }
     let clean_req = req_line
         .strip_suffix("\r\n")
         .or_else(|| req_line.strip_suffix('\n'))
         .ok_or(HttpReadError::BadRequest)?;
+    if clean_req.contains('\r') {
+        return Err(HttpReadError::BadRequest);
+    }
     let mut parts = clean_req.split(' ');
     let (Some(method_raw), Some(raw_target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -1354,7 +1554,7 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
         || !method_raw.bytes().all(is_http_tchar)
         || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
         || !raw_target.starts_with('/')
-        || raw_target.bytes().any(|b| b < 0x21 || b == 0x7f)
+        || raw_target.bytes().any(|b| b < 0x21 || b >= 0x7f)
     {
         return Err(HttpReadError::BadRequest);
     }
@@ -1371,7 +1571,7 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
     let mut header_count = 0;
     loop {
         let Some(line) = read_bounded_line(
-            &mut reader,
+            reader,
             MAX_HEADER_LINE_BYTES,
             deadline,
             HttpReadError::HeaderTooLarge,
@@ -1379,6 +1579,10 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
             // EOF before terminating blank line must be rejected, never executed.
             return Err(HttpReadError::BadRequest);
         };
+        total_header_bytes = total_header_bytes.saturating_add(line.len());
+        if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Err(HttpReadError::HeaderTooLarge);
+        }
         if line == "\r\n" || line == "\n" {
             break;
         }
@@ -1393,14 +1597,17 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
             .strip_suffix("\r\n")
             .or_else(|| line.strip_suffix('\n'))
             .ok_or(HttpReadError::BadRequest)?;
+        if clean_line.contains('\r') {
+            return Err(HttpReadError::BadRequest);
+        }
         let Some((k, v)) = clean_line.split_once(':') else {
             return Err(HttpReadError::BadRequest);
         };
-        // RFC 9112 section 5.1: reject whitespace or non-tchar in header field-name (no obs-fold / space before ':').
+        // RFC 9112 section 5.1: reject whitespace or non-tchar in header field-name and non-ASCII bytes in values.
         if k.is_empty() || !k.bytes().all(is_http_tchar) {
             return Err(HttpReadError::BadRequest);
         }
-        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b >= 0x7f) {
             return Err(HttpReadError::BadRequest);
         }
         let key = k.to_ascii_lowercase();
@@ -1420,13 +1627,15 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
             }
             content_length = Some(parsed);
         } else if key == "transfer-encoding" {
-            if is_chunked || !val.eq_ignore_ascii_case("chunked") {
+            if version != "HTTP/1.1" || is_chunked || !val.eq_ignore_ascii_case("chunked") {
                 return Err(HttpReadError::BadRequest);
             }
             is_chunked = true;
         } else if key == "expect" {
             if val.eq_ignore_ascii_case("100-continue") {
                 expect_continue = true;
+            } else if !val.is_empty() {
+                return Err(HttpReadError::ExpectationFailed);
             }
         } else if matches!(key.as_str(), "host" | "origin" | "sec-fetch-site" | "content-type") {
             if key != "content-type" && headers.contains_key(&key) {
@@ -1445,26 +1654,51 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
         return Err(HttpReadError::BadRequest);
     }
 
-    if expect_continue && version == "HTTP/1.1" && (is_chunked || content_length.unwrap_or(0) > 0) {
+    Ok(HttpHead {
+        method,
+        path,
+        query,
+        headers,
+        version: version.to_string(),
+        content_length,
+        is_chunked,
+        expect_continue,
+    })
+}
+
+fn read_http_body<R: DeadlineRead>(
+    reader: &mut BufReader<R>,
+    head: &HttpHead,
+    deadline: Instant,
+) -> Result<String, HttpReadError> {
+    if head.expect_continue
+        && head.version == "HTTP/1.1"
+        && (head.is_chunked || head.content_length.unwrap_or(0) > 0)
+    {
         reader.get_mut().send_continue_100();
     }
 
-    let body = if is_chunked {
+    if head.is_chunked {
         let mut buf = Vec::new();
         let mut chunk_count = 0usize;
         loop {
             let Some(size_line) = read_bounded_line(
-                &mut reader,
+                reader,
                 128,
                 deadline,
                 HttpReadError::BadRequest,
             )? else {
                 return Err(HttpReadError::BadRequest);
             };
-            let clean_size = size_line
-                .strip_suffix("\r\n")
-                .or_else(|| size_line.strip_suffix('\n'))
-                .ok_or(HttpReadError::BadRequest)?;
+            let Some(clean_size) = size_line.strip_suffix("\r\n") else {
+                return Err(HttpReadError::BadRequest);
+            };
+            if clean_size
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b >= 0x7f)
+            {
+                return Err(HttpReadError::BadRequest);
+            }
             let size_hex = clean_size
                 .split(';')
                 .next()
@@ -1478,19 +1712,33 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
             }
             let size = usize::from_str_radix(size_hex, 16).map_err(|_| HttpReadError::BadRequest)?;
             if size == 0 {
-                // Consume optional trailer headers and mandatory terminating blank line.
+                // Consume optional trailer headers and mandatory terminating CRLF blank line.
                 let mut trailers = 0usize;
+                let mut trailer_bytes = 0usize;
                 loop {
                     let Some(tline) = read_bounded_line(
-                        &mut reader,
+                        reader,
                         MAX_HEADER_LINE_BYTES,
                         deadline,
                         HttpReadError::BadRequest,
                     )? else {
                         return Err(HttpReadError::BadRequest);
                     };
-                    if tline == "\r\n" || tline == "\n" {
+                    trailer_bytes = trailer_bytes.saturating_add(tline.len());
+                    if trailer_bytes > MAX_TOTAL_HEADER_BYTES {
+                        return Err(HttpReadError::HeaderTooLarge);
+                    }
+                    if tline == "\r\n" {
                         break;
+                    }
+                    let Some(clean_trailer) = tline.strip_suffix("\r\n") else {
+                        return Err(HttpReadError::BadRequest);
+                    };
+                    if clean_trailer
+                        .bytes()
+                        .any(|b| (b < 0x20 && b != b'\t') || b >= 0x7f)
+                    {
+                        return Err(HttpReadError::BadRequest);
                     }
                     trailers += 1;
                     if trailers > MAX_HEADERS {
@@ -1506,35 +1754,40 @@ fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpRead
             if size > MAX_BODY_BYTES || buf.len().saturating_add(size) > MAX_BODY_BYTES {
                 return Err(HttpReadError::PayloadTooLarge);
             }
-            let start = buf.len();
-            buf.resize(start + size, 0);
-            read_exact_deadline(&mut reader, &mut buf[start..start + size], deadline)?;
+            read_exact_incremental(reader, &mut buf, size, deadline)?;
             let Some(crlf) = read_bounded_line(
-                &mut reader,
+                reader,
                 16,
                 deadline,
                 HttpReadError::BadRequest,
             )? else {
                 return Err(HttpReadError::BadRequest);
             };
-            if crlf != "\r\n" && crlf != "\n" {
+            if crlf != "\r\n" {
                 return Err(HttpReadError::BadRequest);
             }
         }
-        String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)?
-    } else if let Some(cl) = content_length.filter(|&n| n > 0) {
-        let mut buf = vec![0u8; cl];
-        read_exact_deadline(&mut reader, &mut buf, deadline)?;
-        String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)?
+        String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)
+    } else if let Some(cl) = head.content_length.filter(|&n| n > 0) {
+        let mut buf = Vec::with_capacity(cl.min(READ_BODY_CHUNK_BYTES));
+        read_exact_incremental(reader, &mut buf, cl, deadline)?;
+        String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)
     } else {
-        String::new()
-    };
+        Ok(String::new())
+    }
+}
 
+#[cfg(test)]
+fn read_http_request<R: DeadlineRead>(stream: R) -> Result<HttpRequest, HttpReadError> {
+    let deadline = Instant::now() + REQUEST_READ_DEADLINE;
+    let mut reader = BufReader::new(stream);
+    let head = read_http_headers(&mut reader, deadline)?;
+    let body = read_http_body(&mut reader, &head, deadline)?;
     Ok(HttpRequest {
-        method,
-        path,
-        query,
-        headers,
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        headers: head.headers,
         body,
     })
 }
@@ -1602,7 +1855,9 @@ fn write_http_response_with_headers<W: Write>(
         403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        417 => "Expectation Failed",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
@@ -1663,6 +1918,7 @@ mod tests {
             udp_addr: ":0".into(),
             broadcast_hz: 10,
             loopback_only: true,
+            bound_addr: None,
         })
         .expect("create server");
 
@@ -1723,6 +1979,7 @@ mod tests {
             udp_addr: "127.0.0.1:0".into(),
             broadcast_hz: 10,
             loopback_only: true,
+            bound_addr: Some("127.0.0.1:8080".parse().unwrap()),
         })
         .expect("create server");
 
@@ -1891,6 +2148,8 @@ mod tests {
             srv.worker_security_headers().contains("script-src 'self';"),
             "default edge mode must keep strict worker CSP"
         );
+        let (code, _, _) = srv.route_request(&mk_req("GET", "/llm-worker.js", ""), "127.0.0.1");
+        assert_eq!(code, 403, "GET /llm-worker.js must return 403 when browser_llm is disabled");
 
         // Reject SSRF / non-loopback local_endpoint on /api/walls/config and /api/walls/llm/test.
         let (code, _, _) = srv.route_request(
@@ -2038,6 +2297,126 @@ mod tests {
                 let _ = mock_handle.join();
             }
         }
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rust_server_pass6_security_regressions() {
+        let tmp = std::env::temp_dir().join(format!("wavemap-rust-sec6-{}", now_ms()));
+        let srv = AppServer::new(ServerConfig {
+            data_dir: tmp.to_string_lossy().to_string(),
+            initial_mode: SourceMode::Simulator,
+            interface: String::new(),
+            udp_addr: "127.0.0.1:0".into(),
+            broadcast_hz: 10,
+            loopback_only: true,
+            bound_addr: Some("127.0.0.1:8080".parse().unwrap()),
+        })
+        .expect("create server");
+
+        // 1. Non-ASCII Origin header must return 403 cleanly (zero UTF-8 char-boundary panic).
+        let mut utf8_origin = mk_req("POST", "/api/source", r#"{"mode":"simulator"}"#);
+        utf8_origin
+            .headers
+            .insert("origin".into(), "http://\u{00e9}evil".into());
+        assert_eq!(srv.route_request(&utf8_origin, "127.0.0.1").0, 403);
+
+        let mut utf8_prefix = mk_req("POST", "/api/source", r#"{"mode":"simulator"}"#);
+        utf8_prefix
+            .headers
+            .insert("origin".into(), "\u{00e9}\u{00e9}\u{00e9}\u{00e9}12345".into());
+        assert_eq!(srv.route_request(&utf8_prefix, "127.0.0.1").0, 403);
+
+        // 2. Empty Sec-Fetch-Site fails closed (403); bracketed non-IPv6 Host/Origin rejected (403).
+        let mut empty_sfs = mk_req("GET", "/api/state", "");
+        empty_sfs.headers.insert("sec-fetch-site".into(), "".into());
+        assert_eq!(srv.check_request_guards(&empty_sfs).unwrap_err().0, 403);
+
+        let mut bad_bracket_host = mk_req("GET", "/api/state", "");
+        bad_bracket_host.headers.insert("host".into(), "[127.0.0.1]:8080".into());
+        assert_eq!(srv.check_request_guards(&bad_bracket_host).unwrap_err().0, 403);
+
+        // 3. Cross-site GET /api/health and HEAD /api/state must be blocked with 403.
+        for (m, p) in [("GET", "/api/health"), ("HEAD", "/api/state"), ("HEAD", "/api/health")] {
+            let mut cs = mk_req(m, p, "");
+            cs.headers.insert("sec-fetch-site".into(), "cross-site".into());
+            assert_eq!(
+                srv.check_request_guards(&cs).unwrap_err().0,
+                403,
+                "cross-site {m} {p} must be blocked"
+            );
+        }
+
+        // 4. Mode gates (409 Conflict) and self-port LLM SSRF loop block (400).
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/refined", r#"{"source":"browser_llm","walls":[]}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 409, "POST /api/walls/refined in edge mode must return 409");
+
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/llm/test", r#"{"local_endpoint":"http://127.0.0.1:8080"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 400, "LLM probe targeting WaveMap own listen port must return 400");
+
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/llm/test", r#"{"local_endpoint":"http://127.0.0.1:1234"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 409, "POST /api/walls/llm/test in edge mode must return 409");
+
+        srv.llm_refine_inflight.store(true, Ordering::SeqCst);
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/llm/test", r#"{"local_endpoint":"http://127.0.0.1:1234"}"#),
+            "127.0.0.1",
+        );
+        srv.llm_refine_inflight.store(false, Ordering::SeqCst);
+        assert_eq!(code, 429, "concurrent llm/test must share single-flight 429 guard");
+
+        // 5. Wire parser regressions: non-ASCII header value, HTTP/1.0 TE, unknown Expect (417), total header cap (431).
+        let non_ascii_hdr = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://\xc3\xa9evil\r\n\r\n";
+        assert!(matches!(read_http_request(&non_ascii_hdr[..]), Err(HttpReadError::BadRequest)));
+
+        let http10_te = b"POST /api/ingest HTTP/1.0\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(matches!(read_http_request(&http10_te[..]), Err(HttpReadError::BadRequest)));
+
+        let unknown_expect = b"POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nExpect: bogus\r\n\r\n";
+        assert!(matches!(read_http_request(&unknown_expect[..]), Err(HttpReadError::ExpectationFailed)));
+
+        let mut big_hdrs = String::from("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n");
+        for i in 0..8 {
+            big_hdrs.push_str(&format!("X-Pad-{i}: {}\r\n", "a".repeat(2500)));
+        }
+        big_hdrs.push_str("\r\n");
+        assert!(matches!(read_http_request(big_hdrs.as_bytes()), Err(HttpReadError::HeaderTooLarge)));
+
+        // 6. Ephemeral loopback listen addresses (:0) and explicit LAN IP Host protection.
+        assert!(is_loopback_listen_addr("127.0.0.1:0"));
+        assert!(is_loopback_listen_addr("[::1]:0"));
+        assert!(is_loopback_listen_addr("localhost:0"));
+
+        let lan_tmp = std::env::temp_dir().join(format!("wavemap-rust-lan-{}", now_ms()));
+        let lan_srv = AppServer::new(ServerConfig {
+            data_dir: lan_tmp.to_string_lossy().to_string(),
+            initial_mode: SourceMode::Simulator,
+            interface: String::new(),
+            udp_addr: "127.0.0.1:0".into(),
+            broadcast_hz: 10,
+            loopback_only: false,
+            bound_addr: Some("192.168.1.50:8080".parse().unwrap()),
+        })
+        .expect("lan server");
+        let mut ok_lan = mk_req("GET", "/api/health", "");
+        ok_lan.headers.insert("host".into(), "192.168.1.50:8080".into());
+        assert_eq!(lan_srv.route_request(&ok_lan, "192.168.1.10").0, 200);
+        let mut rebind_lan = mk_req("GET", "/api/health", "");
+        rebind_lan.headers.insert("host".into(), "attacker.example:8080".into());
+        assert_eq!(lan_srv.route_request(&rebind_lan, "192.168.1.10").0, 403);
+        lan_srv.stop();
+        let _ = std::fs::remove_dir_all(&lan_tmp);
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&tmp);

@@ -29,56 +29,133 @@ impl RecordingInfo {
 
 const MAX_FLOORPLAN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RECORDING_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_TOTAL_RECORDING_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RECORDING_FILES: usize = 256;
 const MAX_RECORDING_LINE_BYTES: usize = 256 * 1024;
+const MAX_RECORDING_LINES: usize = 50_000;
 const MAX_REPLAY_FRAMES: usize = 20_000;
 const MAX_LIST_RECORDINGS: usize = 256;
+const MAX_SCAN_RECORDING_ENTRIES: usize = 1024;
 const MAX_RECORDING_PREFIX_LEN: usize = 48;
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const UNIX_O_DIRECTORY: i32 = 0x0010_0000;
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "dragonfly"))]
+const UNIX_O_DIRECTORY: i32 = 0x0002_0000;
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "android"),
     any(
         target_arch = "aarch64",
         target_arch = "arm",
         target_arch = "powerpc",
-        target_arch = "powerpc64"
+        target_arch = "powerpc64",
+        target_arch = "m68k"
     )
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0x0000_8000;
-
 #[cfg(all(
-    target_os = "linux",
-    not(any(
+    any(target_os = "linux", target_os = "android"),
+    any(
         target_arch = "aarch64",
         target_arch = "arm",
         target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0000_0800;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const UNIX_O_DIRECTORY: i32 = 0x0000_4000;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0x0002_0000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0000_0800;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const UNIX_O_DIRECTORY: i32 = 0x0001_0000;
 
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
     target_os = "freebsd",
     target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "linux"
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    )
 ))]
 fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
-        .custom_flags(UNIX_O_NOFOLLOW)
-        .open(path)
+        .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(not(any(
@@ -86,8 +163,22 @@ fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
     target_os = "ios",
     target_os = "freebsd",
     target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "linux"
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    )
 )))]
 fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
     let meta = fs::symlink_metadata(path)?;
@@ -99,6 +190,63 @@ fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
     }
     File::open(path)
 }
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    )
+))]
+fn sync_dir_nofollow(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(dir) = OpenOptions::new()
+        .read(true)
+        .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_DIRECTORY | UNIX_O_NONBLOCK)
+        .open(path)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    )
+)))]
+fn sync_dir_nofollow(_path: &Path) {}
 
 /// Reads one newline-delimited line without allocating beyond `max_len` bytes.
 /// Returns `Ok(None)` at EOF, `Ok(Some(None))` when a line exceeds `max_len` (discarded cleanly),
@@ -164,9 +312,33 @@ fn create_exclusive_private_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    )
+))]
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -182,15 +354,47 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
         }
         Err(e) => return Err(format!("inspect data dir: {e}")),
     }
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("inspect data dir: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    // Open directory with O_NOFOLLOW | O_DIRECTORY and apply fchmod on the FD (zero TOCTOU).
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_DIRECTORY | UNIX_O_NONBLOCK)
+        .open(path)
+        .map_err(|_| format!("data directory is not a real directory: {}", path.display()))?;
+    let meta = dir_file.metadata().map_err(|e| format!("inspect data dir: {e}"))?;
+    if !meta.file_type().is_dir() {
         return Err(format!("data directory is not a real directory: {}", path.display()));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    let my_uid = unsafe { geteuid() };
+    if meta.uid() != my_uid {
+        return Err(format!("data directory is not owned by current user: {}", path.display()));
+    }
+    dir_file
+        .set_permissions(fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod data dir: {e}"))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    )
+)))]
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -203,7 +407,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
 }
 
 fn is_safe_recording_filename(name: &str) -> bool {
-    if name.is_empty() || name.len() > 128 || !name.ends_with(".jsonl") {
+    if name.is_empty() || name.len() > 128 || name.starts_with('.') || !name.ends_with(".jsonl") {
         return false;
     }
     if name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -217,6 +421,7 @@ struct RecorderState {
     file: Option<File>,
     name: String,
     bytes_written: u64,
+    max_file_bytes: u64,
 }
 
 pub struct Store {
@@ -246,6 +451,7 @@ impl Store {
                 file: None,
                 name: String::new(),
                 bytes_written: 0,
+                max_file_bytes: MAX_RECORDING_BYTES,
             }),
         })
     }
@@ -290,6 +496,9 @@ impl Store {
         let mut copy = fp.clone();
         copy.updated_at_ms = now_ms();
         let data = copy.to_json().to_json_pretty();
+        if data.len() as u64 > MAX_FLOORPLAN_BYTES {
+            return Err("floorplan exceeds maximum size limit".to_string());
+        }
         let pid = std::process::id();
         let ts_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -327,7 +536,29 @@ impl Store {
             let _ = fs::remove_file(&tmp);
             return Err(e.to_string());
         }
+        sync_dir_nofollow(&self.data_dir);
         Ok(())
+    }
+
+    fn recording_quota_usage(&self) -> (usize, u64) {
+        let Ok(entries) = fs::read_dir(&self.record_dir) else {
+            return (0, 0);
+        };
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        for entry in entries.flatten().take(MAX_SCAN_RECORDING_ENTRIES) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_safe_recording_filename(&name) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                if meta.file_type().is_file() {
+                    count += 1;
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        (count, total_bytes)
     }
 
     pub fn start_recording(&self, label: &str) -> Result<String, String> {
@@ -335,6 +566,15 @@ impl Store {
         if st.file.is_some() {
             return Ok(st.name.clone());
         }
+        let (existing_count, existing_bytes) = self.recording_quota_usage();
+        if existing_count >= MAX_RECORDING_FILES {
+            return Err("recording file count limit reached".to_string());
+        }
+        if existing_bytes >= MAX_TOTAL_RECORDING_BYTES {
+            return Err("recording storage quota exceeded".to_string());
+        }
+        let remaining_quota = MAX_TOTAL_RECORDING_BYTES.saturating_sub(existing_bytes);
+        let max_file_bytes = MAX_RECORDING_BYTES.min(remaining_quota);
         let safe: String = label
             .trim()
             .chars()
@@ -376,6 +616,7 @@ impl Store {
         st.file = Some(f);
         st.name = name.clone();
         st.bytes_written = 0;
+        st.max_file_bytes = max_file_bytes;
         Ok(name)
     }
 
@@ -386,7 +627,7 @@ impl Store {
         }
         let line = frame.to_json().to_json_string();
         let add_bytes = line.len() as u64 + 1;
-        if st.bytes_written.saturating_add(add_bytes) > MAX_RECORDING_BYTES {
+        if st.bytes_written.saturating_add(add_bytes) > st.max_file_bytes {
             st.file = None;
             st.name.clear();
             st.bytes_written = 0;
@@ -420,10 +661,7 @@ impl Store {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
-            if out.len() >= MAX_LIST_RECORDINGS {
-                break;
-            }
+        for entry in entries.flatten().take(MAX_SCAN_RECORDING_ENTRIES) {
             let name = entry.file_name().to_string_lossy().to_string();
             if !is_safe_recording_filename(&name) {
                 continue;
@@ -447,6 +685,7 @@ impl Store {
             });
         }
         out.sort_by(|a, b| b.mod_time_ms.cmp(&a.mod_time_ms));
+        out.truncate(MAX_LIST_RECORDINGS);
         out
     }
 
@@ -462,7 +701,9 @@ impl Store {
         }
         let mut reader = BufReader::new(file.take(MAX_RECORDING_BYTES));
         let mut frames = Vec::new();
-        while frames.len() < MAX_REPLAY_FRAMES {
+        let mut lines_read = 0usize;
+        while frames.len() < MAX_REPLAY_FRAMES && lines_read < MAX_RECORDING_LINES {
+            lines_read += 1;
             match read_bounded_jsonl_line(&mut reader, MAX_RECORDING_LINE_BYTES) {
                 Ok(None) => break,
                 Ok(Some(None)) => continue,
@@ -668,7 +909,35 @@ mod tests {
             fs::write(&big_path, content).unwrap();
             let loaded_frames = st.load_recording(big_name).expect("bounded load");
             assert_eq!(loaded_frames.len(), 1);
+
+            // Leading-dot recording filenames must be rejected.
+            assert!(
+                st.load_recording(".hidden.jsonl").is_err(),
+                "leading-dot recording filename must be rejected"
+            );
+
+            // FIFO placed in recordings/ must be rejected immediately via O_NONBLOCK without hanging.
+            unsafe extern "C" {
+                fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+            }
+            let fifo_path = dir.join("recordings").join("hang-trap.jsonl");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+            let rc = unsafe { mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed");
+            assert!(
+                st.load_recording("hang-trap.jsonl").is_err(),
+                "FIFO must be rejected immediately without blocking"
+            );
+            let _ = fs::remove_file(&fifo_path);
         }
+
+        // Oversized (>2 MiB) floorplan must be rejected before disk write.
+        let mut huge_fp = preset_floorplan("room");
+        huge_fp.name = "A".repeat((MAX_FLOORPLAN_BYTES as usize) + 1024);
+        assert!(
+            st.save_floorplan(&huge_fp).is_err(),
+            "save_floorplan must reject payloads larger than MAX_FLOORPLAN_BYTES"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

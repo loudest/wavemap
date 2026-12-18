@@ -18,6 +18,7 @@ const (
 	maxUDPPacketBytes  = 65535
 	maxSamplesPerFrame = 256
 	maxCSISubcarriers  = 512
+	maxCSIAmplitude    = 1_000_000.0
 	maxUDPPacketsPerS  = 500
 )
 
@@ -139,8 +140,8 @@ func (s *UDPCSISource) Start(ctx context.Context, out chan<- model.SignalFrame) 
 
 		select {
 		case out <- frame:
-		case <-ctx.Done():
-			return nil
+		default:
+			// Drop frame under backpressure so UDP socket reader never stalls.
 		}
 	}
 }
@@ -177,7 +178,7 @@ func ParseUDPPacket(payload []byte, fallbackNode string) (model.SignalFrame, boo
 		}
 		out := make([]float64, 0, limit)
 		for _, v := range raw[:limit] {
-			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxCSIAmplitude {
 				out = append(out, v)
 			}
 		}

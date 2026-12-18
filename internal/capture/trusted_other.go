@@ -2,8 +2,13 @@
 
 package capture
 
-import "os"
+import (
+	"os"
+	"os/exec"
+)
 
 func isTrustedOwner(_ os.FileInfo) bool {
 	return true
 }
+
+func configureSubprocess(_ *exec.Cmd) {}

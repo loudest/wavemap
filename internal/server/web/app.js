@@ -1961,7 +1961,10 @@
       syncTrailRetentionUI(snap.trail_retention_min);
     }
 
-    const ms = snap.motion_state || "calm";
+    const ms =
+      snap.motion_state === "active" || snap.motion_state === "subtle"
+        ? snap.motion_state
+        : "calm";
     el.motionPill.className = `motion-pill state-${ms}`;
     el.motionLabel.textContent = ms === "active" ? "ACTIVE MOVEMENT" : ms === "subtle" ? "SUBTLE MOTION" : "CALM";
     el.motionVal.textContent = (snap.motion_index || 0).toFixed(2);
@@ -2618,6 +2621,7 @@
     const btn = e.target.closest(".layer-btn");
     if (!btn) return;
     const key = btn.dataset.layer;
+    if (!key || !Object.hasOwn(state.layers, key)) return;
     state.layers[key] = !state.layers[key];
     syncLayerButtons();
 
@@ -3080,6 +3084,9 @@
     if (prevMode !== mode || prevAuto !== state.wallInference.auto_refine_sec) {
       if (prevMode !== mode) {
         state.browserLlmUnloaded = false;
+        if (mode !== "browser_llm" && state.llmWorker) {
+          terminateLLMWorker(true);
+        }
       }
       scheduleAutoWallRefine();
     }
@@ -3116,24 +3123,24 @@
     if (!worker) return;
     if (graceful) {
       let finished = false;
+      const onUnload = (ev) => {
+        if (ev?.data?.type === "unloaded") {
+          clearTimeout(killTimer);
+          forceKill();
+        }
+      };
       const forceKill = () => {
         if (finished) return;
         finished = true;
+        try {
+          worker.removeEventListener("message", onUnload);
+        } catch (_) {}
         try {
           worker.terminate();
         } catch (_) {}
       };
       const killTimer = setTimeout(forceKill, 350);
-      worker.addEventListener(
-        "message",
-        (ev) => {
-          if (ev?.data?.type === "unloaded") {
-            clearTimeout(killTimer);
-            forceKill();
-          }
-        },
-        { once: true }
-      );
+      worker.addEventListener("message", onUnload);
       try {
         worker.postMessage({ type: "unload" });
       } catch (_) {
@@ -3222,19 +3229,26 @@
         mode: "browser_llm",
         browser_model: modelId,
       });
+      if (state.browserLlmUnloaded || state.wallInference.mode !== "browser_llm") {
+        return;
+      }
 
       const ctxResp = await api("GET", "/api/walls/context");
+      if (state.browserLlmUnloaded || state.wallInference.mode !== "browser_llm") {
+        return;
+      }
       const ctx = ctxResp.context || {};
       const worker = ensureLLMWorker();
 
       const workerResult = await new Promise((resolve, reject) => {
         let timer = null;
+        let hardTimer = null;
         const resetTimeout = () => {
           if (timer) clearTimeout(timer);
           timer = setTimeout(() => {
             cleanup();
             terminateLLMWorker(false);
-            reject(new Error("Browser LLM worker timed out after 180s"));
+            reject(new Error("Browser LLM worker timed out after 180s of inactivity"));
           }, 180000);
         };
         const onMessage = (ev) => {
@@ -3262,6 +3276,10 @@
             clearTimeout(timer);
             timer = null;
           }
+          if (hardTimer) {
+            clearTimeout(hardTimer);
+            hardTimer = null;
+          }
           if (state.llmAbort === onAbort) {
             state.llmAbort = null;
           }
@@ -3273,6 +3291,11 @@
           reject(err);
         };
         state.llmAbort = onAbort;
+        hardTimer = setTimeout(() => {
+          cleanup();
+          terminateLLMWorker(false);
+          reject(new Error("Browser LLM worker exceeded 600s total timeout"));
+        }, 600000);
         resetTimeout();
         worker.addEventListener("message", onMessage);
         worker.addEventListener("error", onError);
@@ -3284,7 +3307,7 @@
         });
       });
 
-      if (state.wallInference.mode !== "browser_llm") {
+      if (state.browserLlmUnloaded || state.wallInference.mode !== "browser_llm") {
         return;
       }
 
@@ -3336,9 +3359,12 @@
       const res = await api("POST", "/api/walls/llm/test", { local_endpoint: endpoint });
       const models = Array.isArray(res.models) ? res.models : [];
       if (el.localLlmModelList) {
-        el.localLlmModelList.innerHTML = models
-          .map((m) => `<option value="${escapeHTML(m)}"></option>`)
-          .join("");
+        el.localLlmModelList.textContent = "";
+        for (const m of models) {
+          const opt = document.createElement("option");
+          opt.value = String(m || "").slice(0, 128);
+          el.localLlmModelList.appendChild(opt);
+        }
       }
       const msg =
         models.length > 0

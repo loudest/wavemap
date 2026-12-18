@@ -473,6 +473,7 @@ type Mapper struct {
 	wallExtractTicks   uint64
 	nextWallSeq        uint64
 	coverageDirty      bool
+	meshCoverageSig    uint64
 	roomStates      map[string]*model.RoomStatus
 	history         []model.HistoryPoint
 	events          []model.MotionEvent
@@ -949,6 +950,7 @@ func (m *Mapper) ResetSignals() {
 	for i := range m.belowGrid.Values {
 		m.belowGrid.Values[i] = 0
 	}
+	m.meshCoverageSig = 0
 	m.clearWallInferenceLocked()
 }
 
@@ -1050,12 +1052,31 @@ func (m *Mapper) CaptureFingerprint(x, y float64, label string) (model.Fingerpri
 		return model.Fingerprint{}, fmt.Errorf("no live Wi-Fi signals available yet to record a fingerprint")
 	}
 
-	meanSum := 0.0
+	type fpSig struct {
+		bssid string
+		rssi  float64
+	}
+	ranked := make([]fpSig, 0, len(signalsByBSSID))
 	for bssid, sum := range signalsByBSSID {
 		avg := math.Round((sum/float64(countsByBSSID[bssid]))*10) / 10
-		signalsByBSSID[bssid] = avg
-		meanSum += avg
+		ranked = append(ranked, fpSig{bssid: bssid, rssi: avg})
 	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].rssi != ranked[j].rssi {
+			return ranked[i].rssi > ranked[j].rssi
+		}
+		return ranked[i].bssid < ranked[j].bssid
+	})
+	if len(ranked) > maxFingerprintSignals {
+		ranked = ranked[:maxFingerprintSignals]
+	}
+	cappedSignals := make(map[string]float64, len(ranked))
+	meanSum := 0.0
+	for _, item := range ranked {
+		cappedSignals[item.bssid] = item.rssi
+		meanSum += item.rssi
+	}
+	signalsByBSSID = cappedSignals
 
 	// If multiple simulator sensors exist, adjust simulated survey fingerprint to reflect physical (x, y)
 	// so walk-through room mapping demonstrates accurate spatial signal decay & wall shadowing.
@@ -1180,9 +1201,13 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	wallNow := time.Now()
 	now := frame.Timestamp
 	if now.IsZero() {
-		now = time.Now()
+		now = wallNow
+	}
+	if frame.SourceMode == model.SourceUDPCSI && now.After(wallNow.Add(60*time.Second)) {
+		now = wallNow
 	}
 	dt := now.Sub(m.lastFrameAt).Seconds()
 	if dt <= 0 || dt > 2.0 {
@@ -1247,6 +1272,13 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 
 	// 1. Update per-link Kalman filters, variance, CSI spectral energy, and motion score.
 	seenInFrame := make(map[string]bool, len(frame.Samples))
+	if len(m.signals) >= maxTrackedSignals {
+		for k, v := range m.signals {
+			if now.Sub(v.lastSeen) > signalEvictAge {
+				delete(m.signals, k)
+			}
+		}
+	}
 	for _, sm := range frame.Samples {
 		if !isFinite(sm.RSSI) || sm.RSSI < -120 || sm.RSSI > 0 {
 			continue
@@ -1265,12 +1297,18 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		st, ok := m.signals[key]
 		if !ok {
 			if len(m.signals) >= maxTrackedSignals {
+				// Protect trusted local capture signals from eviction by untrusted non-local UDP/HTTP frames.
+				oldestExtKey := ""
+				var oldestExtTime time.Time
 				for k, v := range m.signals {
-					if now.Sub(v.lastSeen) > signalEvictAge {
-						delete(m.signals, k)
+					if v.sourceNode != "local" && (oldestExtKey == "" || v.lastSeen.Before(oldestExtTime)) {
+						oldestExtKey = k
+						oldestExtTime = v.lastSeen
 					}
 				}
-				if len(m.signals) >= maxTrackedSignals {
+				if oldestExtKey != "" {
+					delete(m.signals, oldestExtKey)
+				} else if node == "local" {
 					oldestKey := ""
 					var oldestTime time.Time
 					for k, v := range m.signals {
@@ -1282,6 +1320,8 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 					if oldestKey != "" {
 						delete(m.signals, oldestKey)
 					}
+				} else {
+					continue
 				}
 			}
 			kf := NewKalman1D(0.22, 1.1)
@@ -1301,8 +1341,8 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 			m.signals[key] = st
 		}
 
-		if sm.SSID != "" {
-			st.ssid = sm.SSID
+		if cleanSSID := sanitizeMapperText(sm.SSID, 64); cleanSSID != "" {
+			st.ssid = cleanSSID
 		}
 		if sm.Channel > 0 {
 			st.channel = sm.Channel
@@ -1310,8 +1350,8 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		if sm.FreqMHz > 0 {
 			st.freqMHz = sm.FreqMHz
 		}
-		if sm.WiFiGen != "" {
-			st.wifiGen = sm.WiFiGen
+		if cleanGen := normalizeMapperWiFiGen(sm.WiFiGen); cleanGen != "" {
+			st.wifiGen = cleanGen
 		}
 		st.rawRSSI = sm.RSSI
 		st.filteredRSSI = st.kf.Update(sm.RSSI)
@@ -1324,10 +1364,15 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 		st.stdDev = computeStdDev(st.window)
 
-		// CSI subcarrier spectral energy calculation (filtering non-finite/negative values).
-		cleanCSI := make([]float64, 0, len(sm.CSI))
-		for _, amp := range sm.CSI {
-			if isFinite(amp) && amp >= 0 {
+		// CSI subcarrier spectral energy calculation (filtering non-finite/negative/overflow values).
+		const maxCSIAmplitude = 1_000_000.0
+		csiLimit := len(sm.CSI)
+		if csiLimit > 512 {
+			csiLimit = 512
+		}
+		cleanCSI := make([]float64, 0, csiLimit)
+		for _, amp := range sm.CSI[:csiLimit] {
+			if isFinite(amp) && amp >= 0 && amp <= maxCSIAmplitude {
 				cleanCSI = append(cleanCSI, amp)
 			}
 		}
@@ -1346,8 +1391,14 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 					frameDiff += fd * fd
 				}
 			}
-			relDev := math.Sqrt(sqDiff / baseSq)
-			relStep := math.Sqrt(frameDiff / baseSq)
+			relDev := 0.0
+			if isFinite(sqDiff) && baseSq > 0 && isFinite(baseSq) {
+				relDev = math.Sqrt(sqDiff / baseSq)
+			}
+			relStep := 0.0
+			if isFinite(frameDiff) && baseSq > 0 && isFinite(baseSq) {
+				relStep = math.Sqrt(frameDiff / baseSq)
+			}
 			csiEnergy = rfmath.Clamp(math.Max(0, relDev-0.025)*2.1+math.Max(0, relStep-0.02)*1.8, 0, 1)
 			st.lastCSI = append(st.lastCSI[:0], cleanCSI...)
 			st.csiEnergy = 0.55*st.csiEnergy + 0.45*csiEnergy
@@ -1744,6 +1795,7 @@ func (m *Mapper) initGridsLocked() {
 
 // rebuildStaticGridsLocked computes the RF Coverage Map (dBm) and Inferred Obstruction Map.
 func (m *Mapper) rebuildStaticGridsLocked() {
+	m.meshCoverageSig = 0
 	cols := m.coverageGrid.Cols
 	rows := m.coverageGrid.Rows
 	if cols == 0 || rows == 0 {
@@ -1839,6 +1891,9 @@ func (m *Mapper) rebuildStaticGridsLocked() {
 				intensity := rfmath.Clamp((excessLoss-4.0)/14.0, 0, 1)
 				// Project excess attenuation along the ray between AP and survey point.
 				steps := int(math.Max(6, d/0.3))
+				if steps > 64 {
+					steps = 64
+				}
 				for s := 1; s < steps; s++ {
 					t := float64(s) / float64(steps)
 					px := ap.X + (fp.X-ap.X)*t
@@ -2224,6 +2279,40 @@ func (m *Mapper) estimateAPFromFingerprintsLocked(bssid string) (float64, float6
 	return 0, 0, false
 }
 
+func (m *Mapper) computeMeshCoverageSigLocked() uint64 {
+	var h uint64 = 14695981039346656037
+	mix := func(v uint64) {
+		h ^= v
+		h *= 1099511628211
+	}
+	mix(uint64(m.coverageGrid.Cols))
+	mix(uint64(m.coverageGrid.Rows))
+	mix(math.Float64bits(m.floorplan.WidthM))
+	mix(math.Float64bits(m.floorplan.HeightM))
+	mix(math.Float64bits(m.floorplan.Calibration.PathLossExponent))
+	mix(math.Float64bits(m.floorplan.Calibration.DefaultTxPower1m))
+	mix(uint64(len(m.floorplan.Walls)))
+	for _, w := range m.floorplan.Walls {
+		mix(math.Float64bits(w.X1))
+		mix(math.Float64bits(w.Y1))
+		mix(math.Float64bits(w.X2))
+		mix(math.Float64bits(w.Y2))
+		mix(math.Float64bits(w.AttenuationDB))
+	}
+	mix(uint64(len(m.meshNodes)))
+	for _, mn := range m.meshNodes {
+		mix(math.Float64bits(mn.X))
+		mix(math.Float64bits(mn.Y))
+		mix(math.Float64bits(mn.Z))
+		mix(goStableHash(mn.Layer))
+		mix(goStableHash(mn.Band))
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
 func (m *Mapper) updateVerticalGridsLocked() {
 	cols := m.aboveGrid.Cols
 	rows := m.aboveGrid.Rows
@@ -2243,6 +2332,12 @@ func (m *Mapper) updateVerticalGridsLocked() {
 		}
 	}
 	fpsEmpty := len(m.floorplan.Fingerprints) == 0
+	wantRoomCov := !hasManualAPs && fpsEmpty && len(m.meshNodes) > 0
+	var nextCovSig uint64
+	if wantRoomCov {
+		nextCovSig = m.computeMeshCoverageSigLocked()
+	}
+	recomputeRoomCov := wantRoomCov && nextCovSig != m.meshCoverageSig
 
 	for r := 0; r < rows; r++ {
 		cy := (float64(r) + 0.5) * cellH
@@ -2257,30 +2352,39 @@ func (m *Mapper) updateVerticalGridsLocked() {
 				d2 := rfmath.Dist(mn.X, mn.Y, cx, cy)
 				sigNorm := rfmath.Clamp((mn.RSSI+92.0)/52.0, 0.12, 1.0)
 				energy := rfmath.Clamp(sigNorm*0.62+mn.MotionScore*0.72, 0, 1) * math.Exp(-(d2*d2)/6.5)
-				mnTx := defaultTx
-				switch mn.Band {
-				case "2.4GHz":
-					mnTx = defaultTx + 5.0
-				case "6GHz":
-					mnTx = defaultTx - 2.0
-				}
 
 				switch mn.Layer {
 				case "above":
 					if energy > aboveVal {
 						aboveVal = energy
 					}
-					bleed := rfmath.PredictRSSI(mnTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 11.0)
-					if bleed > roomBest {
-						roomBest = bleed
+					if recomputeRoomCov {
+						mnTx := defaultTx
+						if mn.Band == "2.4GHz" {
+							mnTx = defaultTx + 5.0
+						} else if mn.Band == "6GHz" {
+							mnTx = defaultTx - 2.0
+						}
+						bleed := rfmath.PredictRSSI(mnTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 11.0)
+						if bleed > roomBest {
+							roomBest = bleed
+						}
 					}
 				case "below":
 					if energy > belowVal {
 						belowVal = energy
 					}
-					bleed := rfmath.PredictRSSI(mnTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 12.0)
-					if bleed > roomBest {
-						roomBest = bleed
+					if recomputeRoomCov {
+						mnTx := defaultTx
+						if mn.Band == "2.4GHz" {
+							mnTx = defaultTx + 5.0
+						} else if mn.Band == "6GHz" {
+							mnTx = defaultTx - 2.0
+						}
+						bleed := rfmath.PredictRSSI(mnTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 12.0)
+						if bleed > roomBest {
+							roomBest = bleed
+						}
 					}
 				default:
 					if energy*0.24 > aboveVal {
@@ -2289,10 +2393,18 @@ func (m *Mapper) updateVerticalGridsLocked() {
 					if energy*0.22 > belowVal {
 						belowVal = energy * 0.22
 					}
-					wLoss := rfmath.WallAttenuationAlongRay(mn.X, mn.Y, cx, cy, m.floorplan.Walls)
-					rssi := rfmath.PredictRSSI(mnTx, pathLoss, d2, wLoss)
-					if rssi > roomBest {
-						roomBest = rssi
+					if recomputeRoomCov {
+						mnTx := defaultTx
+						if mn.Band == "2.4GHz" {
+							mnTx = defaultTx + 5.0
+						} else if mn.Band == "6GHz" {
+							mnTx = defaultTx - 2.0
+						}
+						wLoss := rfmath.WallAttenuationAlongRay(mn.X, mn.Y, cx, cy, m.floorplan.Walls)
+						rssi := rfmath.PredictRSSI(mnTx, pathLoss, d2, wLoss)
+						if rssi > roomBest {
+							roomBest = rssi
+						}
 					}
 				}
 			}
@@ -2304,10 +2416,13 @@ func (m *Mapper) updateVerticalGridsLocked() {
 			m.aboveGrid.Values[idx] = math.Round((0.55*m.aboveGrid.Values[idx]+0.45*aboveVal)*1000) / 1000
 			m.belowGrid.Values[idx] = math.Round((0.55*m.belowGrid.Values[idx]+0.45*belowVal)*1000) / 1000
 
-			if !hasManualAPs && fpsEmpty && len(m.meshNodes) > 0 {
+			if recomputeRoomCov {
 				m.coverageGrid.Values[idx] = math.Round(roomBest*10) / 10
 			}
 		}
+	}
+	if recomputeRoomCov {
+		m.meshCoverageSig = nextCovSig
 	}
 }
 
@@ -3235,11 +3350,33 @@ func (m *Mapper) pushEventLocked(severity, roomName, msg string, energy float64)
 	}
 }
 
-func goMacOUI(bssid string) string {
-	if len(bssid) == 17 && bssid[2] == ':' && bssid[5] == ':' {
-		return strings.ToLower(bssid[:8])
+func normalizeMapperWiFiGen(raw string) string {
+	switch sanitizeMapperText(raw, 24) {
+	case "Wi-Fi 1", "Wi-Fi 2", "Wi-Fi 3", "Wi-Fi 4", "Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 6E", "Wi-Fi 7", "Wi-Fi 8":
+		return sanitizeMapperText(raw, 24)
+	default:
+		return ""
 	}
-	return ""
+}
+
+func goMacOUI(bssid string) string {
+	if len(bssid) != 17 {
+		return ""
+	}
+	for i := 0; i < 17; i++ {
+		c := bssid[i]
+		if i%3 == 2 {
+			if c != ':' {
+				return ""
+			}
+		} else {
+			isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+			if !isHex {
+				return ""
+			}
+		}
+	}
+	return strings.ToLower(bssid[:8])
 }
 
 func goStableHash(s string) uint64 {

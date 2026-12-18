@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,20 +20,82 @@ import (
 	"wavemap/internal/rfmath"
 )
 
+const maxCmdOutputBytes = 8 * 1024 * 1024
+
+var cleanSubprocessEnv = []string{
+	"PATH=/usr/sbin:/sbin:/usr/bin:/bin",
+	"LC_ALL=C",
+	"LANG=C",
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.buf.Len() < l.limit {
+		rem := l.limit - l.buf.Len()
+		if len(p) <= rem {
+			_, _ = l.buf.Write(p)
+		} else {
+			_, _ = l.buf.Write(p[:rem])
+		}
+	}
+	// Discard excess bytes gracefully without failing the child pipe write.
+	return len(p), nil
+}
+
+// runBoundedCommand executes a trusted absolute binary with a sanitized environment,
+// isolated Unix process group teardown on cancel/timeout, and bounded stdout/stderr buffers.
+func runBoundedCommand(ctx context.Context, path string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = cleanSubprocessEnv
+	cmd.Stdin = nil
+	configureSubprocess(cmd)
+	var outBuf = limitedBuffer{limit: maxCmdOutputBytes}
+	var errBuf = limitedBuffer{limit: maxCmdOutputBytes}
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.buf.Bytes(), errBuf.buf.Bytes(), err
+}
+
 var (
 	trustedIWPaths    = []string{"/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", "/bin/iw"}
 	trustedNMCLIPaths = []string{"/usr/bin/nmcli", "/bin/nmcli", "/usr/sbin/nmcli", "/sbin/nmcli"}
 )
 
+func checkTrustedAncestors(target string) bool {
+	cur := filepath.Dir(target)
+	depth := 0
+	for {
+		info, err := os.Stat(cur)
+		if err != nil || !info.IsDir() || !isTrustedOwner(info) {
+			return false
+		}
+		sticky := (info.Mode() & os.ModeSticky) != 0
+		if (info.Mode().Perm()&0o022) != 0 && (depth == 0 || !sticky) {
+			return false
+		}
+		depth++
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return depth > 0
+}
+
 // IsTrustedExecutablePath verifies that path is an absolute path to a regular,
-// executable file inside a non-group/world-writable directory and is not group- or world-writable itself.
-// It resolves symlinks and verifies Unix ownership (root or current euid).
+// executable file whose ancestor directories (both original and canonical) are trusted
+// and non-writable by group/others, and is not group- or world-writable itself.
 func IsTrustedExecutablePath(path string) bool {
 	if !filepath.IsAbs(path) {
 		return false
 	}
-	origParent := filepath.Dir(path)
-	if opinfo, err := os.Stat(origParent); err != nil || (opinfo.Mode().Perm()&0o022) != 0 || !isTrustedOwner(opinfo) {
+	if !checkTrustedAncestors(path) {
 		return false
 	}
 	canon, err := filepath.EvalSymlinks(path)
@@ -47,19 +110,17 @@ func IsTrustedExecutablePath(path string) bool {
 	if (perm&0o111) == 0 || (perm&0o022) != 0 || !isTrustedOwner(info) {
 		return false
 	}
-	parent := filepath.Dir(canon)
-	if pinfo, err := os.Stat(parent); err != nil || (pinfo.Mode().Perm()&0o022) != 0 || !isTrustedOwner(pinfo) {
-		return false
-	}
-	return true
+	return checkTrustedAncestors(canon)
 }
 
 // ResolveTrustedBinary picks the first trusted system binary from fixed absolute paths
-// rather than consulting an untrusted PATH while running with Linux capabilities.
+// and returns its canonical path so callers execute the exact verified target.
 func ResolveTrustedBinary(candidates []string) (string, bool) {
 	for _, cand := range candidates {
 		if IsTrustedExecutablePath(cand) {
-			return cand, true
+			if canon, err := filepath.EvalSymlinks(cand); err == nil {
+				return canon, true
+			}
 		}
 	}
 	return "", false
@@ -330,15 +391,15 @@ func (s *LinuxIWSource) seedCachedScan(ctx context.Context, iwPath string, hasIW
 func (s *LinuxIWSource) activeScan(ctx context.Context, iwPath string, hasIW bool, nmcliPath string, hasNMCLI bool, iwActivePermitted *bool) ([]model.SignalSample, error) {
 	if hasIW && *iwActivePermitted {
 		cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		out, err := exec.CommandContext(cmdCtx, iwPath, "dev", s.iface, "scan").CombinedOutput()
+		stdout, stderr, err := runBoundedCommand(cmdCtx, iwPath, "dev", s.iface, "scan")
 		cancel()
 		if err == nil {
-			samples := ParseIWScan(string(out), "local")
+			samples := ParseIWScan(string(stdout), "local")
 			if len(samples) > 0 {
 				return samples, nil
 			}
 		} else {
-			low := strings.ToLower(string(out))
+			low := strings.ToLower(string(stderr))
 			if strings.Contains(low, "operation not permitted") || strings.Contains(low, "permission denied") {
 				*iwActivePermitted = false
 			}
@@ -384,21 +445,21 @@ func (s *LinuxIWSource) activeScan(ctx context.Context, iwPath string, hasIW boo
 func (s *LinuxIWSource) scanIWDump(ctx context.Context, iwPath string) ([]model.SignalSample, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, iwPath, "dev", s.iface, "scan", "dump").CombinedOutput()
+	stdout, stderr, err := runBoundedCommand(cmdCtx, iwPath, "dev", s.iface, "scan", "dump")
 	if err != nil {
-		return nil, fmt.Errorf("iw scan dump failed on %s (%v): %s", s.iface, err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("iw scan dump failed on %s (%v): %s", s.iface, err, strings.TrimSpace(string(stderr)))
 	}
-	return ParseIWScan(string(out), "local"), nil
+	return ParseIWScan(string(stdout), "local"), nil
 }
 
 func (s *LinuxIWSource) pollIWLinkSamples(ctx context.Context, iwPath string) ([]model.SignalSample, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, iwPath, "dev", s.iface, "link").CombinedOutput()
+	stdout, _, err := runBoundedCommand(cmdCtx, iwPath, "dev", s.iface, "link")
 	if err != nil {
 		return nil, err
 	}
-	return ParseIWLinkSamples(string(out), "local")
+	return ParseIWLinkSamples(string(stdout), "local")
 }
 
 func (s *LinuxIWSource) scanWithNMCLI(ctx context.Context, nmcliPath string, rescan bool) ([]model.SignalSample, error) {
@@ -410,11 +471,11 @@ func (s *LinuxIWSource) scanWithNMCLI(ctx context.Context, nmcliPath string, res
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, nmcliPath, "-t", "-e", "no", "-f", "BSSID,SSID,CHAN,FREQ,SIGNAL", "dev", "wifi", "list", "ifname", s.iface, "--rescan", rescanArg).CombinedOutput()
+	stdout, _, err := runBoundedCommand(cmdCtx, nmcliPath, "-t", "-e", "no", "-f", "BSSID,SSID,CHAN,FREQ,SIGNAL", "dev", "wifi", "list", "ifname", s.iface, "--rescan", rescanArg)
 	if err != nil {
 		return nil, err
 	}
-	return ParseNMCLI(string(out), "local"), nil
+	return ParseNMCLI(string(stdout), "local"), nil
 }
 
 func wifiGenFromRank(rank, freqMHz int) string {
@@ -885,6 +946,26 @@ func ParseIWLink(raw string, sourceNode string) (model.SignalSample, error) {
 	return samples[0], nil
 }
 
+func isMacAddress(s string) bool {
+	if len(s) != 17 {
+		return false
+	}
+	for i := 0; i < 17; i++ {
+		c := s[i]
+		if i%3 == 2 {
+			if c != ':' {
+				return false
+			}
+		} else {
+			isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+			if !isHex {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ParseNMCLI parses output from `nmcli -t -e no -f BSSID,SSID,CHAN,FREQ,SIGNAL dev wifi list`.
 func ParseNMCLI(raw string, sourceNode string) []model.SignalSample {
 	if sourceNode == "" {
@@ -899,14 +980,11 @@ func ParseNMCLI(raw string, sourceNode string) []model.SignalSample {
 		if line == "" {
 			continue
 		}
-		// BSSID contains 5 colons (17 chars), so extract it first.
-		if len(line) < 18 {
+		// BSSID contains 5 colons (17 ASCII hex/colon bytes), so validate it strictly first.
+		if len(line) < 18 || line[17] != ':' || !isMacAddress(line[:17]) {
 			continue
 		}
 		bssid := strings.ToLower(line[:17])
-		if line[17] != ':' {
-			continue
-		}
 		rest := strings.Split(line[18:], ":")
 		if len(rest) < 4 {
 			continue
