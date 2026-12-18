@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"math"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wavemap/internal/capture"
@@ -27,6 +29,7 @@ const (
 	maxRequestBodyBytes = 1024 * 1024
 	maxSSESubscribers   = 32
 	cspHeaderValue      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+	workerCSPBrowserLLM = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' blob: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co https://cdn-lfs.huggingface.co https://cdn-lfs-us-1.huggingface.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'"
 )
 
 //go:embed web/*
@@ -62,6 +65,8 @@ type Server struct {
 
 	subMu       sync.Mutex
 	subscribers map[chan []byte]struct{}
+
+	llmRefineInflight atomic.Bool
 
 	mux *http.ServeMux
 }
@@ -234,7 +239,11 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPatch
-		isSensitiveRead := r.Method == http.MethodGet && (r.URL.Path == "/api/state" || r.URL.Path == "/api/stream" || r.URL.Path == "/api/recordings")
+		isSensitiveRead := r.Method == http.MethodGet && (r.URL.Path == "/api/state" ||
+			r.URL.Path == "/api/stream" ||
+			r.URL.Path == "/api/recordings" ||
+			r.URL.Path == "/api/walls/config" ||
+			r.URL.Path == "/api/walls/context")
 		if isMutating || isSensitiveRead {
 			if err := checkSameOrigin(r); err != nil {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
@@ -472,6 +481,22 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/recordings/start", s.handleStartRecording)
 	s.mux.HandleFunc("POST /api/recordings/stop", s.handleStopRecording)
 	s.mux.HandleFunc("POST /api/recordings/replay", s.handleReplayRecording)
+
+	s.mux.HandleFunc("GET /api/walls/config", s.handleGetWallConfig)
+	s.mux.HandleFunc("POST /api/walls/config", s.handleSetWallConfig)
+	s.mux.HandleFunc("GET /api/walls/context", s.handleGetWallContext)
+	s.mux.HandleFunc("POST /api/walls/clear", s.handleClearLLMWalls)
+	s.mux.HandleFunc("POST /api/walls/refined", s.handleApplyRefinedWalls)
+	s.mux.HandleFunc("POST /api/walls/llm/test", s.handleTestLocalLLM)
+	s.mux.HandleFunc("POST /api/walls/llm/refine", s.handleRefineLocalLLM)
+	s.mux.HandleFunc("GET /llm-worker.js", func(w http.ResponseWriter, r *http.Request) {
+		cfg := s.mapper.GetWallInferenceConfig()
+		if cfg.Mode == "browser_llm" {
+			w.Header().Set("Content-Security-Policy", workerCSPBrowserLLM)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		fileServer.ServeHTTP(w, r)
+	})
 
 	s.mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -867,4 +892,173 @@ func (s *Server) handleReplayRecording(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]any{"replaying": true, "frames": len(frames)})
+}
+
+func (s *Server) handleGetWallConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.currentSnapshot().WallInference)
+}
+
+func (s *Server) handleSetWallConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode          *string `json:"mode"`
+		BrowserModel  *string `json:"browser_model"`
+		LocalEndpoint *string `json:"local_endpoint"`
+		LocalModel    *string `json:"local_model"`
+		AutoRefineSec *int    `json:"auto_refine_sec"`
+	}
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	var normalizedEP *string
+	if req.LocalEndpoint != nil {
+		ep, err := parseLoopbackEndpoint(*req.LocalEndpoint)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		normalizedEP = &ep.DisplayBase
+	}
+	status, err := s.mapper.UpdateWallInferenceConfig(
+		req.Mode,
+		req.BrowserModel,
+		normalizedEP,
+		req.LocalModel,
+		req.AutoRefineSec,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.store.SaveFloorplan(s.mapper.GetFloorplan())
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleGetWallContext(w http.ResponseWriter, _ *http.Request) {
+	ctx, _, _ := s.mapper.BuildWallLLMContext()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"context": ctx,
+		"status":  s.currentSnapshot().WallInference,
+	})
+}
+
+func (s *Server) handleClearLLMWalls(w http.ResponseWriter, _ *http.Request) {
+	status := s.mapper.ClearLLMWalls()
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleApplyRefinedWalls(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Source string               `json:"source"`
+		Model  string               `json:"model"`
+		Walls  []model.ProposedWall `json:"walls"`
+	}
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if req.Walls == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `expected JSON object with "walls" array`})
+		return
+	}
+	source := "browser_llm"
+	if req.Source == "local_llm" {
+		source = "local_llm"
+	}
+	accepted, rejected, status := s.mapper.ApplyLLMRefinedWalls(source, req.Walls, req.Model)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"source":   source,
+		"accepted": len(accepted),
+		"rejected": rejected,
+		"walls":    accepted,
+		"status":   status,
+	})
+}
+
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		return true
+	}
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if err == nil || errors.Is(err, io.EOF) {
+		return true
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+	} else {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	}
+	return false
+}
+
+func (s *Server) handleTestLocalLLM(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LocalEndpoint string `json:"local_endpoint"`
+	}
+	if !decodeOptionalJSONBody(w, r, &req) {
+		return
+	}
+	ep := strings.TrimSpace(req.LocalEndpoint)
+	if ep == "" {
+		ep = s.mapper.GetWallInferenceConfig().LocalEndpoint
+	}
+	if _, err := parseLoopbackEndpoint(ep); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	base, models, err := probeLocalLLMModels(ep)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"endpoint": base,
+		"models":   models,
+	})
+}
+
+func (s *Server) handleRefineLocalLLM(w http.ResponseWriter, r *http.Request) {
+	if !s.llmRefineInflight.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "local LLM refinement already in progress"})
+		return
+	}
+	defer s.llmRefineInflight.Store(false)
+
+	var req struct {
+		LocalEndpoint string `json:"local_endpoint"`
+		LocalModel    string `json:"local_model"`
+	}
+	if !decodeOptionalJSONBody(w, r, &req) {
+		return
+	}
+	cfg := s.mapper.GetWallInferenceConfig()
+	ep := strings.TrimSpace(req.LocalEndpoint)
+	if ep == "" {
+		ep = cfg.LocalEndpoint
+	}
+	mdl := strings.TrimSpace(req.LocalModel)
+	if mdl == "" {
+		mdl = cfg.LocalModel
+	}
+	if _, err := parseLoopbackEndpoint(ep); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_, sysPrompt, userPrompt := s.mapper.BuildWallLLMContext()
+	usedModel, proposals, _, err := refineWallsViaLocalLLM(ep, mdl, sysPrompt, userPrompt)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	accepted, rejected, status := s.mapper.ApplyLLMRefinedWalls("local_llm", proposals, usedModel)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"source":   "local_llm",
+		"model":    usedModel,
+		"accepted": len(accepted),
+		"rejected": rejected,
+		"walls":    accepted,
+		"status":   status,
+	})
 }

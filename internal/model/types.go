@@ -82,14 +82,77 @@ type Fingerprint struct {
 	RecordedAt time.Time          `json:"recorded_at"`
 }
 
+const (
+	DefaultBrowserLLMModel  = "Qwen2.5-3B-Instruct-q4f16_1-MLC"
+	DefaultLocalLLMEndpoint = "http://127.0.0.1:1234"
+)
+
+// IsAllowedBrowserLLMModel validates a Browser 3B WebLLM model ID against the supported allowlist.
+func IsAllowedBrowserLLMModel(m string) bool {
+	switch m {
+	case "Qwen2.5-3B-Instruct-q4f16_1-MLC",
+		"Llama-3.2-3B-Instruct-q4f16_1-MLC",
+		"Qwen2.5-1.5B-Instruct-q4f16_1-MLC":
+		return true
+	default:
+		return false
+	}
+}
+
+// WallInferenceConfig controls how WaveMap infers walls (default: deterministic edge detection without LLM).
+type WallInferenceConfig struct {
+	Mode          string `json:"mode"`            // "edge" | "browser_llm" | "local_llm"
+	BrowserModel  string `json:"browser_model"`   // WebLLM model ID
+	LocalEndpoint string `json:"local_endpoint"`  // Loopback OpenAI-compatible URL
+	LocalModel    string `json:"local_model"`     // Optional model override (empty = auto)
+	AutoRefineSec int    `json:"auto_refine_sec"` // 0 = manual, 15..300 = periodic
+}
+
+// DefaultWallInferenceConfig returns the default edge-only (no LLM) wall inference configuration.
+func DefaultWallInferenceConfig() WallInferenceConfig {
+	return WallInferenceConfig{
+		Mode:          "edge",
+		BrowserModel:  DefaultBrowserLLMModel,
+		LocalEndpoint: DefaultLocalLLMEndpoint,
+		LocalModel:    "",
+		AutoRefineSec: 0,
+	}
+}
+
+// WallInferenceStatus summarizes live wall inference configuration and refinement state.
+type WallInferenceStatus struct {
+	Mode          string `json:"mode"`
+	ActiveSource  string `json:"active_source"` // "edge" | "browser_llm" | "local_llm"
+	BrowserModel  string `json:"browser_model"`
+	LocalEndpoint string `json:"local_endpoint"`
+	LocalModel    string `json:"local_model"`
+	AutoRefineSec int    `json:"auto_refine_sec"`
+	LLMWallCount  int    `json:"llm_wall_count"`
+	EdgeWallCount int    `json:"edge_wall_count"`
+	LastRefinedAt string `json:"last_refined_at"`
+	StatusMessage string `json:"status_message"`
+}
+
+// ProposedWall is a candidate wall segment submitted by an LLM refiner before deterministic guardrail validation.
+type ProposedWall struct {
+	X1         float64 `json:"x1"`
+	Y1         float64 `json:"y1"`
+	X2         float64 `json:"x2"`
+	Y2         float64 `json:"y2"`
+	Kind       string  `json:"kind,omitempty"`
+	Material   string  `json:"material,omitempty"`
+	Confidence float64 `json:"confidence,omitempty"`
+}
+
 // CalibrationConfig holds RF propagation and motion detection parameters.
 type CalibrationConfig struct {
-	PathLossExponent  float64 `json:"path_loss_exponent"`  // Typically 2.0 (free space) to 3.5 (indoor)
-	DefaultTxPower1m  float64 `json:"default_tx_power_1m"` // Reference RSSI at 1m (default -38 dBm)
-	MotionThreshold   float64 `json:"motion_threshold"`    // Normalized motion energy threshold (0.1..1.0)
-	BaselineAlpha     float64 `json:"baseline_alpha"`      // Slow baseline adaptation rate
-	GridResolutionM   float64 `json:"grid_resolution_m"`   // Spatial grid cell size in meters (e.g. 0.4)
-	TrailRetentionMin int     `json:"trail_retention_min"` // Visible dotted trail window in minutes (1..60, default 10)
+	PathLossExponent  float64             `json:"path_loss_exponent"`  // Typically 2.0 (free space) to 3.5 (indoor)
+	DefaultTxPower1m  float64             `json:"default_tx_power_1m"` // Reference RSSI at 1m (default -38 dBm)
+	MotionThreshold   float64             `json:"motion_threshold"`    // Normalized motion energy threshold (0.03..0.95)
+	BaselineAlpha     float64             `json:"baseline_alpha"`      // Slow baseline adaptation rate
+	GridResolutionM   float64             `json:"grid_resolution_m"`   // Spatial grid cell size in meters (e.g. 0.4)
+	TrailRetentionMin int                 `json:"trail_retention_min"` // Visible dotted trail window in minutes (1..60, default 10)
+	WallInference     WallInferenceConfig `json:"wall_inference"`
 }
 
 // Floorplan contains the physical room layout, anchors, survey data, and calibration.
@@ -286,20 +349,23 @@ type InferredWall struct {
 	Y1         float64 `json:"y1"`
 	X2         float64 `json:"x2"`
 	Y2         float64 `json:"y2"`
-	Confidence float64 `json:"confidence"` // 0.25..1.0
-	Kind       string  `json:"kind"`       // "boundary" | "partition" | "attenuation"
+	Confidence float64 `json:"confidence"`         // 0.25..1.0
+	Kind       string  `json:"kind"`               // "boundary" | "partition" | "attenuation"
 	Samples    int     `json:"samples"`
+	Source     string  `json:"source,omitempty"`   // "edge" | "browser_llm" | "local_llm"
+	Material   string  `json:"material,omitempty"` // "" | "drywall" | "wood" | "glass" | "concrete"
 }
 
 // TelemetrySnapshot is the full real-time state pushed to web clients over SSE.
 type TelemetrySnapshot struct {
-	Timestamp        time.Time       `json:"timestamp"`
-	Capture          CaptureStatus   `json:"capture"`
-	Simulator        SimulatorState  `json:"simulator"`
-	MotionIndex       float64         `json:"motion_index"` // Global 0..1 motion index
-	MotionState       string          `json:"motion_state"` // "calm", "subtle", "active"
-	AutoMesh          bool            `json:"auto_mesh"`
-	TrailRetentionMin int             `json:"trail_retention_min"`
+	Timestamp         time.Time           `json:"timestamp"`
+	Capture           CaptureStatus       `json:"capture"`
+	Simulator         SimulatorState      `json:"simulator"`
+	MotionIndex       float64             `json:"motion_index"` // Global 0..1 motion index
+	MotionState       string              `json:"motion_state"` // "calm", "subtle", "active"
+	AutoMesh          bool                `json:"auto_mesh"`
+	TrailRetentionMin int                 `json:"trail_retention_min"`
+	WallInference     WallInferenceStatus `json:"wall_inference"`
 	Signals           []TrackedSignal `json:"signals"`
 	MeshNodes        []MeshNode      `json:"mesh_nodes"`
 	Layers           []LayerSummary  `json:"layers"`

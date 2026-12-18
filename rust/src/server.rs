@@ -21,6 +21,7 @@ use crate::store::{Store, preset_floorplan};
 const INDEX_HTML: &str = include_str!("../../internal/server/web/index.html");
 const STYLES_CSS: &str = include_str!("../../internal/server/web/styles.css");
 const APP_JS: &str = include_str!("../../internal/server/web/app.js");
+const LLM_WORKER_JS: &str = include_str!("../../internal/server/web/llm-worker.js");
 
 const MAX_REQUEST_LINE_BYTES: usize = 4096;
 const MAX_HEADER_LINE_BYTES: usize = 8192;
@@ -38,6 +39,14 @@ Referrer-Policy: no-referrer\r\n\
 Cross-Origin-Resource-Policy: same-origin\r\n\
 Cross-Origin-Opener-Policy: same-origin\r\n\
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n";
+
+const WORKER_CSP_BROWSER_LLM: &str = "\
+Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://esm.run https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' blob: https://esm.run https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co https://cdn-lfs.huggingface.co https://cdn-lfs-us-1.huggingface.co https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'\r\n\
+X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Referrer-Policy: no-referrer\r\n\
+Cross-Origin-Resource-Policy: same-origin\r\n\
+Cross-Origin-Opener-Policy: same-origin\r\n";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -69,7 +78,16 @@ pub struct AppServer {
     subscribers: Arc<Mutex<HashMap<u64, SyncSender<Arc<String>>>>>,
     next_sub_id: AtomicU64,
     active_conns: Arc<AtomicUsize>,
+    llm_refine_inflight: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+}
+
+struct InflightGuard(Arc<AtomicBool>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -119,6 +137,7 @@ impl AppServer {
             subscribers: Arc::new(Mutex::new(HashMap::new())),
             next_sub_id: AtomicU64::new(1),
             active_conns: Arc::new(AtomicUsize::new(0)),
+            llm_refine_inflight: Arc::new(AtomicBool::new(false)),
             shutdown: shutdown.clone(),
         });
 
@@ -400,15 +419,43 @@ impl AppServer {
             return;
         }
 
+        if req.method == "GET" && req.path == "/llm-worker.js" {
+            let hdrs = self.worker_security_headers();
+            let _ = write_http_response_with_headers(
+                &mut stream,
+                200,
+                "application/javascript; charset=utf-8",
+                hdrs,
+                LLM_WORKER_JS.as_bytes(),
+            );
+            return;
+        }
+
         let (status, content_type, body) = self.route_request(&req, &peer);
         let _ = write_http_response(&mut stream, status, content_type, body.as_bytes());
+    }
+
+    fn worker_security_headers(&self) -> &'static str {
+        let cfg = self.mapper.get_wall_inference_config();
+        if cfg.mode == "browser_llm" {
+            WORKER_CSP_BROWSER_LLM
+        } else {
+            SECURITY_HEADERS
+        }
     }
 
     fn check_request_guards(&self, req: &HttpRequest) -> Result<(), (u16, &'static str, String)> {
         check_host_header(req, self.cfg.loopback_only)?;
         let is_mutating = matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
         let is_sensitive_read = req.method == "GET"
-            && matches!(req.path.as_str(), "/api/state" | "/api/stream" | "/api/recordings");
+            && matches!(
+                req.path.as_str(),
+                "/api/state"
+                    | "/api/stream"
+                    | "/api/recordings"
+                    | "/api/walls/config"
+                    | "/api/walls/context"
+            );
         if is_mutating || is_sensitive_read {
             check_same_origin(req)?;
         }
@@ -487,6 +534,7 @@ impl AppServer {
             ("GET", "/") | ("GET", "/index.html") => (200, "text/html; charset=utf-8", INDEX_HTML.into()),
             ("GET", "/styles.css") => (200, "text/css; charset=utf-8", STYLES_CSS.into()),
             ("GET", "/app.js") => (200, "application/javascript; charset=utf-8", APP_JS.into()),
+            ("GET", "/llm-worker.js") => (200, "application/javascript; charset=utf-8", LLM_WORKER_JS.into()),
 
             ("GET", "/api/health") => {
                 let mut m = Json::obj();
@@ -789,6 +837,175 @@ impl AppServer {
                 m.insert("replaying".into(), Json::Bool(true));
                 m.insert("frames".into(), Json::Num(frame_count as f64));
                 (200, "application/json", Json::Obj(m).to_json_string())
+            }
+
+            ("GET", "/api/walls/config") => {
+                let snap = self.current_snapshot();
+                (200, "application/json", snap.wall_inference.to_json().to_json_string())
+            }
+
+            ("POST", "/api/walls/config") => {
+                let Ok(j) = json::parse(&req.body) else {
+                    return json_err(400, "invalid JSON");
+                };
+                let auto_sec = if let Some(v) = j.get_f64("auto_refine_sec") {
+                    if !v.is_finite() {
+                        return json_err(400, "invalid auto_refine_sec");
+                    }
+                    Some(v.round() as i32)
+                } else {
+                    None
+                };
+                match self.mapper.update_wall_inference_config(
+                    j.get_str("mode"),
+                    j.get_str("browser_model"),
+                    j.get_str("local_endpoint"),
+                    j.get_str("local_model"),
+                    auto_sec,
+                ) {
+                    Ok(status) => {
+                        let _ = self.store.save_floorplan(&self.mapper.get_floorplan());
+                        (200, "application/json", status.to_json().to_json_string())
+                    }
+                    Err(msg) => json_err(400, &msg),
+                }
+            }
+
+            ("GET", "/api/walls/context") => {
+                let (ctx, _, _) = self.mapper.build_wall_llm_context();
+                let status = self.current_snapshot().wall_inference;
+                let mut m = Json::obj();
+                m.insert("context".into(), ctx);
+                m.insert("status".into(), status.to_json());
+                (200, "application/json", Json::Obj(m).to_json_string())
+            }
+
+            ("POST", "/api/walls/clear") => {
+                let status = self.mapper.clear_llm_walls();
+                (200, "application/json", status.to_json().to_json_string())
+            }
+
+            ("POST", "/api/walls/refined") => {
+                let Ok(j) = json::parse(&req.body) else {
+                    return json_err(400, "invalid JSON");
+                };
+                let source = match j.get_str("source").unwrap_or("browser_llm") {
+                    "local_llm" => "local_llm",
+                    _ => "browser_llm",
+                };
+                let model_label = j.get_str("model").unwrap_or("");
+                let proposed = match crate::llm::parse_proposed_walls_json(&j) {
+                    Ok(w) => w,
+                    Err(msg) => return json_err(400, &msg),
+                };
+                let (accepted, rejected, status) =
+                    self.mapper.apply_llm_refined_walls(source, &proposed, model_label);
+                let mut m = Json::obj();
+                m.insert("ok".into(), Json::Bool(true));
+                m.insert("source".into(), Json::Str(source.into()));
+                m.insert("accepted".into(), Json::Num(accepted.len() as f64));
+                m.insert("rejected".into(), Json::Num(rejected as f64));
+                m.insert(
+                    "walls".into(),
+                    Json::Arr(accepted.iter().map(|w| w.to_json()).collect()),
+                );
+                m.insert("status".into(), status.to_json());
+                (200, "application/json", Json::Obj(m).to_json_string())
+            }
+
+            ("POST", "/api/walls/llm/test") => {
+                let cfg = self.mapper.get_wall_inference_config();
+                let parsed_req = if req.body.trim().is_empty() {
+                    None
+                } else {
+                    match json::parse(&req.body) {
+                        Ok(j) => Some(j),
+                        Err(_) => return json_err(400, "invalid JSON"),
+                    }
+                };
+                let req_ep = parsed_req
+                    .as_ref()
+                    .and_then(|j| j.get_str("local_endpoint").map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(cfg.local_endpoint);
+                if let Err(msg) = crate::llm::parse_loopback_endpoint(&req_ep) {
+                    return json_err(400, &msg);
+                }
+                match crate::llm::probe_local_llm_models(&req_ep) {
+                    Ok((endpoint, models)) => {
+                        let mut m = Json::obj();
+                        m.insert("ok".into(), Json::Bool(true));
+                        m.insert("endpoint".into(), Json::Str(endpoint));
+                        m.insert(
+                            "models".into(),
+                            Json::Arr(models.into_iter().map(Json::Str).collect()),
+                        );
+                        (200, "application/json", Json::Obj(m).to_json_string())
+                    }
+                    Err(msg) => json_err(502, &msg),
+                }
+            }
+
+            ("POST", "/api/walls/llm/refine") => {
+                if self
+                    .llm_refine_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return json_err(429, "local LLM refinement already in progress");
+                }
+                let _inflight = InflightGuard(self.llm_refine_inflight.clone());
+
+                let cfg = self.mapper.get_wall_inference_config();
+                let parsed_req = if req.body.trim().is_empty() {
+                    None
+                } else {
+                    match json::parse(&req.body) {
+                        Ok(j) => Some(j),
+                        Err(_) => return json_err(400, "invalid JSON"),
+                    }
+                };
+                let req_ep = parsed_req
+                    .as_ref()
+                    .and_then(|j| j.get_str("local_endpoint").map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(cfg.local_endpoint);
+                let req_model = parsed_req
+                    .as_ref()
+                    .and_then(|j| j.get_str("local_model").map(str::to_string))
+                    .unwrap_or(cfg.local_model);
+
+                if let Err(msg) = crate::llm::parse_loopback_endpoint(&req_ep) {
+                    return json_err(400, &msg);
+                }
+                let (_, system_prompt, user_prompt) = self.mapper.build_wall_llm_context();
+                match crate::llm::refine_walls_via_local_llm(
+                    &req_ep,
+                    &req_model,
+                    &system_prompt,
+                    &user_prompt,
+                ) {
+                    Ok((used_model, proposals, _raw)) => {
+                        let (accepted, rejected, status) = self.mapper.apply_llm_refined_walls(
+                            "local_llm",
+                            &proposals,
+                            &used_model,
+                        );
+                        let mut m = Json::obj();
+                        m.insert("ok".into(), Json::Bool(true));
+                        m.insert("source".into(), Json::Str("local_llm".into()));
+                        m.insert("model".into(), Json::Str(used_model));
+                        m.insert("accepted".into(), Json::Num(accepted.len() as f64));
+                        m.insert("rejected".into(), Json::Num(rejected as f64));
+                        m.insert(
+                            "walls".into(),
+                            Json::Arr(accepted.iter().map(|w| w.to_json()).collect()),
+                        );
+                        m.insert("status".into(), status.to_json());
+                        (200, "application/json", Json::Obj(m).to_json_string())
+                    }
+                    Err(msg) => json_err(502, &msg),
+                }
             }
 
             _ => json_err(404, "not found"),
@@ -1138,6 +1355,16 @@ fn write_http_response<W: Write>(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    write_http_response_with_headers(stream, status, content_type, SECURITY_HEADERS, body)
+}
+
+fn write_http_response_with_headers<W: Write>(
+    stream: &mut W,
+    status: u16,
+    content_type: &str,
+    sec_headers: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -1146,7 +1373,9 @@ fn write_http_response<W: Write>(
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -1155,7 +1384,7 @@ fn write_http_response<W: Write>(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Cache-Control: no-store\r\n\
-         {SECURITY_HEADERS}\
+         {sec_headers}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -1413,6 +1642,142 @@ mod tests {
             read_http_request(long_header.as_bytes()),
             Err(HttpReadError::HeaderTooLarge)
         ));
+
+        // 10. Wall inference modes: default edge, SSRF-protected local_endpoint, scoped worker CSP, and loopback mock LLM refine.
+        let (code, _, cfg_body) = srv.route_request(&mk_req("GET", "/api/walls/config", ""), "127.0.0.1");
+        assert_eq!(code, 200);
+        assert!(cfg_body.contains("\"mode\":\"edge\""), "default wall inference must be edge: {cfg_body}");
+        assert!(
+            srv.worker_security_headers().contains("script-src 'self';"),
+            "default edge mode must keep strict worker CSP"
+        );
+
+        // Reject SSRF / non-loopback local_endpoint on /api/walls/config and /api/walls/llm/test.
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/config", r#"{"mode":"local_llm","local_endpoint":"http://169.254.169.254:80"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 400, "non-loopback local_endpoint must be rejected with 400");
+
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/llm/test", r#"{"local_endpoint":"http://evil.example:1234"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 400, "external host probe must be rejected with 400");
+
+        // Cross-site GET probes on /api/walls/* must be blocked with 403.
+        for path in ["/api/walls/config", "/api/walls/context"] {
+            let mut cs_req = mk_req("GET", path, "");
+            cs_req.headers.insert("sec-fetch-site".into(), "cross-site".into());
+            assert_eq!(
+                srv.check_request_guards(&cs_req).unwrap_err().0,
+                403,
+                "cross-site GET {path} must be blocked"
+            );
+        }
+
+        // Scoped worker CSP expands only when browser_llm is enabled (and main page CSP remains strict).
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/config", r#"{"mode":"browser_llm"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 200);
+        assert!(srv.worker_security_headers().contains("'wasm-unsafe-eval'"));
+        assert!(srv.worker_security_headers().contains("https://huggingface.co"));
+        assert!(srv.worker_security_headers().contains("X-Frame-Options: DENY"));
+        assert!(srv.worker_security_headers().contains("Cross-Origin-Opener-Policy: same-origin"));
+
+        // Unsupported browser_model rejected with 400.
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/config", r#"{"mode":"browser_llm","browser_model":"evil-untrusted-model"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 400, "unsupported browser_model must be rejected with 400");
+
+        // Malformed JSON on /api/walls/llm/test and /api/walls/llm/refine rejected with 400.
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/llm/test", "{bad json"),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 400, "malformed JSON on llm/test must return 400");
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/llm/refine", "{bad json"),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 400, "malformed JSON on llm/refine must return 400");
+
+        // In-flight single-flight guard returns 429 when a refinement is already active.
+        srv.llm_refine_inflight.store(true, Ordering::SeqCst);
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/walls/llm/refine", "{}"),
+            "127.0.0.1",
+        );
+        srv.llm_refine_inflight.store(false, Ordering::SeqCst);
+        assert_eq!(code, 429, "concurrent llm/refine must return 429");
+
+        // Browser LLM refined walls endpoint applies guardrails cleanly.
+        let (code, _, ref_body) = srv.route_request(
+            &mk_req(
+                "POST",
+                "/api/walls/refined",
+                r#"{"source":"browser_llm","model":"Qwen2.5-3B","walls":[{"x1":1.0,"y1":1.0,"x2":5.0,"y2":1.0,"kind":"boundary","material":"drywall","confidence":0.86}]}"#,
+            ),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 200, "POST /api/walls/refined failed: {ref_body}");
+        assert!(ref_body.contains("\"accepted\":1"));
+
+        // Mock loopback OpenAI-compatible server for /api/walls/llm/test and /api/walls/llm/refine
+        // (skipped only when the execution sandbox blocks loopback TCP connect).
+        if let Ok(mock_listener) = TcpListener::bind("127.0.0.1:0") {
+            let mock_addr = mock_listener.local_addr().unwrap();
+            let mock_port = mock_addr.port();
+            let mock_handle = thread::spawn(move || {
+                for _ in 0..3 {
+                    if let Ok((mut s, _)) = mock_listener.accept() {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req_txt = String::from_utf8_lossy(&buf[..n]);
+                        if n == 0 {
+                            continue;
+                        }
+                        let body = if req_txt.starts_with("GET /v1/models") {
+                            r#"{"data":[{"id":"qwen2.5-3b-instruct"}]}"#
+                        } else {
+                            r#"{"model":"qwen2.5-3b-instruct","choices":[{"message":{"content":"{\"walls\":[{\"x1\":2.0,\"y1\":1.5,\"x2\":7.0,\"y2\":1.5,\"kind\":\"boundary\",\"material\":\"concrete\",\"confidence\":0.9}]}"}}]}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            if TcpStream::connect_timeout(&mock_addr, Duration::from_millis(300)).is_ok() {
+                let ep = format!("http://127.0.0.1:{mock_port}");
+                let (code, _, _) = srv.route_request(
+                    &mk_req("POST", "/api/walls/config", &format!(r#"{{"mode":"local_llm","local_endpoint":"{ep}","local_model":"qwen2.5-3b-instruct"}}"#)),
+                    "127.0.0.1",
+                );
+                assert_eq!(code, 200);
+                let (code, _, test_body) = srv.route_request(
+                    &mk_req("POST", "/api/walls/llm/test", &format!(r#"{{"local_endpoint":"{ep}"}}"#)),
+                    "127.0.0.1",
+                );
+                assert_eq!(code, 200, "llm test failed: {test_body}");
+                assert!(test_body.contains("qwen2.5-3b-instruct"));
+
+                let (code, _, refine_body) = srv.route_request(
+                    &mk_req("POST", "/api/walls/llm/refine", &format!(r#"{{"local_endpoint":"{ep}","local_model":"qwen2.5-3b-instruct"}}"#)),
+                    "127.0.0.1",
+                );
+                assert_eq!(code, 200, "llm refine failed: {refine_body}");
+                assert!(refine_body.contains("\"accepted\":1") && refine_body.contains("concrete"));
+                let _ = mock_handle.join();
+            }
+        }
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&tmp);

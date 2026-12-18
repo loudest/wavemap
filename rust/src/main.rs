@@ -1,6 +1,7 @@
 mod capture;
 mod engine;
 mod json;
+mod llm;
 mod macos_wifi;
 mod model;
 mod rfmath;

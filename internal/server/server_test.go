@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -252,5 +253,152 @@ func TestServerSecurityHardening(t *testing.T) {
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for out-of-range RSSI, got %d", rr.Code)
+	}
+
+	// 7. Wall inference modes: default edge, SSRF protection, scoped worker CSP, and loopback mock LLM refine.
+	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/api/walls/config", nil)
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"mode":"edge"`) {
+		t.Fatalf("expected default wall inference mode=edge, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Reject non-loopback SSRF endpoints.
+	for _, badEP := range []string{
+		"http://169.254.169.254:80",
+		"http://evil.example:1234",
+		"https://127.0.0.1:1234",
+		"http://127.0.0.1:8080/api/floorplan",
+	} {
+		req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/config", strings.NewReader(`{"mode":"local_llm","local_endpoint":"`+badEP+`"}`))
+		rr = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for non-loopback/invalid endpoint %q, got %d", badEP, rr.Code)
+		}
+	}
+
+	// Cross-site GET probes on /api/walls/* blocked with 403.
+	for _, p := range []string{"/api/walls/config", "/api/walls/context"} {
+		req = httptest.NewRequest("GET", "http://127.0.0.1:8080"+p, nil)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rr = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-site GET %s, got %d", p, rr.Code)
+		}
+	}
+
+	// Worker CSP stays strict in edge mode and scopes dynamically in browser_llm mode while / stays strict.
+	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/llm-worker.js", nil)
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || strings.Contains(rr.Header().Get("Content-Security-Policy"), "huggingface") {
+		t.Fatalf("expected strict worker CSP in edge mode, got %d %q", rr.Code, rr.Header().Get("Content-Security-Policy"))
+	}
+
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/config", strings.NewReader(`{"mode":"browser_llm"}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("failed enabling browser_llm mode: %d %s", rr.Code, rr.Body.String())
+	}
+
+	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/llm-worker.js", nil)
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if !strings.Contains(rr.Header().Get("Content-Security-Policy"), "huggingface.co") {
+		t.Fatalf("expected scoped CDN worker CSP, got %q", rr.Header().Get("Content-Security-Policy"))
+	}
+
+	// Main HTML page MUST remain strictly script-src 'self'; connect-src 'self'.
+	req = httptest.NewRequest("GET", "http://127.0.0.1:8080/", nil)
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if strings.Contains(rr.Header().Get("Content-Security-Policy"), "huggingface") {
+		t.Fatalf("main page CSP must never allow external hosts: %q", rr.Header().Get("Content-Security-Policy"))
+	}
+
+	// Unsupported browser_model rejected with 400.
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/config", strings.NewReader(`{"mode":"browser_llm","browser_model":"evil-untrusted-model"}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported browser_model, got %d", rr.Code)
+	}
+
+	// Malformed JSON and oversized (>1 MiB) bodies on /api/walls/llm/test and /api/walls/llm/refine rejected with 400 / 413.
+	for _, path := range []string{"/api/walls/llm/test", "/api/walls/llm/refine"} {
+		req = httptest.NewRequest("POST", "http://127.0.0.1:8080"+path, strings.NewReader(`{bad json`))
+		rr = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed JSON on %s, got %d", path, rr.Code)
+		}
+		hugeBody := `{"local_endpoint":"` + strings.Repeat("a", maxRequestBodyBytes+1024) + `"}`
+		req = httptest.NewRequest("POST", "http://127.0.0.1:8080"+path, strings.NewReader(hugeBody))
+		rr = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413 for oversized body on %s, got %d", path, rr.Code)
+		}
+	}
+
+	// Single-flight concurrency guard returns 429 when a refinement is already active.
+	srv.llmRefineInflight.Store(true)
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/llm/refine", strings.NewReader(`{}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	srv.llmRefineInflight.Store(false)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for concurrent llm/refine, got %d", rr.Code)
+	}
+
+	// Browser LLM refined walls endpoint applies guardrails cleanly.
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/refined", strings.NewReader(`{"source":"browser_llm","model":"Qwen2.5-3B","walls":[{"x1":1.0,"y1":1.0,"x2":5.0,"y2":1.0,"kind":"boundary","material":"drywall","confidence":0.86}]}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"accepted":1`) {
+		t.Fatalf("POST /api/walls/refined failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Mock local loopback OpenAI-compatible server test for /api/walls/llm/test and /api/walls/llm/refine
+	// (skipped only when the execution sandbox blocks loopback TCP connect).
+	if ln, lnErr := net.Listen("tcp", "127.0.0.1:0"); lnErr == nil {
+		mockLLM := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1/models" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"qwen2.5-3b-instruct"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"qwen2.5-3b-instruct","choices":[{"message":{"content":"{\"walls\":[{\"x1\":2.0,\"y1\":1.5,\"x2\":7.0,\"y2\":1.5,\"kind\":\"boundary\",\"material\":\"concrete\",\"confidence\":0.9}]}"}}]}`))
+		}))
+		mockLLM.Listener = ln
+		mockLLM.Start()
+		defer mockLLM.Close()
+
+		if conn, dialErr := net.DialTimeout("tcp", ln.Addr().String(), 300*time.Millisecond); dialErr == nil {
+			_ = conn.Close()
+			req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/config", strings.NewReader(`{"mode":"local_llm","local_endpoint":"`+mockLLM.URL+`","local_model":"qwen2.5-3b-instruct"}`))
+			rr = httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("set local_llm config failed: %d %s", rr.Code, rr.Body.String())
+			}
+
+			req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/llm/test", strings.NewReader(`{"local_endpoint":"`+mockLLM.URL+`"}`))
+			rr = httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "qwen2.5-3b-instruct") {
+				t.Fatalf("llm test failed: %d %s", rr.Code, rr.Body.String())
+			}
+
+			req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/walls/llm/refine", strings.NewReader(`{"local_endpoint":"`+mockLLM.URL+`","local_model":"qwen2.5-3b-instruct"}`))
+			rr = httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"accepted":1`) || !strings.Contains(rr.Body.String(), "concrete") {
+				t.Fatalf("llm refine failed: %d %s", rr.Code, rr.Body.String())
+			}
+		}
 	}
 }

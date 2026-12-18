@@ -992,19 +992,46 @@ input[type="text"]:focus, select:focus {
   grid-template-columns: repeat(4, 1fr);
   gap: 4px;
 }
+.segmented-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+.segmented-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
 .segmented button {
-  padding: 5px 0;
+  padding: 5px 4px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-input);
   color: var(--text-secondary);
   cursor: pointer;
+  font-size: 11px;
   font-weight: 600;
 }
 .segmented button.active {
   background: rgba(6, 182, 212, 0.2);
   border-color: var(--cyan);
   color: #67e8f9;
+}
+
+.wall-llm-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.wall-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wall-sub-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.btn-xs {
+  padding: 4px 8px;
+  font-size: 11px;
 }
 
 .progress-wrap {

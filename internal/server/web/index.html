@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap - Wi-Fi Movement Detector</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220' stroke='%2306b6d4' stroke-width='2'/%3E%3Cpath d='M7 16a12.5 12.5 0 0 1 18 0' fill='none' stroke='%2306b6d4' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M11 20a7 7 0 0 1 10 0' fill='none' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='24.5' r='2.2' fill='%2306b6d4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=3d21" />
+  <link rel="stylesheet" href="/styles.css?v=3d23" />
 </head>
 <body>
   <div class="app-shell">
@@ -363,6 +363,94 @@
           <div id="source-health" class="status-banner healthy">Initializing capture...</div>
         </section>
 
+        <section class="panel" id="wall-inference-panel">
+          <div class="panel-header">
+            <h2>Wall Inference</h2>
+            <span id="wall-mode-badge" class="tag mono">EDGE</span>
+          </div>
+
+          <div class="segmented segmented-3" id="wall-mode-group" role="radiogroup" aria-label="Wall inference mode">
+            <button type="button" data-wall-mode="edge" class="active" aria-checked="true" title="Deterministic edge detection without LLM (default)">Edge (No LLM)</button>
+            <button type="button" data-wall-mode="browser_llm" aria-checked="false" title="In-browser 3B LLM using WebGPU in an isolated Web Worker">Browser 3B</button>
+            <button type="button" data-wall-mode="local_llm" aria-checked="false" title="Local OpenAI-compatible LLM server on 127.0.0.1 (LM Studio or Ollama)">Local Server</button>
+          </div>
+
+          <div id="wall-mode-desc" class="hint" style="margin-top:7px;">
+            Deterministic movement boundary and RF attenuation edge detection. Zero extra RAM or network.
+          </div>
+
+          <div id="wall-browser-controls" class="wall-llm-box hidden">
+            <div class="wall-sub-row">
+              <span class="wall-sub-label">WebGPU Status</span>
+              <span id="browser-gpu-badge" class="tag mono">checking...</span>
+            </div>
+
+            <label class="field" style="margin-top:8px;">
+              <span>Browser 3B Model (WebLLM)</span>
+              <select id="browser-llm-model">
+                <option value="Qwen2.5-3B-Instruct-q4f16_1-MLC">Qwen2.5-3B-Instruct (q4f16, ~1.9 GB)</option>
+                <option value="Llama-3.2-3B-Instruct-q4f16_1-MLC">Llama-3.2-3B-Instruct (q4f16, ~1.8 GB)</option>
+                <option value="Qwen2.5-1.5B-Instruct-q4f16_1-MLC">Qwen2.5-1.5B-Instruct (q4f16, ~1.0 GB)</option>
+              </select>
+            </label>
+
+            <label class="field" style="margin-top:8px;">
+              <span>Auto-Refine Interval</span>
+              <select id="browser-auto-refine">
+                <option value="0">Manual Only</option>
+                <option value="30">Every 30s</option>
+                <option value="60">Every 60s</option>
+                <option value="120">Every 2m</option>
+              </select>
+            </label>
+
+            <div class="btn-row" style="margin-top:9px;">
+              <button type="button" id="btn-browser-refine" class="btn btn-primary">Load &amp; Refine</button>
+              <button type="button" id="btn-browser-unload" class="btn btn-ghost">Unload</button>
+            </div>
+
+            <div id="browser-llm-progress-wrap" class="progress-wrap hidden">
+              <div id="browser-llm-progress-bar" class="progress-bar"></div>
+            </div>
+            <div id="browser-llm-status" class="status-banner">Ready. Click Load &amp; Refine after walking around the room.</div>
+          </div>
+
+          <div id="wall-local-controls" class="wall-llm-box hidden">
+            <div class="btn-row" style="margin-bottom:8px;">
+              <button type="button" class="btn btn-ghost btn-xs" data-local-preset="http://127.0.0.1:1234">LM Studio (:1234)</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-local-preset="http://127.0.0.1:11434">Ollama (:11434)</button>
+            </div>
+
+            <label class="field">
+              <span>Loopback Endpoint (127.0.0.1 / localhost only)</span>
+              <input id="local-llm-endpoint" type="text" value="http://127.0.0.1:1234" placeholder="http://127.0.0.1:1234" />
+            </label>
+
+            <label class="field" style="margin-top:8px;">
+              <span>Model Name (blank = auto-detect)</span>
+              <input id="local-llm-model" type="text" placeholder="auto (active model)" list="local-llm-model-list" />
+              <datalist id="local-llm-model-list"></datalist>
+            </label>
+
+            <label class="field" style="margin-top:8px;">
+              <span>Auto-Refine Interval</span>
+              <select id="local-auto-refine">
+                <option value="0">Manual Only</option>
+                <option value="30">Every 30s</option>
+                <option value="60">Every 60s</option>
+                <option value="120">Every 2m</option>
+              </select>
+            </label>
+
+            <div class="btn-row" style="margin-top:9px;">
+              <button type="button" id="btn-local-test" class="btn btn-secondary">Test Server</button>
+              <button type="button" id="btn-local-refine" class="btn btn-primary">Refine Walls</button>
+            </div>
+
+            <div id="local-llm-status" class="status-banner">Loopback OpenAI-compatible server (/v1/chat/completions).</div>
+          </div>
+        </section>
+
         <section class="panel">
           <div class="panel-header">
             <h2>Mesh &amp; RF Calibration</h2>
@@ -455,6 +543,6 @@
     </div>
   </aside>
 
-  <script src="/app.js?v=3d21"></script>
+  <script src="/app.js?v=3d23"></script>
 </body>
 </html>

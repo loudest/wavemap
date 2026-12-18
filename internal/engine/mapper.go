@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +95,114 @@ func sanitizeWallMaterial(raw string) string {
 	}
 }
 
+func normalizeLoopbackHTTPURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 256 || strings.ContainsAny(s, " \t\r\n@?#\\") {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return "", false
+		}
+	}
+	if !strings.HasPrefix(strings.ToLower(s), "http://") {
+		return "", false
+	}
+	rest := s[len("http://"):]
+	authority, path := rest, ""
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		authority = rest[:idx]
+		path = rest[idx:]
+	}
+	if authority == "" {
+		return "", false
+	}
+	normPath := strings.TrimRight(path, "/")
+	switch normPath {
+	case "", "/v1", "/v1/chat/completions", "/v1/models":
+	default:
+		return "", false
+	}
+	var host, portStr string
+	var isIPv6 bool
+	if strings.HasPrefix(authority, "[") {
+		rb := strings.IndexByte(authority, ']')
+		if rb < 0 {
+			return "", false
+		}
+		host = strings.ToLower(authority[1:rb])
+		rem := authority[rb+1:]
+		if rem == "" {
+			portStr = "80"
+		} else if strings.HasPrefix(rem, ":") {
+			portStr = rem[1:]
+		} else {
+			return "", false
+		}
+		isIPv6 = true
+	} else if colon := strings.LastIndexByte(authority, ':'); colon >= 0 {
+		host = strings.ToLower(authority[:colon])
+		portStr = authority[colon+1:]
+		if strings.Contains(host, ":") {
+			return "", false
+		}
+	} else {
+		host = strings.ToLower(authority)
+		portStr = "80"
+	}
+	if portStr == "" {
+		return "", false
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return "", false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", false
+	}
+	var hostDisplay string
+	switch {
+	case host == "127.0.0.1" && !isIPv6:
+		hostDisplay = "127.0.0.1"
+	case host == "localhost" && !isIPv6:
+		hostDisplay = "localhost"
+	case host == "::1" && isIPv6:
+		hostDisplay = "[::1]"
+	default:
+		return "", false
+	}
+	return fmt.Sprintf("http://%s:%d", hostDisplay, port), true
+}
+
+func sanitizeWallInferenceConfig(cfg *model.WallInferenceConfig) {
+	switch strings.TrimSpace(cfg.Mode) {
+	case "browser_llm", "local_llm":
+		cfg.Mode = strings.TrimSpace(cfg.Mode)
+	default:
+		cfg.Mode = "edge"
+	}
+	cleanBM := sanitizeMapperText(cfg.BrowserModel, 128)
+	if !model.IsAllowedBrowserLLMModel(cleanBM) {
+		cleanBM = model.DefaultBrowserLLMModel
+	}
+	cfg.BrowserModel = cleanBM
+	if normEP, ok := normalizeLoopbackHTTPURL(cfg.LocalEndpoint); ok {
+		cfg.LocalEndpoint = normEP
+	} else {
+		cfg.LocalEndpoint = model.DefaultLocalLLMEndpoint
+	}
+	cfg.LocalModel = sanitizeMapperText(cfg.LocalModel, 128)
+	if cfg.AutoRefineSec <= 0 {
+		cfg.AutoRefineSec = 0
+	} else if cfg.AutoRefineSec < 15 {
+		cfg.AutoRefineSec = 15
+	} else if cfg.AutoRefineSec > 300 {
+		cfg.AutoRefineSec = 300
+	}
+}
+
 func sanitizeFloorplan(fp *model.Floorplan) {
 	cleanName := sanitizeMapperText(fp.Name, 80)
 	if cleanName == "" {
@@ -141,6 +251,7 @@ func sanitizeFloorplan(fp *model.Floorplan) {
 	} else if fp.Calibration.TrailRetentionMin > maxTrailRetentionMin {
 		fp.Calibration.TrailRetentionMin = maxTrailRetentionMin
 	}
+	sanitizeWallInferenceConfig(&fp.Calibration.WallInference)
 
 	wLim, hLim := fp.WidthM, fp.HeightM
 
@@ -354,6 +465,10 @@ type Mapper struct {
 	stopGrid           model.HeatmapGrid
 	rfAttenGrid        model.HeatmapGrid
 	inferredWalls      []model.InferredWall
+	llmWalls           []model.InferredWall
+	llmWallsSource     string
+	llmLastRefinedAt   time.Time
+	llmLastStatus      string
 	walkSamples        int
 	wallExtractTicks   uint64
 	nextWallSeq        uint64
@@ -441,6 +556,335 @@ func (m *Mapper) UpdateCalibration(motionThreshold, pathLossExp *float64, trailR
 		m.coverageDirty = true
 		m.rebuildStaticGridsLocked()
 	}
+}
+
+// GetWallInferenceConfig returns a copy of the active wall inference configuration.
+func (m *Mapper) GetWallInferenceConfig() model.WallInferenceConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.floorplan.Calibration.WallInference
+}
+
+// UpdateWallInferenceConfig validates and persists wall inference mode and LLM settings.
+func (m *Mapper) UpdateWallInferenceConfig(
+	mode *string,
+	browserModel *string,
+	localEndpoint *string,
+	localModel *string,
+	autoRefineSec *int,
+) (model.WallInferenceStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cfg := m.floorplan.Calibration.WallInference
+	if mode != nil {
+		v := strings.TrimSpace(*mode)
+		if v != "edge" && v != "browser_llm" && v != "local_llm" {
+			return model.WallInferenceStatus{}, fmt.Errorf("wall inference mode must be edge, browser_llm, or local_llm")
+		}
+		cfg.Mode = v
+	}
+	if browserModel != nil {
+		clean := sanitizeMapperText(*browserModel, 128)
+		if clean != "" {
+			if !model.IsAllowedBrowserLLMModel(clean) {
+				return model.WallInferenceStatus{}, fmt.Errorf("unsupported browser_model; choose a supported 3B/1.5B WebLLM model")
+			}
+			cfg.BrowserModel = clean
+		}
+	}
+	if localEndpoint != nil {
+		clean := strings.TrimSpace(*localEndpoint)
+		if clean == "" {
+			cfg.LocalEndpoint = model.DefaultLocalLLMEndpoint
+		} else {
+			cfg.LocalEndpoint = clean
+		}
+	}
+	if localModel != nil {
+		cfg.LocalModel = sanitizeMapperText(*localModel, 128)
+	}
+	if autoRefineSec != nil {
+		sec := *autoRefineSec
+		if sec <= 0 {
+			cfg.AutoRefineSec = 0
+		} else {
+			if sec < 15 {
+				sec = 15
+			}
+			if sec > 300 {
+				sec = 300
+			}
+			cfg.AutoRefineSec = sec
+		}
+	}
+	sanitizeWallInferenceConfig(&cfg)
+	prevMode := m.floorplan.Calibration.WallInference.Mode
+	if cfg.Mode != prevMode {
+		if cfg.Mode == "edge" || m.llmWallsSource != cfg.Mode {
+			m.llmWalls = nil
+			m.llmWallsSource = ""
+			m.llmLastRefinedAt = time.Time{}
+			m.llmLastStatus = ""
+		}
+	}
+	m.floorplan.Calibration.WallInference = cfg
+	m.floorplan.UpdatedAt = time.Now()
+	return m.wallInferenceStatusLocked(), nil
+}
+
+// ClearLLMWalls drops any LLM-refined wall overlay and falls back immediately to edge detection.
+func (m *Mapper) ClearLLMWalls() model.WallInferenceStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.llmWalls = nil
+	m.llmWallsSource = ""
+	m.llmLastRefinedAt = time.Time{}
+	m.llmLastStatus = ""
+	return m.wallInferenceStatusLocked()
+}
+
+// BuildWallLLMContext builds a compact ASCII + JSON room snapshot and 3B-friendly prompt for wall refinement.
+func (m *Mapper) BuildWallLLMContext() (map[string]any, string, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	cols := m.walkGrid.Cols
+	rows := m.walkGrid.Rows
+	width := m.floorplan.WidthM
+	height := m.floorplan.HeightM
+	walkedCells := 0
+	asciiRows := make([]string, 0, rows)
+	if cols > 0 && rows > 0 && len(m.walkGrid.Values) == cols*rows {
+		for r := 0; r < rows; r++ {
+			var sb strings.Builder
+			sb.Grow(cols)
+			for c := 0; c < cols; c++ {
+				idx := r*cols + c
+				w := m.walkGrid.Values[idx]
+				s := m.stopGrid.Values[idx]
+				a := m.rfAttenGrid.Values[idx]
+				switch {
+				case w >= 0.45:
+					walkedCells++
+					sb.WriteByte('W')
+				case w >= 0.20:
+					walkedCells++
+					sb.WriteByte('w')
+				case s >= 0.30:
+					sb.WriteByte('S')
+				case a >= 0.30:
+					sb.WriteByte('A')
+				default:
+					sb.WriteByte('.')
+				}
+			}
+			asciiRows = append(asciiRows, sb.String())
+		}
+	}
+
+	anchors := []map[string]any{
+		{
+			"label": "YOU (sensor)",
+			"x":     math.Round(width*50) / 100,
+			"y":     math.Round(height*50) / 100,
+		},
+	}
+	for _, n := range m.meshNodes {
+		if n.Layer != "room" {
+			continue
+		}
+		anchors = append(anchors, map[string]any{
+			"label": n.SSID,
+			"x":     math.Round(n.X*100) / 100,
+			"y":     math.Round(n.Y*100) / 100,
+			"rssi":  math.Round(n.RSSI*10) / 10,
+		})
+		if len(anchors) >= 11 {
+			break
+		}
+	}
+
+	edgeWalls := make([]map[string]any, 0, len(m.inferredWalls))
+	for i, w := range m.inferredWalls {
+		if i >= 16 {
+			break
+		}
+		edgeWalls = append(edgeWalls, map[string]any{
+			"x1":         math.Round(w.X1*100) / 100,
+			"y1":         math.Round(w.Y1*100) / 100,
+			"x2":         math.Round(w.X2*100) / 100,
+			"y2":         math.Round(w.Y2*100) / 100,
+			"kind":       w.Kind,
+			"confidence": math.Round(w.Confidence*100) / 100,
+		})
+	}
+
+	systemPrompt := "You refine indoor room walls from Wi-Fi movement and RF attenuation maps. " +
+		"Return ONLY valid JSON with no prose or markdown fences: " +
+		`{"walls":[{"x1":0.0,"y1":0.0,"x2":4.0,"y2":0.0,"kind":"boundary|partition|attenuation","material":"drywall|wood|glass|concrete","confidence":0.8}]}. ` +
+		"Rules: 1) Coordinates are in meters within [0,width_m]x[0,height_m]. " +
+		"2) Snap walls cleanly to horizontal or vertical (Manhattan) lines where possible and merge fragmented collinear walls. " +
+		"3) NEVER draw a wall through heavily walked cells ('W'); leave doorway gaps where walking crosses a wall. " +
+		"4) Return an empty walls array if there is insufficient walking evidence."
+
+	edgeCompactBytes, _ := json.Marshal(edgeWalls)
+	userPrompt := fmt.Sprintf(
+		"Room: %.1fm x %.1fm (grid %dx%d, walked_cells=%d, samples=%d).\n"+
+			"Legend: W=walked floor, w=light walk, S=stop/turn barrier, A=RF attenuation, .=unknown.\n"+
+			"Grid (row 0 = y:0m, last row = y:%.1fm; col 0 = x:0m, last col = x:%.1fm):\n"+
+			"%s\n"+
+			"Current edge-detected walls: %s\n"+
+			`Output ONLY the refined JSON object {"walls":[...]}.`,
+		width, height, cols, rows, walkedCells, m.walkSamples,
+		height, width, strings.Join(asciiRows, "\n"), string(edgeCompactBytes),
+	)
+
+	ctx := map[string]any{
+		"width_m":       width,
+		"height_m":      height,
+		"cols":          cols,
+		"rows":          rows,
+		"walked_cells":  walkedCells,
+		"walk_samples":  m.walkSamples,
+		"ascii_grid":    asciiRows,
+		"anchors":       anchors,
+		"edge_walls":    edgeWalls,
+		"system_prompt": systemPrompt,
+		"user_prompt":   userPrompt,
+	}
+	return ctx, systemPrompt, userPrompt
+}
+
+// ApplyLLMRefinedWalls validates proposed LLM walls with deterministic bounds and walked-space guardrails.
+func (m *Mapper) ApplyLLMRefinedWalls(source string, proposed []model.ProposedWall, modelLabel string) ([]model.InferredWall, int, model.WallInferenceStatus) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cleanSource := "local_llm"
+	if source == "browser_llm" {
+		cleanSource = "browser_llm"
+	}
+	width := m.floorplan.WidthM
+	height := m.floorplan.HeightM
+	cols := m.walkGrid.Cols
+	rows := m.walkGrid.Rows
+	maxLen := math.Max(width, height) + 0.5
+
+	accepted := make([]model.InferredWall, 0, len(proposed))
+	rejected := 0
+
+	limit := len(proposed)
+	if limit > 64 {
+		limit = 64
+	}
+	for i := 0; i < limit; i++ {
+		pw := proposed[i]
+		if !isFinite(pw.X1) || !isFinite(pw.Y1) || !isFinite(pw.X2) || !isFinite(pw.Y2) {
+			rejected++
+			continue
+		}
+		x1 := math.Round(rfmath.Clamp(pw.X1, 0, width)*100) / 100
+		y1 := math.Round(rfmath.Clamp(pw.Y1, 0, height)*100) / 100
+		x2 := math.Round(rfmath.Clamp(pw.X2, 0, width)*100) / 100
+		y2 := math.Round(rfmath.Clamp(pw.Y2, 0, height)*100) / 100
+		segLen := rfmath.Dist(x1, y1, x2, y2)
+		if segLen < 0.60 || segLen > maxLen {
+			rejected++
+			continue
+		}
+
+		// Anti-hallucination guardrail: reject segments slicing straight through heavily walked space.
+		if cols > 0 && rows > 0 && len(m.walkGrid.Values) == cols*rows {
+			cellW := width / float64(cols)
+			cellH := height / float64(rows)
+			samples := int(math.Ceil((segLen * 0.70) / 0.25))
+			if samples < 5 {
+				samples = 5
+			}
+			walkedHits := 0
+			for s := 0; s <= samples; s++ {
+				t := 0.15 + 0.70*(float64(s)/float64(samples))
+				px := x1 + (x2-x1)*t
+				py := y1 + (y2-y1)*t
+				c := int(math.Floor(px / cellW))
+				if c < 0 {
+					c = 0
+				} else if c >= cols {
+					c = cols - 1
+				}
+				r := int(math.Floor(py / cellH))
+				if r < 0 {
+					r = 0
+				} else if r >= rows {
+					r = rows - 1
+				}
+				if m.walkGrid.Values[r*cols+c] >= 0.45 {
+					walkedHits++
+				}
+			}
+			if float64(walkedHits)/float64(samples+1) >= 0.35 {
+				rejected++
+				continue
+			}
+		}
+
+		kind := strings.ToLower(strings.TrimSpace(pw.Kind))
+		if kind != "boundary" && kind != "partition" && kind != "attenuation" {
+			kind = "partition"
+		}
+		material := sanitizeWallMaterial(pw.Material)
+		conf := 0.78
+		if isFinite(pw.Confidence) && pw.Confidence > 0 {
+			conf = math.Round(rfmath.Clamp(pw.Confidence, 0.25, 0.98)*100) / 100
+		}
+		walkSmp := m.walkSamples
+		if walkSmp < 1 {
+			walkSmp = 1
+		}
+		cand := model.InferredWall{
+			ID:         fmt.Sprintf("llm-%s-%d", cleanSource, len(accepted)+1),
+			X1:         x1,
+			Y1:         y1,
+			X2:         x2,
+			Y2:         y2,
+			Confidence: conf,
+			Kind:       kind,
+			Samples:    walkSmp,
+			Source:     cleanSource,
+			Material:   material,
+		}
+		if wallOverlapsAny(cand, accepted, 0.45) {
+			rejected++
+			continue
+		}
+		accepted = append(accepted, cand)
+		if len(accepted) >= 24 {
+			break
+		}
+	}
+
+	now := time.Now()
+	cleanModel := sanitizeMapperText(modelLabel, 64)
+	label := "Local LLM"
+	if cleanSource == "browser_llm" {
+		label = "Browser 3B LLM"
+	}
+	m.llmWalls = append([]model.InferredWall(nil), accepted...)
+	m.llmWallsSource = cleanSource
+	m.llmLastRefinedAt = now
+	if len(accepted) == 0 {
+		if rejected > 0 {
+			m.llmLastStatus = fmt.Sprintf("%s: rejected %d invalid wall(s), keeping edge fallback", label, rejected)
+		} else {
+			m.llmLastStatus = fmt.Sprintf("%s: returned 0 walls, keeping edge fallback", label)
+		}
+	} else if cleanModel == "" {
+		m.llmLastStatus = fmt.Sprintf("%s: %d walls (%d filtered)", label, len(accepted), rejected)
+	} else {
+		m.llmLastStatus = fmt.Sprintf("%s (%s): %d walls (%d filtered)", label, cleanModel, len(accepted), rejected)
+	}
+	m.pushEventLocked("info", "Wall AI", m.llmLastStatus, 0)
+	return accepted, rejected, m.wallInferenceStatusLocked()
 }
 
 func (m *Mapper) trailRetentionMinLocked() int {
@@ -1185,18 +1629,24 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 
 	globalMotion, _, _ := m.computeGlobalMetricsLocked(now, links)
 	motionState := m.classifyMotionLocked(globalMotion)
+	wallStatus := m.wallInferenceStatusLocked()
 
-	inferredWalls := make([]model.InferredWall, len(m.inferredWalls))
-	copy(inferredWalls, m.inferredWalls)
+	srcWalls := m.inferredWalls
+	if wallStatus.ActiveSource != "edge" && len(m.llmWalls) > 0 {
+		srcWalls = m.llmWalls
+	}
+	inferredWalls := make([]model.InferredWall, len(srcWalls))
+	copy(inferredWalls, srcWalls)
 
 	return model.TelemetrySnapshot{
-		Timestamp:        now,
-		Capture:          capStatus,
-		Simulator:        simState,
+		Timestamp:         now,
+		Capture:           capStatus,
+		Simulator:         simState,
 		MotionIndex:       math.Round(globalMotion*1000) / 1000,
 		MotionState:       motionState,
 		AutoMesh:          m.autoMesh,
 		TrailRetentionMin: trailMin,
+		WallInference:     wallStatus,
 		Signals:           signals,
 		MeshNodes:        append([]model.MeshNode(nil), m.meshNodes...),
 		Layers:           layers,
@@ -2835,9 +3285,48 @@ func (m *Mapper) clearWallInferenceLocked() {
 		m.rfAttenGrid.Values[i] = 0
 	}
 	m.inferredWalls = nil
+	m.llmWalls = nil
+	m.llmWallsSource = ""
+	m.llmLastRefinedAt = time.Time{}
+	m.llmLastStatus = ""
 	m.walkSamples = 0
 	m.wallExtractTicks = 0
 	m.nextWallSeq = 0
+}
+
+func (m *Mapper) wallInferenceStatusLocked() model.WallInferenceStatus {
+	cfg := m.floorplan.Calibration.WallInference
+	llmActive := cfg.Mode != "edge" && len(m.llmWalls) > 0 && m.llmWallsSource == cfg.Mode
+	activeSource := "edge"
+	if llmActive {
+		activeSource = cfg.Mode
+	}
+	statusMsg := "Edge detection active (no LLM)"
+	if cfg.Mode != "edge" {
+		if m.llmLastStatus != "" {
+			statusMsg = m.llmLastStatus
+		} else if cfg.Mode == "browser_llm" {
+			statusMsg = "Browser 3B LLM ready (showing edge walls until refined)"
+		} else {
+			statusMsg = "Local LLM server ready (showing edge walls until refined)"
+		}
+	}
+	lastRefined := ""
+	if !m.llmLastRefinedAt.IsZero() {
+		lastRefined = m.llmLastRefinedAt.UTC().Format(time.RFC3339)
+	}
+	return model.WallInferenceStatus{
+		Mode:          cfg.Mode,
+		ActiveSource:  activeSource,
+		BrowserModel:  cfg.BrowserModel,
+		LocalEndpoint: cfg.LocalEndpoint,
+		LocalModel:    cfg.LocalModel,
+		AutoRefineSec: cfg.AutoRefineSec,
+		LLMWallCount:  len(m.llmWalls),
+		EdgeWallCount: len(m.inferredWalls),
+		LastRefinedAt: lastRefined,
+		StatusMessage: statusMsg,
+	}
 }
 
 func (m *Mapper) findSignalForLinkLocked(linkKey string) *signalTracker {
@@ -3260,6 +3749,7 @@ func (m *Mapper) extractInferredWallsLocked() {
 				Confidence: conf,
 				Kind:       kindStr,
 				Samples:    samples,
+				Source:     "edge",
 			}
 		} else {
 			m.nextWallSeq++
@@ -3288,6 +3778,7 @@ func (m *Mapper) extractInferredWallsLocked() {
 				Confidence: conf,
 				Kind:       kindStr,
 				Samples:    samples,
+				Source:     "edge",
 			}
 		}
 

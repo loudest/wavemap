@@ -989,3 +989,78 @@ func TestMacOSM1QuantizedRSSIMovementAndLowThreshold(t *testing.T) {
 		t.Fatalf("expected active target at 0.06 threshold on 1 dBm shift, got state=%q index=%.3f targets=%+v", subtle.MotionState, subtle.MotionIndex, subtle.Targets)
 	}
 }
+
+func TestWallInferenceModesAndLLMGuardrails(t *testing.T) {
+	roomFP := model.Floorplan{
+		Name:    "Current Room",
+		WidthM:  10.0,
+		HeightM: 8.0,
+		Rooms:   []model.Room{{ID: "r1", Name: "Current Room", X: 0, Y: 0, W: 10, H: 8}},
+		Anchors: []model.Anchor{{ID: "you", Label: "YOU", Role: "sensor", NodeID: "local", X: 5, Y: 4}},
+		Calibration: model.CalibrationConfig{
+			PathLossExponent: 2.65, DefaultTxPower1m: -38, MotionThreshold: 0.26, BaselineAlpha: 0.008, GridResolutionM: 0.4,
+		},
+	}
+	m := NewMapper(roomFP)
+
+	// 1. Default mode must be edge detection without LLM.
+	initSnap := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if initSnap.WallInference.Mode != "edge" || initSnap.WallInference.ActiveSource != "edge" {
+		t.Fatalf("expected default wall inference mode=edge, got %+v", initSnap.WallInference)
+	}
+
+	// Mark a heavily walked corridor along y=4.0m (x in 2..8m).
+	m.mu.Lock()
+	cols, rows := m.walkGrid.Cols, m.walkGrid.Rows
+	for c := 0; c < cols; c++ {
+		cx := (float64(c) + 0.5) * (m.floorplan.WidthM / float64(cols))
+		for r := 0; r < rows; r++ {
+			cy := (float64(r) + 0.5) * (m.floorplan.HeightM / float64(rows))
+			if cx >= 2.0 && cx <= 8.0 && math.Abs(cy-4.0) <= 0.7 {
+				m.walkGrid.Values[r*cols+c] = 0.85
+			}
+		}
+	}
+	m.walkSamples = 40
+	m.mu.Unlock()
+
+	// 2. Switch to browser_llm and apply walls through anti-hallucination guardrails.
+	mode := "browser_llm"
+	autoSec := 30
+	st, err := m.UpdateWallInferenceConfig(&mode, nil, nil, nil, &autoSec)
+	if err != nil {
+		t.Fatalf("update wall config: %v", err)
+	}
+	if st.Mode != "browser_llm" || st.AutoRefineSec != 30 {
+		t.Fatalf("unexpected wall config status: %+v", st)
+	}
+
+	proposed := []model.ProposedWall{
+		{X1: 1.0, Y1: 1.0, X2: 9.0, Y2: 1.0, Kind: "boundary", Material: "concrete", Confidence: 0.91},
+		{X1: 2.0, Y1: 4.0, X2: 8.0, Y2: 4.0, Kind: "partition", Material: "drywall", Confidence: 0.88},
+		{X1: 1.0, Y1: 7.0, X2: 1.2, Y2: 7.0, Kind: "partition", Material: "wood", Confidence: 0.70},
+	}
+	accepted, rejected, after := m.ApplyLLMRefinedWalls("browser_llm", proposed, "Qwen2.5-3B-Instruct")
+	if len(accepted) != 1 || rejected != 2 {
+		t.Fatalf("expected 1 accepted & 2 rejected walls, got accepted=%d rejected=%d (%+v)", len(accepted), rejected, accepted)
+	}
+	if accepted[0].Source != "browser_llm" || accepted[0].Material != "concrete" || after.ActiveSource != "browser_llm" {
+		t.Fatalf("unexpected refined wall metadata: wall=%+v status=%+v", accepted[0], after)
+	}
+
+	// 3. Switching back to edge mode clears LLM walls cleanly.
+	edgeMode := "edge"
+	back, err := m.UpdateWallInferenceConfig(&edgeMode, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("switch back to edge: %v", err)
+	}
+	if back.Mode != "edge" || back.ActiveSource != "edge" || back.LLMWallCount != 0 {
+		t.Fatalf("expected clean reset to edge mode, got %+v", back)
+	}
+
+	// 4. Context builder produces compact ASCII grid & prompts.
+	ctx, sysP, usrP := m.BuildWallLLMContext()
+	if ctx["walk_samples"] == nil || !strings.Contains(sysP, "ONLY valid JSON") || !strings.Contains(usrP, "Legend: W=walked floor") {
+		t.Fatalf("unexpected LLM context output")
+	}
+}

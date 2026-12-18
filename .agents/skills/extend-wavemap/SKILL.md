@@ -17,10 +17,11 @@ Use this checklist whenever adding features or fixing bugs in either backend or 
 - **Capture Drivers**:
   - Linux trusted `iw`/`nmcli` (Wi-Fi 1-8 + MLO, Wi-Fi-only sysfs check), `/proc/net/wireless`, UDP CSI, Simulator: `rust/src/capture.rs` <-> `internal/capture/{source,linux_iw,linux_proc,udp_csi,simulator}.go`
   - MacOS CoreWLAN FFI & AirPort fallback (2.4 / 5 / 6 GHz, Wi-Fi 1-8, Wi-Fi-only hardware port check): `rust/src/macos_wifi.rs` <-> `internal/capture/macos_wifi.go`
-- **RF Engine (Kalman, RTI, Movement-Inferred Walls, Static Mesh Locking, Persistent Target Identity, 1-60m Thinned Trails, Floorplan Sanitization)**: `rust/src/engine.rs` <-> `internal/engine/mapper.go`
+- **RF Engine (Kalman, RTI, Movement-Inferred Walls & LLM Guardrails, Static Mesh Locking, Persistent Target Identity, 1-60m Thinned Trails, Floorplan Sanitization)**: `rust/src/engine.rs` <-> `internal/engine/mapper.go`
+- **Local Loopback LLM Client & Wall Response Parser (SSRF-Safe)**: `rust/src/llm.rs` <-> `internal/server/llm.go`
 - **Persistence & Recordings (Atomic `O_EXCL` `0600`, Symlink Rejection)**: `rust/src/store.rs` <-> `internal/store/store.go`
-- **HTTP & SSE Server (Loopback DNS-Rebinding Guard, Same-Origin/Cross-Site Guards, Security Headers, Wire Limits)**: `rust/src/server.rs` <-> `internal/server/server.go`
-- **Shared Frontend**: `internal/server/web/{index.html,styles.css,app.js}`
+- **HTTP & SSE Server (Loopback DNS-Rebinding Guard, Same-Origin/Cross-Site Guards, Scoped Worker CSP, Security Headers, Wire Limits)**: `rust/src/server.rs` <-> `internal/server/server.go`
+- **Shared Frontend**: `internal/server/web/{index.html,styles.css,app.js,llm-worker.js}`
 
 ## Steps
 

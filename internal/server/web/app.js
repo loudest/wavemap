@@ -45,6 +45,19 @@
     sweepPhase: 0,
     frameTick: 0,
     toastTimer: null,
+    wallInference: {
+      mode: "edge",
+      active_source: "edge",
+      browser_model: "Qwen2.5-3B-Instruct-q4f16_1-MLC",
+      local_endpoint: "http://127.0.0.1:1234",
+      local_model: "",
+      auto_refine_sec: 0,
+      status_message: "Edge detection active (no LLM)",
+    },
+    wallConfigLockUntil: 0,
+    llmWorker: null,
+    llmBusy: false,
+    autoRefineTimer: null,
   };
 
   // Canvas & Context References
@@ -131,6 +144,26 @@
     wallsHudText: document.getElementById("walls-hud-text"),
     meshHudTitle: document.getElementById("mesh-hud-title"),
     meshHudRows: document.getElementById("mesh-hud-rows"),
+    wallModeBadge: document.getElementById("wall-mode-badge"),
+    wallModeGroup: document.getElementById("wall-mode-group"),
+    wallModeDesc: document.getElementById("wall-mode-desc"),
+    wallBrowserControls: document.getElementById("wall-browser-controls"),
+    browserGpuBadge: document.getElementById("browser-gpu-badge"),
+    browserLlmModel: document.getElementById("browser-llm-model"),
+    browserAutoRefine: document.getElementById("browser-auto-refine"),
+    btnBrowserRefine: document.getElementById("btn-browser-refine"),
+    btnBrowserUnload: document.getElementById("btn-browser-unload"),
+    browserLlmProgressWrap: document.getElementById("browser-llm-progress-wrap"),
+    browserLlmProgressBar: document.getElementById("browser-llm-progress-bar"),
+    browserLlmStatus: document.getElementById("browser-llm-status"),
+    wallLocalControls: document.getElementById("wall-local-controls"),
+    localLlmEndpoint: document.getElementById("local-llm-endpoint"),
+    localLlmModel: document.getElementById("local-llm-model"),
+    localLlmModelList: document.getElementById("local-llm-model-list"),
+    localAutoRefine: document.getElementById("local-auto-refine"),
+    btnLocalTest: document.getElementById("btn-local-test"),
+    btnLocalRefine: document.getElementById("btn-local-refine"),
+    localLlmStatus: document.getElementById("local-llm-status"),
   };
 
   function showToast(msg) {
@@ -1866,15 +1899,24 @@
     if (el.headerWallsChip) {
       el.headerWallsChip.classList.toggle("has-walls", inferredWalls.length > 0);
     }
+    if (snap.wall_inference && Date.now() >= state.wallConfigLockUntil) {
+      syncWallInferenceUI(snap.wall_inference);
+    }
+    const wallSrcTag =
+      snap.wall_inference?.active_source === "browser_llm"
+        ? " | Browser 3B"
+        : snap.wall_inference?.active_source === "local_llm"
+          ? " | Local LLM"
+          : "";
     if (el.wallsHud && el.wallsHudText) {
       el.wallsHud.classList.toggle("hidden", !state.layers.walls);
       el.wallsHud.classList.toggle("has-walls", inferredWalls.length > 0);
       if (inferredWalls.length === 0) {
         el.wallsHudText.textContent = "Walls: learning...";
       } else if (solidWalls > 0) {
-        el.wallsHudText.textContent = `Walls: ${inferredWalls.length} (${solidWalls} solid)`;
+        el.wallsHudText.textContent = `Walls: ${inferredWalls.length} (${solidWalls} solid)${wallSrcTag}`;
       } else {
-        el.wallsHudText.textContent = `Walls: ${inferredWalls.length} tentative`;
+        el.wallsHudText.textContent = `Walls: ${inferredWalls.length} tentative${wallSrcTag}`;
       }
     }
 
@@ -2319,8 +2361,15 @@
       motStr = snap.motion_grid.values[idx].toFixed(2);
     }
 
+    const wallSrcName =
+      state.hoveredWall?.source === "browser_llm"
+        ? "Browser 3B"
+        : state.hoveredWall?.source === "local_llm"
+          ? "Local LLM"
+          : "Edge";
+    const wallMat = state.hoveredWall?.material ? ` ${state.hoveredWall.material}` : "";
     const wallNote = state.hoveredWall
-      ? ` | Wall [${state.hoveredWall.kind || "boundary"}] ${Math.round((state.hoveredWall.confidence || 0) * 100)}% (${state.hoveredWall.samples || 0} samples)`
+      ? ` | Wall [${state.hoveredWall.kind || "boundary"}${wallMat} | ${wallSrcName}] ${Math.round((state.hoveredWall.confidence || 0) * 100)}% (${state.hoveredWall.samples || 0} samples)`
       : "";
     el.cursorReadout.textContent = `${is2DMode() ? "2D" : "3D"} (${w.x.toFixed(1)}m, ${w.y.toFixed(1)}m) | Signal: ${covStr} dBm | Motion: ${motStr}${wallNote}`;
   });
@@ -2719,6 +2768,400 @@
     }
   }
 
+  // ---------- Wall Inference Modes (Edge Default | Browser 3B WebGPU | Local Server) ----------
+  function wallModeDescription(mode) {
+    if (mode === "browser_llm") {
+      return "Hybrid mode: deterministic 4-8 Hz tracking + in-browser 3B WebGPU LLM cleanup with walked-space guardrails.";
+    }
+    if (mode === "local_llm") {
+      return "Hybrid mode: deterministic 4-8 Hz tracking + local loopback LLM server (LM Studio or Ollama on 127.0.0.1).";
+    }
+    return "Deterministic movement boundary and RF attenuation edge detection. Zero extra RAM or network.";
+  }
+
+  function syncWallInferenceUI(cfg) {
+    if (!cfg) return;
+    const prevAuto = state.wallInference.auto_refine_sec;
+    const prevMode = state.wallInference.mode;
+    state.wallInference = { ...state.wallInference, ...cfg };
+    const mode = state.wallInference.mode || "edge";
+
+    if (el.wallModeBadge) {
+      el.wallModeBadge.textContent =
+        mode === "browser_llm" ? "BROWSER 3B" : mode === "local_llm" ? "LOCAL LLM" : "EDGE";
+      el.wallModeBadge.className = `tag mono${mode === "edge" ? "" : " tag-cyan"}`;
+    }
+    if (el.wallModeGroup) {
+      el.wallModeGroup.querySelectorAll("button[data-wall-mode]").forEach((btn) => {
+        const active = btn.dataset.wallMode === mode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-checked", String(active));
+      });
+    }
+    if (el.wallModeDesc) {
+      el.wallModeDesc.textContent = wallModeDescription(mode);
+    }
+    if (el.wallBrowserControls) {
+      el.wallBrowserControls.classList.toggle("hidden", mode !== "browser_llm");
+    }
+    if (el.wallLocalControls) {
+      el.wallLocalControls.classList.toggle("hidden", mode !== "local_llm");
+    }
+    if (el.browserLlmModel && document.activeElement !== el.browserLlmModel && state.wallInference.browser_model) {
+      const optExists = Array.from(el.browserLlmModel.options).some(
+        (o) => o.value === state.wallInference.browser_model
+      );
+      if (optExists) el.browserLlmModel.value = state.wallInference.browser_model;
+    }
+    if (el.localLlmEndpoint && document.activeElement !== el.localLlmEndpoint && state.wallInference.local_endpoint) {
+      el.localLlmEndpoint.value = state.wallInference.local_endpoint;
+    }
+    if (el.localLlmModel && document.activeElement !== el.localLlmModel) {
+      el.localLlmModel.value = state.wallInference.local_model || "";
+    }
+    const autoVal = String(state.wallInference.auto_refine_sec || 0);
+    if (el.browserAutoRefine && document.activeElement !== el.browserAutoRefine) {
+      el.browserAutoRefine.value = autoVal;
+    }
+    if (el.localAutoRefine && document.activeElement !== el.localAutoRefine) {
+      el.localAutoRefine.value = autoVal;
+    }
+    if (!state.llmBusy && state.wallInference.status_message) {
+      if (mode === "browser_llm" && el.browserLlmStatus && state.wallInference.llm_wall_count > 0) {
+        el.browserLlmStatus.textContent = state.wallInference.status_message;
+        el.browserLlmStatus.className = "status-banner healthy";
+      } else if (mode === "local_llm" && el.localLlmStatus && state.wallInference.llm_wall_count > 0) {
+        el.localLlmStatus.textContent = state.wallInference.status_message;
+        el.localLlmStatus.className = "status-banner healthy";
+      }
+    }
+
+    if (prevMode !== mode || prevAuto !== state.wallInference.auto_refine_sec) {
+      scheduleAutoWallRefine();
+    }
+  }
+
+  function scheduleAutoWallRefine() {
+    if (state.autoRefineTimer) {
+      clearInterval(state.autoRefineTimer);
+      state.autoRefineTimer = null;
+    }
+    const sec = Number(state.wallInference.auto_refine_sec || 0);
+    const mode = state.wallInference.mode || "edge";
+    if (sec < 15 || mode === "edge") return;
+    state.autoRefineTimer = setInterval(() => {
+      if (state.llmBusy || document.hidden) return;
+      if (state.wallInference.mode === "browser_llm") {
+        runBrowserLLMRefine(true);
+      } else if (state.wallInference.mode === "local_llm") {
+        runLocalLLMRefine(true);
+      }
+    }, sec * 1000);
+  }
+
+  function terminateLLMWorker() {
+    if (state.llmWorker) {
+      try {
+        state.llmWorker.postMessage({ type: "unload" });
+        state.llmWorker.terminate();
+      } catch (_) {
+        // Ignore cleanup errors.
+      }
+      state.llmWorker = null;
+    }
+  }
+
+  function ensureLLMWorker() {
+    if (state.llmWorker) {
+      return state.llmWorker;
+    }
+    const worker = new Worker(`/llm-worker.js?t=${Date.now()}`, {
+      type: "module",
+    });
+    state.llmWorker = worker;
+    return worker;
+  }
+
+  async function probeBrowserWebGPU() {
+    if (el.browserGpuBadge) {
+      if (typeof navigator === "undefined" || !navigator.gpu) {
+        el.browserGpuBadge.textContent = "unavailable";
+        el.browserGpuBadge.className = "tag mono";
+      } else {
+        try {
+          const adapter = await navigator.gpu.requestAdapter();
+          el.browserGpuBadge.textContent = adapter ? "WebGPU ready" : "no adapter";
+          el.browserGpuBadge.className = adapter ? "tag tag-cyan mono" : "tag mono";
+        } catch (_) {
+          el.browserGpuBadge.textContent = "probe error";
+          el.browserGpuBadge.className = "tag mono";
+        }
+      }
+    }
+  }
+
+  async function saveWallInferenceConfig(patch) {
+    state.wallConfigLockUntil = Date.now() + 1500;
+    try {
+      const updated = await api("POST", "/api/walls/config", patch);
+      syncWallInferenceUI(updated);
+      if (updated.mode === "edge") {
+        terminateLLMWorker();
+      } else if (updated.mode === "browser_llm") {
+        probeBrowserWebGPU();
+      }
+      return updated;
+    } catch (err) {
+      showToast(`Wall settings error: ${err.message}`);
+      throw err;
+    }
+  }
+
+  async function runBrowserLLMRefine(silent) {
+    if (state.llmBusy) return;
+    state.llmBusy = true;
+    if (el.btnBrowserRefine) el.btnBrowserRefine.disabled = true;
+    if (el.browserLlmProgressWrap) el.browserLlmProgressWrap.classList.remove("hidden");
+    if (el.browserLlmProgressBar) el.browserLlmProgressBar.style.width = "8%";
+    if (el.browserLlmStatus) {
+      el.browserLlmStatus.textContent = "Fetching room occupancy snapshot...";
+      el.browserLlmStatus.className = "status-banner";
+    }
+
+    try {
+      const modelId = el.browserLlmModel?.value || state.wallInference.browser_model;
+      await saveWallInferenceConfig({
+        mode: "browser_llm",
+        browser_model: modelId,
+      });
+
+      const ctxResp = await api("GET", "/api/walls/context");
+      const ctx = ctxResp.context || {};
+      const worker = ensureLLMWorker();
+
+      const workerResult = await new Promise((resolve, reject) => {
+        const onMessage = (ev) => {
+          const msg = ev.data || {};
+          if (msg.type === "progress") {
+            const pct = Math.max(5, Math.min(98, Math.round((msg.progress || 0) * 100)));
+            if (el.browserLlmProgressBar) el.browserLlmProgressBar.style.width = `${pct}%`;
+            if (el.browserLlmStatus) el.browserLlmStatus.textContent = msg.text || "Loading 3B model...";
+          } else if (msg.type === "refined") {
+            cleanup();
+            resolve(msg);
+          } else if (msg.type === "error") {
+            cleanup();
+            reject(new Error(msg.error || "Browser LLM error"));
+          }
+        };
+        const onError = (err) => {
+          cleanup();
+          reject(new Error(err?.message || "Browser LLM worker failed"));
+        };
+        const cleanup = () => {
+          worker.removeEventListener("message", onMessage);
+          worker.removeEventListener("error", onError);
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+        worker.postMessage({
+          type: "refine",
+          modelId,
+          systemPrompt: ctx.system_prompt || "",
+          userPrompt: ctx.user_prompt || "",
+        });
+      });
+
+      if (el.browserLlmProgressBar) el.browserLlmProgressBar.style.width = "100%";
+      const applied = await api("POST", "/api/walls/refined", {
+        source: "browser_llm",
+        model: workerResult.modelId || modelId,
+        walls: workerResult.walls || [],
+      });
+      if (applied.status) syncWallInferenceUI(applied.status);
+      const summary = `Browser 3B applied ${applied.accepted} wall(s) (${applied.rejected} filtered) in ${((workerResult.elapsedMs || 0) / 1000).toFixed(1)}s.`;
+      if (el.browserLlmStatus) {
+        el.browserLlmStatus.textContent = summary;
+        el.browserLlmStatus.className = "status-banner healthy";
+      }
+      if (!silent) showToast(summary);
+    } catch (err) {
+      if (el.browserLlmStatus) {
+        el.browserLlmStatus.textContent = err.message;
+        el.browserLlmStatus.className = "status-banner unhealthy";
+      }
+      if (!silent) showToast(`Browser 3B failed: ${err.message}`);
+    } finally {
+      state.llmBusy = false;
+      if (el.btnBrowserRefine) el.btnBrowserRefine.disabled = false;
+      setTimeout(() => {
+        if (!state.llmBusy && el.browserLlmProgressWrap) {
+          el.browserLlmProgressWrap.classList.add("hidden");
+        }
+      }, 900);
+    }
+  }
+
+  async function testLocalLLMServer() {
+    const endpoint = (el.localLlmEndpoint?.value || "").trim() || "http://127.0.0.1:1234";
+    if (el.localLlmStatus) {
+      el.localLlmStatus.textContent = `Probing ${endpoint}/v1/models...`;
+      el.localLlmStatus.className = "status-banner";
+    }
+    try {
+      await saveWallInferenceConfig({
+        mode: "local_llm",
+        local_endpoint: endpoint,
+        local_model: (el.localLlmModel?.value || "").trim(),
+      });
+      const res = await api("POST", "/api/walls/llm/test", { local_endpoint: endpoint });
+      const models = Array.isArray(res.models) ? res.models : [];
+      if (el.localLlmModelList) {
+        el.localLlmModelList.innerHTML = models
+          .map((m) => `<option value="${escapeHTML(m)}"></option>`)
+          .join("");
+      }
+      const msg =
+        models.length > 0
+          ? `Connected to ${res.endpoint}: ${models.length} model(s) (${models[0]})`
+          : `Connected to ${res.endpoint} (no models reported yet)`;
+      if (el.localLlmStatus) {
+        el.localLlmStatus.textContent = msg;
+        el.localLlmStatus.className = "status-banner healthy";
+      }
+      showToast("Local LLM server connected");
+    } catch (err) {
+      if (el.localLlmStatus) {
+        el.localLlmStatus.textContent = err.message;
+        el.localLlmStatus.className = "status-banner unhealthy";
+      }
+      showToast(`Local server error: ${err.message}`);
+    }
+  }
+
+  async function runLocalLLMRefine(silent) {
+    if (state.llmBusy) return;
+    const endpoint = (el.localLlmEndpoint?.value || "").trim() || "http://127.0.0.1:1234";
+    const modelName = (el.localLlmModel?.value || "").trim();
+    state.llmBusy = true;
+    if (el.btnLocalRefine) el.btnLocalRefine.disabled = true;
+    if (el.localLlmStatus) {
+      el.localLlmStatus.textContent = `Refining walls via ${endpoint}...`;
+      el.localLlmStatus.className = "status-banner";
+    }
+    try {
+      await saveWallInferenceConfig({
+        mode: "local_llm",
+        local_endpoint: endpoint,
+        local_model: modelName,
+      });
+      const res = await api("POST", "/api/walls/llm/refine", {
+        local_endpoint: endpoint,
+        local_model: modelName,
+      });
+      if (res.status) syncWallInferenceUI(res.status);
+      const summary = `Local LLM (${res.model || "auto"}): applied ${res.accepted} wall(s) (${res.rejected} filtered).`;
+      if (el.localLlmStatus) {
+        el.localLlmStatus.textContent = summary;
+        el.localLlmStatus.className = "status-banner healthy";
+      }
+      if (!silent) showToast(summary);
+    } catch (err) {
+      if (el.localLlmStatus) {
+        el.localLlmStatus.textContent = err.message;
+        el.localLlmStatus.className = "status-banner unhealthy";
+      }
+      if (!silent) showToast(`Local LLM refine failed: ${err.message}`);
+    } finally {
+      state.llmBusy = false;
+      if (el.btnLocalRefine) el.btnLocalRefine.disabled = false;
+    }
+  }
+
+  if (el.wallModeGroup) {
+    el.wallModeGroup.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-wall-mode]");
+      if (!btn) return;
+      const mode = btn.dataset.wallMode;
+      try {
+        await saveWallInferenceConfig({ mode });
+        const label =
+          mode === "browser_llm"
+            ? "Browser 3B LLM"
+            : mode === "local_llm"
+              ? "Local LLM Server"
+              : "Edge Detection (No LLM)";
+        showToast(`Wall inference: ${label}`);
+      } catch (_) {
+        // Error toast already displayed.
+      }
+    });
+  }
+
+  if (el.browserLlmModel) {
+    el.browserLlmModel.addEventListener("change", () => {
+      saveWallInferenceConfig({ browser_model: el.browserLlmModel.value }).catch(() => {});
+    });
+  }
+  if (el.browserAutoRefine) {
+    el.browserAutoRefine.addEventListener("change", () => {
+      saveWallInferenceConfig({ auto_refine_sec: parseInt(el.browserAutoRefine.value, 10) || 0 }).catch(() => {});
+    });
+  }
+  if (el.localAutoRefine) {
+    el.localAutoRefine.addEventListener("change", () => {
+      saveWallInferenceConfig({ auto_refine_sec: parseInt(el.localAutoRefine.value, 10) || 0 }).catch(() => {});
+    });
+  }
+  if (el.btnBrowserRefine) {
+    el.btnBrowserRefine.addEventListener("click", () => runBrowserLLMRefine(false));
+  }
+  if (el.btnBrowserUnload) {
+    el.btnBrowserUnload.addEventListener("click", async () => {
+      terminateLLMWorker();
+      try {
+        const st = await api("POST", "/api/walls/clear", {});
+        syncWallInferenceUI(st);
+      } catch (_) {
+        // Ignore clear errors.
+      }
+      if (el.browserLlmStatus) {
+        el.browserLlmStatus.textContent = "Browser LLM unloaded. Falling back to edge walls.";
+        el.browserLlmStatus.className = "status-banner";
+      }
+      showToast("Browser 3B model unloaded");
+    });
+  }
+  if (el.wallLocalControls) {
+    el.wallLocalControls.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-local-preset]");
+      if (!btn) return;
+      if (el.localLlmEndpoint) {
+        el.localLlmEndpoint.value = btn.dataset.localPreset;
+      }
+      saveWallInferenceConfig({
+        mode: "local_llm",
+        local_endpoint: btn.dataset.localPreset,
+      }).catch(() => {});
+    });
+  }
+  if (el.btnLocalTest) {
+    el.btnLocalTest.addEventListener("click", () => testLocalLLMServer());
+  }
+  if (el.btnLocalRefine) {
+    el.btnLocalRefine.addEventListener("click", () => runLocalLLMRefine(false));
+  }
+  if (el.localLlmEndpoint) {
+    el.localLlmEndpoint.addEventListener("change", () => {
+      saveWallInferenceConfig({ local_endpoint: el.localLlmEndpoint.value }).catch(() => {});
+    });
+  }
+  if (el.localLlmModel) {
+    el.localLlmModel.addEventListener("change", () => {
+      saveWallInferenceConfig({ local_model: el.localLlmModel.value }).catch(() => {});
+    });
+  }
+
   async function init() {
     applyUdpCsiUiState();
     syncLayerButtons();
@@ -2742,6 +3185,14 @@
         syncTrailRetentionUI(state.floorplan.calibration.trail_retention_min || DEFAULT_TRAIL_MIN);
       } else {
         syncTrailRetentionUI(DEFAULT_TRAIL_MIN);
+      }
+      if (state.telemetry?.wall_inference) {
+        syncWallInferenceUI(state.telemetry.wall_inference);
+      } else if (state.floorplan?.calibration?.wall_inference) {
+        syncWallInferenceUI(state.floorplan.calibration.wall_inference);
+      }
+      if (state.wallInference.mode === "browser_llm") {
+        probeBrowserWebGPU();
       }
 
       updateDashboardDOM();

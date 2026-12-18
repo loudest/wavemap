@@ -336,6 +336,135 @@ impl Fingerprint {
     }
 }
 
+pub const DEFAULT_BROWSER_LLM_MODEL: &str = "Qwen2.5-3B-Instruct-q4f16_1-MLC";
+pub const ALLOWED_BROWSER_LLM_MODELS: &[&str] = &[
+    "Qwen2.5-3B-Instruct-q4f16_1-MLC",
+    "Llama-3.2-3B-Instruct-q4f16_1-MLC",
+    "Qwen2.5-1.5B-Instruct-q4f16_1-MLC",
+];
+pub const DEFAULT_LOCAL_LLM_ENDPOINT: &str = "http://127.0.0.1:1234";
+
+pub fn is_allowed_browser_llm_model(m: &str) -> bool {
+    ALLOWED_BROWSER_LLM_MODELS.contains(&m.trim())
+}
+
+#[derive(Debug, Clone)]
+pub struct WallInferenceConfig {
+    pub mode: String, // "edge" | "browser_llm" | "local_llm"
+    pub browser_model: String,
+    pub local_endpoint: String,
+    pub local_model: String,
+    pub auto_refine_sec: i32, // 0 = manual, or 15..=300
+}
+
+impl Default for WallInferenceConfig {
+    fn default() -> Self {
+        Self {
+            mode: "edge".to_string(),
+            browser_model: DEFAULT_BROWSER_LLM_MODEL.to_string(),
+            local_endpoint: DEFAULT_LOCAL_LLM_ENDPOINT.to_string(),
+            local_model: String::new(),
+            auto_refine_sec: 0,
+        }
+    }
+}
+
+impl WallInferenceConfig {
+    pub fn to_json(&self) -> Json {
+        let mut m = Json::obj();
+        m.insert("mode".into(), Json::Str(self.mode.clone()));
+        m.insert("browser_model".into(), Json::Str(self.browser_model.clone()));
+        m.insert("local_endpoint".into(), Json::Str(self.local_endpoint.clone()));
+        m.insert("local_model".into(), Json::Str(self.local_model.clone()));
+        m.insert("auto_refine_sec".into(), Json::Num(self.auto_refine_sec as f64));
+        Json::Obj(m)
+    }
+
+    pub fn from_json(j: &Json) -> Self {
+        let d = Self::default();
+        let mode = match j.get_str("mode").unwrap_or("edge") {
+            "browser_llm" => "browser_llm".to_string(),
+            "local_llm" => "local_llm".to_string(),
+            _ => "edge".to_string(),
+        };
+        let browser_model = j
+            .get_str("browser_model")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(d.browser_model);
+        let local_endpoint = j
+            .get_str("local_endpoint")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(d.local_endpoint);
+        let local_model = j
+            .get_str("local_model")
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let auto_refine_sec = match j.get_i64("auto_refine_sec").unwrap_or(0) {
+            v if v <= 0 => 0,
+            v => (v as i32).clamp(15, 300),
+        };
+        Self {
+            mode,
+            browser_model,
+            local_endpoint,
+            local_model,
+            auto_refine_sec,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WallInferenceStatus {
+    pub mode: String,
+    pub active_source: String,
+    pub browser_model: String,
+    pub local_endpoint: String,
+    pub local_model: String,
+    pub auto_refine_sec: i32,
+    pub llm_wall_count: usize,
+    pub edge_wall_count: usize,
+    pub last_refined_at_ms: i64,
+    pub status_message: String,
+}
+
+impl WallInferenceStatus {
+    pub fn to_json(&self) -> Json {
+        let mut m = Json::obj();
+        m.insert("mode".into(), Json::Str(self.mode.clone()));
+        m.insert("active_source".into(), Json::Str(self.active_source.clone()));
+        m.insert("browser_model".into(), Json::Str(self.browser_model.clone()));
+        m.insert("local_endpoint".into(), Json::Str(self.local_endpoint.clone()));
+        m.insert("local_model".into(), Json::Str(self.local_model.clone()));
+        m.insert("auto_refine_sec".into(), Json::Num(self.auto_refine_sec as f64));
+        m.insert("llm_wall_count".into(), Json::Num(self.llm_wall_count as f64));
+        m.insert("edge_wall_count".into(), Json::Num(self.edge_wall_count as f64));
+        let refined = if self.last_refined_at_ms > 0 {
+            format_rfc3339(self.last_refined_at_ms)
+        } else {
+            String::new()
+        };
+        m.insert("last_refined_at".into(), Json::Str(refined));
+        m.insert("status_message".into(), Json::Str(self.status_message.clone()));
+        Json::Obj(m)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProposedWall {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub kind: String,
+    pub material: String,
+    pub confidence: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct CalibrationConfig {
     pub path_loss_exponent: f64,
@@ -344,6 +473,7 @@ pub struct CalibrationConfig {
     pub baseline_alpha: f64,
     pub grid_resolution_m: f64,
     pub trail_retention_min: i32,
+    pub wall_inference: WallInferenceConfig,
 }
 
 impl Default for CalibrationConfig {
@@ -355,6 +485,7 @@ impl Default for CalibrationConfig {
             baseline_alpha: 0.008,
             grid_resolution_m: 0.4,
             trail_retention_min: 10,
+            wall_inference: WallInferenceConfig::default(),
         }
     }
 }
@@ -371,11 +502,16 @@ impl CalibrationConfig {
             "trail_retention_min".into(),
             Json::Num(self.trail_retention_min.clamp(1, 60) as f64),
         );
+        m.insert("wall_inference".into(), self.wall_inference.to_json());
         Json::Obj(m)
     }
 
     pub fn from_json(j: &Json) -> Self {
         let d = Self::default();
+        let wall_inference = j
+            .get("wall_inference")
+            .map(WallInferenceConfig::from_json)
+            .unwrap_or_default();
         Self {
             path_loss_exponent: j.get_f64("path_loss_exponent").filter(|&v| v > 0.0).unwrap_or(d.path_loss_exponent),
             default_tx_power_1m: j.get_f64("default_tx_power_1m").filter(|&v| v != 0.0).unwrap_or(d.default_tx_power_1m),
@@ -387,6 +523,7 @@ impl CalibrationConfig {
                 .filter(|&v| v >= 1)
                 .map(|v| (v as i32).clamp(1, 60))
                 .unwrap_or(d.trail_retention_min),
+            wall_inference,
         }
     }
 }
@@ -902,8 +1039,10 @@ pub struct InferredWall {
     pub x2: f64,
     pub y2: f64,
     pub confidence: f64,
-    pub kind: String, // "boundary" | "partition" | "attenuation"
+    pub kind: String,     // "boundary" | "partition" | "attenuation"
     pub samples: usize,
+    pub source: String,   // "edge" | "browser_llm" | "local_llm"
+    pub material: String, // "" | "drywall" | "wood" | "glass" | "concrete"
 }
 
 impl InferredWall {
@@ -917,6 +1056,12 @@ impl InferredWall {
         m.insert("confidence".into(), Json::Num(self.confidence));
         m.insert("kind".into(), Json::Str(self.kind.clone()));
         m.insert("samples".into(), Json::Num(self.samples as f64));
+        if !self.source.is_empty() {
+            m.insert("source".into(), Json::Str(self.source.clone()));
+        }
+        if !self.material.is_empty() {
+            m.insert("material".into(), Json::Str(self.material.clone()));
+        }
         Json::Obj(m)
     }
 }
@@ -930,6 +1075,7 @@ pub struct TelemetrySnapshot {
     pub motion_state: String,
     pub auto_mesh: bool,
     pub trail_retention_min: i32,
+    pub wall_inference: WallInferenceStatus,
     pub signals: Vec<TrackedSignal>,
     pub mesh_nodes: Vec<MeshNode>,
     pub layers: Vec<LayerSummary>,
@@ -961,6 +1107,7 @@ impl TelemetrySnapshot {
             "trail_retention_min".into(),
             Json::Num(self.trail_retention_min.clamp(1, 60) as f64),
         );
+        m.insert("wall_inference".into(), self.wall_inference.to_json());
         m.insert("signals".into(), Json::Arr(self.signals.iter().map(|s| s.to_json()).collect()));
         m.insert("mesh_nodes".into(), Json::Arr(self.mesh_nodes.iter().map(|n| n.to_json()).collect()));
         m.insert("layers".into(), Json::Arr(self.layers.iter().map(|l| l.to_json()).collect()));

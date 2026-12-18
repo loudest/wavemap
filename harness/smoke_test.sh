@@ -96,6 +96,10 @@ try:
     assert "gen-8" in js and "gen-legacy" in js, "app.js missing Wi-Fi 8 / legacy Wi-Fi 1-3 badge classes"
     assert "btn-auto-orbit" in html and "btn-center-2d" in html, "index.html missing Auto Orbit or Center button"
     assert "slider-trail-ttl" in html and 'max="60"' in html, "index.html missing custom 1-60m trail slider"
+    assert "wall-mode-group" in html and 'data-wall-mode="edge"' in html and 'data-wall-mode="browser_llm"' in html and 'data-wall-mode="local_llm"' in html, (
+        "index.html missing 3-mode Wall Inference toggle"
+    )
+    assert "browser-source-group" not in html, "index.html must not contain removed self-hosted model selector"
     assert html.index('data-cam="top"') < html.index('data-cam="side"') < html.index('data-cam="iso"'), (
         "camera buttons must be ordered 2D -> Side -> 3D Orbit"
     )
@@ -232,6 +236,8 @@ try:
     expect_status("GET", "/api/stream", b"", {"Host": f"attacker.example:{port}"}, 403)
     expect_status("GET", "/api/state", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("GET", "/api/stream", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
+    expect_status("GET", "/api/walls/config", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
+    expect_status("GET", "/api/walls/context", b"", {"Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Origin": "https://evil.example"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, 403)
     expect_status("POST", "/api/source", b'{"mode":"linux_iw","interface":"../etc/passwd"}', {"Content-Type": "application/json"}, 400)
@@ -239,6 +245,35 @@ try:
     expect_status("POST", "/api/source", b'{"trail_retention_min":0}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", ("[" * 120 + "]" * 120).encode("utf-8"), {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", b'{"a":"' + (b"x" * (1024 * 1024 + 1024)) + b'"}', {"Content-Type": "application/json"}, 413)
+
+    # 7b. Wall inference mode default, scoped worker CSP, SSRF guard, model allowlist, and guardrails
+    wcfg = req_json("GET", "/api/walls/config")
+    assert wcfg.get("mode") == "edge", f"expected default wall inference mode=edge, got {wcfg}"
+    with urllib.request.urlopen(base_url + "/llm-worker.js", timeout=5.0) as wresp:
+        whdrs = {k.lower(): v for k, v in wresp.headers.items()}
+        assert "huggingface" not in whdrs.get("content-security-policy", ""), f"edge mode leaked CDN CSP on worker: {whdrs}"
+    expect_status("POST", "/api/walls/config", b'{"mode":"local_llm","local_endpoint":"http://169.254.169.254:80"}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/walls/config", b'{"mode":"local_llm","local_endpoint":"http://127.0.0.1:8080/api/floorplan"}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/walls/config", b'{"mode":"browser_llm","browser_model":"evil-untrusted-model"}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/walls/llm/test", b'{"local_endpoint":"http://evil.example:1234"}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/walls/llm/test", b'{bad json', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/walls/llm/refine", b'{bad json', {"Content-Type": "application/json"}, 400)
+    req_json("POST", "/api/walls/config", {"mode": "browser_llm"})
+    with urllib.request.urlopen(base_url + "/llm-worker.js", timeout=5.0) as wresp2:
+        whdrs2 = {k.lower(): v for k, v in wresp2.headers.items()}
+        assert "huggingface.co" in whdrs2.get("content-security-policy", ""), f"browser_llm missing scoped worker CSP: {whdrs2}"
+        assert whdrs2.get("x-frame-options", "").upper() == "DENY", f"worker missing X-Frame-Options DENY: {whdrs2}"
+    with urllib.request.urlopen(base_url + "/", timeout=5.0) as main_resp:
+        mh = {k.lower(): v for k, v in main_resp.headers.items()}
+        assert "huggingface" not in mh.get("content-security-policy", ""), f"main page CSP must stay strict: {mh}"
+    ref_ok = req_json("POST", "/api/walls/refined", {
+        "source": "browser_llm",
+        "model": "Qwen2.5-3B-Instruct-q4f16_1-MLC",
+        "walls": [{"x1": 1.0, "y1": 0.6, "x2": 5.0, "y2": 0.6, "kind": "boundary", "material": "drywall", "confidence": 0.85}],
+    })
+    assert ref_ok.get("accepted") == 1, f"expected 1 accepted wall, got {ref_ok}"
+    req_json("POST", "/api/walls/config", {"mode": "edge"})
+
     assert req_json("GET", "/api/health").get("status") == "ok", "server unhealthy after security probes"
     print("  security & vuln checks ok")
 

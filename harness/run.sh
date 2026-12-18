@@ -168,16 +168,18 @@ PY
 
   # 6. Validate JS syntax when node is present and runnable in this environment
   if command -v node >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    if ! python3 - "$ROOT_DIR/internal/server/web/app.js" <<'PY'
+    if ! python3 - "$ROOT_DIR/internal/server/web/app.js" "$ROOT_DIR/internal/server/web/llm-worker.js" <<'PY'
 import subprocess, sys
 probe = subprocess.run(["node", "-e", "process.exit(0)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 if probe.returncode != 0:
     sys.exit(0)  # Node cannot start in restricted sandbox; skip optional JS check
-chk = subprocess.run(["node", "--check", sys.argv[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-sys.exit(chk.returncode)
+for js_path in sys.argv[1:]:
+    chk = subprocess.run(["node", "--check", js_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if chk.returncode != 0:
+        sys.exit(chk.returncode)
 PY
     then
-      issues+=("JavaScript syntax error in internal/server/web/app.js")
+      issues+=("JavaScript syntax error in internal/server/web/*.js")
     fi
   fi
 

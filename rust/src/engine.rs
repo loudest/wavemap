@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
 
+use crate::json::Json;
 use crate::model::{
-    Anchor, CaptureStatus, Fingerprint, Floorplan, HeatmapGrid, HistoryPoint, InferredWall,
-    LayerSummary, LinkState, MeshNode, MotionEvent, Point2D, RoomStatus, SignalFrame,
-    SimulatorState, TelemetrySnapshot, TrackedSignal, TrackedTarget, now_ms,
+    Anchor, CaptureStatus, DEFAULT_BROWSER_LLM_MODEL, DEFAULT_LOCAL_LLM_ENDPOINT, Fingerprint,
+    Floorplan, HeatmapGrid, HistoryPoint, InferredWall, LayerSummary, LinkState, MeshNode,
+    MotionEvent, Point2D, ProposedWall, RoomStatus, SignalFrame, SimulatorState, TelemetrySnapshot,
+    TrackedSignal, TrackedTarget, WallInferenceConfig, WallInferenceStatus,
+    is_allowed_browser_llm_model, now_ms,
 };
 use crate::rfmath::{
     band_from_freq_channel, band_tx_power_1m, clamp, dist, estimate_distance_m, find_room,
@@ -140,6 +143,30 @@ fn sanitize_wall_material(raw: &str) -> String {
     }
 }
 
+fn sanitize_wall_inference_config(cfg: &mut WallInferenceConfig) {
+    cfg.mode = match cfg.mode.trim() {
+        "browser_llm" => "browser_llm".to_string(),
+        "local_llm" => "local_llm".to_string(),
+        _ => "edge".to_string(),
+    };
+    let clean_bm = crate::capture::sanitize_untrusted_text(&cfg.browser_model, 128);
+    cfg.browser_model = if is_allowed_browser_llm_model(&clean_bm) {
+        clean_bm
+    } else {
+        DEFAULT_BROWSER_LLM_MODEL.to_string()
+    };
+    cfg.local_endpoint = match crate::llm::parse_loopback_endpoint(&cfg.local_endpoint) {
+        Ok(ep) => ep.display_base,
+        Err(_) => DEFAULT_LOCAL_LLM_ENDPOINT.to_string(),
+    };
+    cfg.local_model = crate::capture::sanitize_untrusted_text(&cfg.local_model, 128);
+    cfg.auto_refine_sec = if cfg.auto_refine_sec <= 0 {
+        0
+    } else {
+        cfg.auto_refine_sec.clamp(15, 300)
+    };
+}
+
 fn sanitize_floorplan(fp: &mut Floorplan) {
     let clean_name = crate::capture::sanitize_untrusted_text(&fp.name, 80);
     fp.name = if clean_name.is_empty() {
@@ -190,6 +217,7 @@ fn sanitize_floorplan(fp: &mut Floorplan) {
             .trail_retention_min
             .clamp(MIN_TRAIL_RETENTION_MIN, MAX_TRAIL_RETENTION_MIN);
     }
+    sanitize_wall_inference_config(&mut fp.calibration.wall_inference);
 
     let w_lim = fp.width_m;
     let h_lim = fp.height_m;
@@ -385,6 +413,10 @@ struct MapperInner {
     stop_grid: HeatmapGrid,
     rf_atten_grid: HeatmapGrid,
     inferred_walls: Vec<InferredWall>,
+    llm_walls: Vec<InferredWall>,
+    llm_walls_source: String,
+    llm_last_refined_ms: i64,
+    llm_last_status: String,
     walk_samples: usize,
     wall_extract_ticks: u64,
     next_wall_seq: u64,
@@ -435,6 +467,10 @@ impl Mapper {
             stop_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
             rf_atten_grid: HeatmapGrid::new(25, 20, 0.0, 1.0),
             inferred_walls: Vec::new(),
+            llm_walls: Vec::new(),
+            llm_walls_source: String::new(),
+            llm_last_refined_ms: 0,
+            llm_last_status: String::new(),
             walk_samples: 0,
             wall_extract_ticks: 0,
             next_wall_seq: 0,
@@ -500,6 +536,298 @@ impl Mapper {
         if rebuild_static {
             inner.rebuild_static_grids();
         }
+    }
+
+    pub fn get_wall_inference_config(&self) -> WallInferenceConfig {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.floorplan.calibration.wall_inference.clone()
+    }
+
+    pub fn update_wall_inference_config(
+        &self,
+        mode: Option<&str>,
+        browser_model: Option<&str>,
+        local_endpoint: Option<&str>,
+        local_model: Option<&str>,
+        auto_refine_sec: Option<i32>,
+    ) -> Result<WallInferenceStatus, String> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = inner.floorplan.calibration.wall_inference.clone();
+
+        if let Some(m) = mode {
+            match m.trim() {
+                "edge" | "browser_llm" | "local_llm" => cfg.mode = m.trim().to_string(),
+                _ => return Err("wall inference mode must be edge, browser_llm, or local_llm".into()),
+            }
+        }
+        if let Some(bm) = browser_model {
+            let clean = crate::capture::sanitize_untrusted_text(bm, 128);
+            if !clean.is_empty() {
+                if !is_allowed_browser_llm_model(&clean) {
+                    return Err("unsupported browser_model; choose a supported 3B/1.5B WebLLM model".into());
+                }
+                cfg.browser_model = clean;
+            }
+        }
+        if let Some(le) = local_endpoint {
+            let ep = crate::llm::parse_loopback_endpoint(le)?;
+            cfg.local_endpoint = ep.display_base;
+        }
+        if let Some(lm) = local_model {
+            cfg.local_model = crate::capture::sanitize_untrusted_text(lm, 128);
+        }
+        if let Some(sec) = auto_refine_sec {
+            cfg.auto_refine_sec = if sec <= 0 { 0 } else { sec.clamp(15, 300) };
+        }
+
+        sanitize_wall_inference_config(&mut cfg);
+        let prev_mode = inner.floorplan.calibration.wall_inference.mode.clone();
+        if cfg.mode != prev_mode {
+            if cfg.mode == "edge" || inner.llm_walls_source != cfg.mode {
+                inner.llm_walls.clear();
+                inner.llm_walls_source.clear();
+                inner.llm_last_refined_ms = 0;
+                inner.llm_last_status.clear();
+            }
+        }
+        inner.floorplan.calibration.wall_inference = cfg;
+        inner.floorplan.updated_at_ms = now_ms();
+        Ok(inner.wall_inference_status())
+    }
+
+    pub fn clear_llm_walls(&self) -> WallInferenceStatus {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.llm_walls.clear();
+        inner.llm_walls_source.clear();
+        inner.llm_last_refined_ms = 0;
+        inner.llm_last_status.clear();
+        inner.wall_inference_status()
+    }
+
+    /// Builds a compact ASCII + JSON room occupancy snapshot and prompt for 3B-8B LLM wall refinement.
+    pub fn build_wall_llm_context(&self) -> (Json, String, String) {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let cols = inner.walk_grid.cols;
+        let rows = inner.walk_grid.rows;
+        let width = inner.floorplan.width_m;
+        let height = inner.floorplan.height_m;
+
+        let mut walked_cells = 0usize;
+        let mut ascii_rows: Vec<String> = Vec::with_capacity(rows);
+        if cols > 0 && rows > 0 && inner.walk_grid.values.len() == cols * rows {
+            for r in 0..rows {
+                let mut line = String::with_capacity(cols);
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    let w = inner.walk_grid.values[idx];
+                    let s = inner.stop_grid.values[idx];
+                    let a = inner.rf_atten_grid.values[idx];
+                    if w >= 0.45 {
+                        walked_cells += 1;
+                        line.push('W');
+                    } else if w >= 0.20 {
+                        walked_cells += 1;
+                        line.push('w');
+                    } else if s >= 0.30 {
+                        line.push('S');
+                    } else if a >= 0.30 {
+                        line.push('A');
+                    } else {
+                        line.push('.');
+                    }
+                }
+                ascii_rows.push(line);
+            }
+        }
+
+        let mut anchors_json = Vec::new();
+        let mut you_obj = Json::obj();
+        you_obj.insert("label".into(), Json::Str("YOU (sensor)".into()));
+        you_obj.insert("x".into(), Json::Num(round2(width * 0.5)));
+        you_obj.insert("y".into(), Json::Num(round2(height * 0.5)));
+        anchors_json.push(Json::Obj(you_obj));
+        for n in inner.mesh_nodes.iter().filter(|n| n.layer == "room").take(10) {
+            let mut ao = Json::obj();
+            ao.insert("label".into(), Json::Str(n.ssid.clone()));
+            ao.insert("x".into(), Json::Num(round2(n.x)));
+            ao.insert("y".into(), Json::Num(round2(n.y)));
+            ao.insert("rssi".into(), Json::Num(round1(n.rssi)));
+            anchors_json.push(Json::Obj(ao));
+        }
+
+        let mut edge_json = Vec::new();
+        for w in inner.inferred_walls.iter().take(16) {
+            let mut wo = Json::obj();
+            wo.insert("x1".into(), Json::Num(round2(w.x1)));
+            wo.insert("y1".into(), Json::Num(round2(w.y1)));
+            wo.insert("x2".into(), Json::Num(round2(w.x2)));
+            wo.insert("y2".into(), Json::Num(round2(w.y2)));
+            wo.insert("kind".into(), Json::Str(w.kind.clone()));
+            wo.insert("confidence".into(), Json::Num(round2(w.confidence)));
+            edge_json.push(Json::Obj(wo));
+        }
+
+        let system_prompt = concat!(
+            "You refine indoor room walls from Wi-Fi movement and RF attenuation maps. ",
+            "Return ONLY valid JSON with no prose or markdown fences: ",
+            "{\"walls\":[{\"x1\":0.0,\"y1\":0.0,\"x2\":4.0,\"y2\":0.0,\"kind\":\"boundary|partition|attenuation\",\"material\":\"drywall|wood|glass|concrete\",\"confidence\":0.8}]}. ",
+            "Rules: 1) Coordinates are in meters within [0,width_m]x[0,height_m]. ",
+            "2) Snap walls cleanly to horizontal or vertical (Manhattan) lines where possible and merge fragmented collinear walls. ",
+            "3) NEVER draw a wall through heavily walked cells ('W'); leave doorway gaps where walking crosses a wall. ",
+            "4) Return an empty walls array if there is insufficient walking evidence."
+        )
+        .to_string();
+
+        let grid_block = ascii_rows.join("\n");
+        let edge_compact = Json::Arr(edge_json.clone()).to_json_string();
+        let user_prompt = format!(
+            "Room: {width:.1}m x {height:.1}m (grid {cols}x{rows}, walked_cells={walked_cells}, samples={}).\n\
+             Legend: W=walked floor, w=light walk, S=stop/turn barrier, A=RF attenuation, .=unknown.\n\
+             Grid (row 0 = y:0m, last row = y:{height:.1}m; col 0 = x:0m, last col = x:{width:.1}m):\n\
+             {grid_block}\n\
+             Current edge-detected walls: {edge_compact}\n\
+             Output ONLY the refined JSON object {{\"walls\":[...]}}.",
+            inner.walk_samples
+        );
+
+        let mut ctx = Json::obj();
+        ctx.insert("width_m".into(), Json::Num(width));
+        ctx.insert("height_m".into(), Json::Num(height));
+        ctx.insert("cols".into(), Json::Num(cols as f64));
+        ctx.insert("rows".into(), Json::Num(rows as f64));
+        ctx.insert("walked_cells".into(), Json::Num(walked_cells as f64));
+        ctx.insert("walk_samples".into(), Json::Num(inner.walk_samples as f64));
+        ctx.insert(
+            "ascii_grid".into(),
+            Json::Arr(ascii_rows.into_iter().map(Json::Str).collect()),
+        );
+        ctx.insert("anchors".into(), Json::Arr(anchors_json));
+        ctx.insert("edge_walls".into(), Json::Arr(edge_json));
+        ctx.insert("system_prompt".into(), Json::Str(system_prompt.clone()));
+        ctx.insert("user_prompt".into(), Json::Str(user_prompt.clone()));
+        (Json::Obj(ctx), system_prompt, user_prompt)
+    }
+
+    /// Validates LLM-proposed walls against deterministic bounds and walked-space anti-hallucination guardrails.
+    pub fn apply_llm_refined_walls(
+        &self,
+        source: &str,
+        proposed: &[ProposedWall],
+        model_label: &str,
+    ) -> (Vec<InferredWall>, usize, WallInferenceStatus) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let clean_source = match source {
+            "browser_llm" => "browser_llm".to_string(),
+            _ => "local_llm".to_string(),
+        };
+        let width = inner.floorplan.width_m;
+        let height = inner.floorplan.height_m;
+        let cols = inner.walk_grid.cols;
+        let rows = inner.walk_grid.rows;
+        let max_len = width.max(height) + 0.5;
+
+        let mut accepted: Vec<InferredWall> = Vec::new();
+        let mut rejected = 0usize;
+
+        for pw in proposed.iter().take(64) {
+            if !pw.x1.is_finite() || !pw.y1.is_finite() || !pw.x2.is_finite() || !pw.y2.is_finite()
+            {
+                rejected += 1;
+                continue;
+            }
+            let x1 = round2(clamp(pw.x1, 0.0, width));
+            let y1 = round2(clamp(pw.y1, 0.0, height));
+            let x2 = round2(clamp(pw.x2, 0.0, width));
+            let y2 = round2(clamp(pw.y2, 0.0, height));
+            let seg_len = dist(x1, y1, x2, y2);
+            if seg_len < 0.60 || seg_len > max_len {
+                rejected += 1;
+                continue;
+            }
+
+            // Anti-hallucination guardrail: reject segments slicing straight through heavily walked space.
+            if cols > 0 && rows > 0 && inner.walk_grid.values.len() == cols * rows {
+                let cell_w = width / cols as f64;
+                let cell_h = height / rows as f64;
+                let samples = ((seg_len * 0.70) / 0.25).ceil().max(5.0) as usize;
+                let mut walked_hits = 0usize;
+                for s in 0..=samples {
+                    let t = 0.15 + 0.70 * (s as f64 / samples as f64);
+                    let px = x1 + (x2 - x1) * t;
+                    let py = y1 + (y2 - y1) * t;
+                    let c = ((px / cell_w).floor() as isize).clamp(0, cols as isize - 1) as usize;
+                    let r = ((py / cell_h).floor() as isize).clamp(0, rows as isize - 1) as usize;
+                    if inner.walk_grid.values[r * cols + c] >= 0.45 {
+                        walked_hits += 1;
+                    }
+                }
+                if walked_hits as f64 / (samples + 1) as f64 >= 0.35 {
+                    rejected += 1;
+                    continue;
+                }
+            }
+
+            let kind = match pw.kind.as_str() {
+                "boundary" | "partition" | "attenuation" => pw.kind.clone(),
+                _ => "partition".to_string(),
+            };
+            let material = sanitize_wall_material(&pw.material);
+            let conf = if pw.confidence.is_finite() {
+                round2(clamp(pw.confidence, 0.25, 0.98))
+            } else {
+                0.78
+            };
+
+            let candidate = InferredWall {
+                id: format!("llm-{}-{}", clean_source, accepted.len() + 1),
+                x1,
+                y1,
+                x2,
+                y2,
+                confidence: conf,
+                kind,
+                samples: inner.walk_samples.max(1),
+                source: clean_source.clone(),
+                material,
+            };
+
+            // Deduplicate near-identical overlapping segments.
+            if wall_overlaps_any(&candidate, &accepted, 0.45) {
+                rejected += 1;
+                continue;
+            }
+            accepted.push(candidate);
+            if accepted.len() >= 24 {
+                break;
+            }
+        }
+
+        let now = now_ms();
+        let clean_model = crate::capture::sanitize_untrusted_text(model_label, 64);
+        let label = if clean_source == "browser_llm" {
+            "Browser 3B LLM"
+        } else {
+            "Local LLM"
+        };
+        inner.llm_walls = accepted.clone();
+        inner.llm_walls_source = clean_source;
+        inner.llm_last_refined_ms = now;
+        inner.llm_last_status = if accepted.is_empty() {
+            if rejected > 0 {
+                format!("{label}: rejected {rejected} invalid wall(s), keeping edge fallback")
+            } else {
+                format!("{label}: returned 0 walls, keeping edge fallback")
+            }
+        } else if clean_model.is_empty() {
+            format!("{label}: {} walls ({rejected} filtered)", accepted.len())
+        } else {
+            format!("{label} ({clean_model}): {} walls ({rejected} filtered)", accepted.len())
+        };
+        let status_copy = inner.llm_last_status.clone();
+        inner.push_event("info", "Wall AI", &status_copy, 0.0);
+
+        let status = inner.wall_inference_status();
+        (accepted, rejected, status)
     }
 
     pub fn get_floorplan(&self) -> Floorplan {
@@ -1218,6 +1546,12 @@ impl Mapper {
 
         let (global_motion, _, _) = inner.compute_global_metrics(now, &links);
         let motion_state = inner.classify_motion(global_motion).to_string();
+        let wall_status = inner.wall_inference_status();
+        let active_walls = if wall_status.active_source != "edge" && !inner.llm_walls.is_empty() {
+            inner.llm_walls.clone()
+        } else {
+            inner.inferred_walls.clone()
+        };
 
         TelemetrySnapshot {
             timestamp_ms: now,
@@ -1227,13 +1561,14 @@ impl Mapper {
             motion_state,
             auto_mesh: inner.auto_mesh,
             trail_retention_min,
+            wall_inference: wall_status,
             signals,
             mesh_nodes: inner.mesh_nodes.clone(),
             layers,
             links,
             targets,
             rooms,
-            inferred_walls: inner.inferred_walls.clone(),
+            inferred_walls: active_walls,
             motion_grid: inner.motion_grid.clone(),
             coverage_grid: inner.coverage_grid.clone(),
             obstruction_grid: inner.obstruction_grid.clone(),
@@ -2709,9 +3044,46 @@ impl MapperInner {
             *v = 0.0;
         }
         self.inferred_walls.clear();
+        self.llm_walls.clear();
+        self.llm_walls_source.clear();
+        self.llm_last_refined_ms = 0;
+        self.llm_last_status.clear();
         self.walk_samples = 0;
         self.wall_extract_ticks = 0;
         self.next_wall_seq = 0;
+    }
+
+    fn wall_inference_status(&self) -> WallInferenceStatus {
+        let cfg = &self.floorplan.calibration.wall_inference;
+        let llm_active = cfg.mode != "edge"
+            && !self.llm_walls.is_empty()
+            && self.llm_walls_source == cfg.mode;
+        let active_source = if llm_active {
+            cfg.mode.clone()
+        } else {
+            "edge".to_string()
+        };
+        let status_message = if cfg.mode == "edge" {
+            "Edge detection active (no LLM)".to_string()
+        } else if !self.llm_last_status.is_empty() {
+            self.llm_last_status.clone()
+        } else if cfg.mode == "browser_llm" {
+            "Browser 3B LLM ready (showing edge walls until refined)".to_string()
+        } else {
+            "Local LLM server ready (showing edge walls until refined)".to_string()
+        };
+        WallInferenceStatus {
+            mode: cfg.mode.clone(),
+            active_source,
+            browser_model: cfg.browser_model.clone(),
+            local_endpoint: cfg.local_endpoint.clone(),
+            local_model: cfg.local_model.clone(),
+            auto_refine_sec: cfg.auto_refine_sec,
+            llm_wall_count: self.llm_walls.len(),
+            edge_wall_count: self.inferred_walls.len(),
+            last_refined_at_ms: self.llm_last_refined_ms,
+            status_message,
+        }
     }
 
     fn find_signal_for_link(&self, link_key: &str) -> Option<&SignalTracker> {
@@ -3161,6 +3533,8 @@ impl MapperInner {
                     confidence: conf,
                     kind: kind_str,
                     samples,
+                    source: "edge".to_string(),
+                    material: String::new(),
                 }
             } else {
                 self.next_wall_seq += 1;
@@ -3183,6 +3557,8 @@ impl MapperInner {
                     confidence: conf,
                     kind: kind_str,
                     samples: cand.samples.max(1),
+                    source: "edge".to_string(),
+                    material: String::new(),
                 }
             };
 
@@ -3839,6 +4215,7 @@ mod tests {
                 baseline_alpha: 0.01,
                 grid_resolution_m: 0.5,
                 trail_retention_min: 10,
+                wall_inference: WallInferenceConfig::default(),
             },
             updated_at_ms: now_ms(),
         }
@@ -4500,6 +4877,7 @@ mod tests {
                 baseline_alpha: 0.01,
                 grid_resolution_m: 0.5,
                 trail_retention_min: 10,
+                wall_inference: WallInferenceConfig::default(),
             },
             updated_at_ms: now_ms(),
         };
@@ -4909,5 +5287,102 @@ mod tests {
             "expected active target at 0.06 threshold on 1 dBm shift, got {:?}",
             subtle.targets
         );
+    }
+
+    #[test]
+    fn test_wall_inference_modes_and_llm_guardrails() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+
+        // 1. Default mode MUST be edge detection without LLM.
+        let init = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(init.wall_inference.mode, "edge");
+        assert_eq!(init.wall_inference.active_source, "edge");
+
+        // Stamp a heavily walked corridor along y = 4.0m (x in 2..8m).
+        {
+            let mut inner = m.inner.write().unwrap();
+            let cols = inner.walk_grid.cols;
+            let rows = inner.walk_grid.rows;
+            let w = inner.floorplan.width_m;
+            let h = inner.floorplan.height_m;
+            for c in 0..cols {
+                let cx = (c as f64 + 0.5) * (w / cols as f64);
+                for r in 0..rows {
+                    let cy = (r as f64 + 0.5) * (h / rows as f64);
+                    if (2.0..=8.0).contains(&cx) && (cy - 4.0).abs() <= 0.7 {
+                        inner.walk_grid.values[r * cols + c] = 0.85;
+                    }
+                }
+            }
+            inner.walk_samples = 40;
+        }
+
+        // 2. Switch to browser_llm mode and submit both a valid perimeter wall and a hallucinated wall crossing walked space.
+        let st = m
+            .update_wall_inference_config(Some("browser_llm"), None, None, None, Some(30))
+            .expect("switch to browser_llm");
+        assert_eq!(st.mode, "browser_llm");
+        assert_eq!(st.auto_refine_sec, 30);
+
+        let proposed = vec![
+            // Valid wall outside walked corridor (y=1.0m)
+            ProposedWall {
+                x1: 1.0,
+                y1: 1.0,
+                x2: 9.0,
+                y2: 1.0,
+                kind: "boundary".into(),
+                material: "concrete".into(),
+                confidence: 0.91,
+            },
+            // Hallucinated wall slicing straight through heavily walked corridor (y=4.0m) -> MUST be rejected
+            ProposedWall {
+                x1: 2.0,
+                y1: 4.0,
+                x2: 8.0,
+                y2: 4.0,
+                kind: "partition".into(),
+                material: "drywall".into(),
+                confidence: 0.88,
+            },
+            // Too short (< 0.6m) -> MUST be rejected
+            ProposedWall {
+                x1: 1.0,
+                y1: 8.0,
+                x2: 1.2,
+                y2: 8.0,
+                kind: "partition".into(),
+                material: "wood".into(),
+                confidence: 0.7,
+            },
+        ];
+
+        let (accepted, rejected, after) =
+            m.apply_llm_refined_walls("browser_llm", &proposed, "Qwen2.5-3B-Instruct");
+        assert_eq!(accepted.len(), 1, "expected exactly 1 valid wall, got {:?}", accepted);
+        assert_eq!(rejected, 2, "expected 2 rejected walls (hallucinated + too short)");
+        assert_eq!(accepted[0].source, "browser_llm");
+        assert_eq!(accepted[0].material, "concrete");
+        assert_eq!(after.active_source, "browser_llm");
+
+        let snap = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(snap.wall_inference.active_source, "browser_llm");
+        assert_eq!(snap.inferred_walls.len(), 1);
+        assert_eq!(snap.inferred_walls[0].source, "browser_llm");
+
+        // 3. Switching back to edge mode clears LLM walls cleanly and restores edge detection.
+        let back = m
+            .update_wall_inference_config(Some("edge"), None, None, None, None)
+            .expect("switch back to edge");
+        assert_eq!(back.mode, "edge");
+        assert_eq!(back.active_source, "edge");
+        assert_eq!(back.llm_wall_count, 0);
+
+        // 4. Context builder produces compact ASCII grid & prompts.
+        let (ctx_json, sys_p, usr_p) = m.build_wall_llm_context();
+        assert!(ctx_json.get("ascii_grid").and_then(|v| v.as_arr()).map(|a| !a.is_empty()).unwrap_or(false));
+        assert!(sys_p.contains("ONLY valid JSON"));
+        assert!(usr_p.contains("Legend: W=walked floor"));
     }
 }
