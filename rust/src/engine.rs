@@ -104,7 +104,9 @@ struct SignalTracker {
     last_seen_ms: i64,
 }
 
-const TRAIL_RETENTION_MS: i64 = 10 * 60 * 1000; // Keep target trails for 10 minutes
+const TRAIL_RETENTION_MS: i64 = 10 * 60 * 1000; // Keep visible target trails for 10 minutes
+const TARGET_IDENTITY_RETENTION_MS: i64 = 24 * 60 * 60 * 1000; // Retain resting target identity across long pauses
+const TARGET_REACQUIRE_GATE_M: f64 = 4.8; // Spatial match radius for resuming a stationary target
 const MAX_TRACKED_SIGNALS: usize = 512;
 const SIGNAL_EVICT_AGE_MS: i64 = 5 * 60 * 1000;
 const MAX_FLOORPLAN_ROOMS: usize = 128;
@@ -134,6 +136,7 @@ struct FadedTrail {
     z: f64,
     layer: String,
     method: String,
+    last_seen_ms: i64,
     trail: Vec<Point2D>,
 }
 
@@ -308,6 +311,7 @@ impl Mapper {
         inner.next_mesh_slot = 0;
         inner.targets.clear();
         inner.faded_trails.clear();
+        inner.next_target_seq = 0;
         inner.latest_csi.clear();
         for v in &mut inner.motion_grid.values {
             *v = 0.0;
@@ -1949,12 +1953,18 @@ impl MapperInner {
             }
         }
 
-        // Prune expired points (> 10 minutes old) from archived historical trails.
+        // Prune expired points (> 10 minutes old) from archived historical trails,
+        // while retaining resting target identities across long stationary periods so
+        // resumed movement keeps the original target instead of spawning a new one.
         let trail_cutoff = now_ms - TRAIL_RETENTION_MS;
+        let identity_cutoff = now_ms - TARGET_IDENTITY_RETENTION_MS;
         for ft in &mut self.faded_trails {
             ft.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
         }
-        self.faded_trails.retain(|ft| ft.trail.len() >= 2);
+        self.faded_trails.retain(|ft| {
+            ft.trail.len() >= 2
+                || (ft.last_seen_ms > 0 && ft.last_seen_ms >= identity_cutoff)
+        });
 
         let mut used_peak = vec![false; peaks.len()];
         let mut alive = Vec::new();
@@ -2007,8 +2017,8 @@ impl MapperInner {
                 tg.confidence *= 0.8;
                 if tg.missed < 7 && now_ms - tg.last_update_ms < 1400 {
                     alive.push(tg);
-                } else if tg.trail.len() >= 2 {
-                    // Archive departed target's trail for 10 minutes before disappearing.
+                } else if !tg.trail.is_empty() {
+                    // Archive stationary target: visible trail persists 10m, identity persists for re-acquisition.
                     let (tz, tlayer) = self.estimate_target_elevation(tg.tracker.x, tg.tracker.y);
                     newly_faded.push(FadedTrail {
                         id: tg.id,
@@ -2018,6 +2028,7 @@ impl MapperInner {
                         z: tz,
                         layer: tlayer,
                         method: tg.method,
+                        last_seen_ms: tg.last_update_ms.max(now_ms),
                         trail: tg.trail,
                     });
                 }
@@ -2025,16 +2036,41 @@ impl MapperInner {
         }
         self.targets = alive;
         for ft in newly_faded {
+            self.faded_trails.retain(|existing| existing.id != ft.id);
             self.faded_trails.push(ft);
             if self.faded_trails.len() > 24 {
                 self.faded_trails.remove(0);
             }
         }
 
+        // Re-acquire stationary/archived targets before minting any new target ID so a target
+        // that stops moving for a long period and starts again keeps its original identity.
+        let was_room_calm = self.targets.is_empty();
+        // Pass 1: spatial re-acquisition within TARGET_REACQUIRE_GATE_M across all unmatched peaks.
         for (pi, pk) in peaks.iter().enumerate() {
             if used_peak[pi] || self.targets.len() >= 3 {
                 continue;
             }
+            if let Some(fi) = self.find_reacquirable_resting_target(pk.0, pk.1, false) {
+                used_peak[pi] = true;
+                self.reactivate_resting_target(fi, *pk, now_ms, trail_cutoff);
+            }
+        }
+        // Pass 2: if the room was completely calm (0 active targets), resume the closest resting
+        // target even if the first detected wakeup peak shifted across the room after a long pause;
+        // otherwise spawn a new target for genuinely concurrent entrants.
+        for (pi, pk) in peaks.iter().enumerate() {
+            if used_peak[pi] || self.targets.len() >= 3 {
+                continue;
+            }
+            if was_room_calm {
+                if let Some(fi) = self.find_reacquirable_resting_target(pk.0, pk.1, true) {
+                    used_peak[pi] = true;
+                    self.reactivate_resting_target(fi, *pk, now_ms, trail_cutoff);
+                    continue;
+                }
+            }
+            used_peak[pi] = true;
             self.next_target_seq += 1;
             let seq = self.next_target_seq;
             self.targets.push(TargetState {
@@ -2045,11 +2081,92 @@ impl MapperInner {
                 prev_vy: 0.0,
                 confidence: pk.2,
                 method: pk.3.to_string(),
-                trail: vec![Point2D { x: pk.0, y: pk.1, ts_ms: now_ms }],
+                trail: vec![Point2D { x: round2(pk.0), y: round2(pk.1), ts_ms: now_ms }],
                 last_update_ms: now_ms,
                 missed: 0,
             });
         }
+    }
+
+    fn reactivate_resting_target(
+        &mut self,
+        faded_idx: usize,
+        pk: (f64, f64, f64, &'static str),
+        now_ms: i64,
+        trail_cutoff: i64,
+    ) {
+        let mut ft = self.faded_trails.remove(faded_idx);
+        ft.trail.retain(|p| p.ts_ms == 0 || p.ts_ms >= trail_cutoff);
+        let pt = Point2D {
+            x: round2(pk.0),
+            y: round2(pk.1),
+            ts_ms: now_ms,
+        };
+        if ft
+            .trail
+            .last()
+            .map(|last| dist(last.x, last.y, pt.x, pt.y) >= 0.05 || now_ms - last.ts_ms >= 500)
+            .unwrap_or(true)
+        {
+            ft.trail.push(pt);
+            if ft.trail.len() > 600 {
+                ft.trail.remove(0);
+            }
+        }
+        self.targets.push(TargetState {
+            id: ft.id,
+            label: ft.label,
+            tracker: Tracker2D::new(pk.0, pk.1),
+            prev_vx: 0.0,
+            prev_vy: 0.0,
+            confidence: pk.2,
+            method: pk.3.to_string(),
+            trail: ft.trail,
+            last_update_ms: now_ms,
+            missed: 0,
+        });
+    }
+
+    fn find_reacquirable_resting_target(
+        &self,
+        px: f64,
+        py: f64,
+        allow_any_distance: bool,
+    ) -> Option<usize> {
+        let mut best_spatial: Option<(usize, f64, i64)> = None;
+        let mut best_any: Option<(usize, f64, i64)> = None;
+        for (i, ft) in self.faded_trails.iter().enumerate() {
+            if self.targets.iter().any(|t| t.id == ft.id) {
+                continue;
+            }
+            let d = dist(ft.x, ft.y, px, py);
+            let ts = ft.last_seen_ms;
+            if d <= TARGET_REACQUIRE_GATE_M {
+                let better = match best_spatial {
+                    None => true,
+                    Some((_, bd, bts)) => d + 0.15 < bd || ((d - bd).abs() <= 0.15 && ts > bts),
+                };
+                if better {
+                    best_spatial = Some((i, d, ts));
+                }
+            }
+            if allow_any_distance {
+                let better_any = match best_any {
+                    None => true,
+                    Some((_, bd, bts)) => d + 0.5 < bd || ((d - bd).abs() <= 0.5 && ts > bts),
+                };
+                if better_any {
+                    best_any = Some((i, d, ts));
+                }
+            }
+        }
+        if let Some((idx, _, _)) = best_spatial {
+            return Some(idx);
+        }
+        if allow_any_distance {
+            return best_any.map(|(idx, _, _)| idx);
+        }
+        None
     }
 
     fn localize_by_knn(&self, now_ms: i64) -> Option<(f64, f64, f64)> {
@@ -3631,6 +3748,7 @@ mod tests {
                 z: 1.2,
                 layer: "room".into(),
                 method: "rti".into(),
+                last_seen_ms: t0 - 2 * 60 * 1000,
                 trail: vec![
                     Point2D { x: 3.0, y: 3.0, ts_ms: t0 - 5 * 60 * 1000 }, // 5m old (kept)
                     Point2D { x: 4.0, y: 4.0, ts_ms: t0 - 2 * 60 * 1000 }, // 2m old (kept)
@@ -3644,6 +3762,7 @@ mod tests {
                 z: 1.2,
                 layer: "room".into(),
                 method: "rti".into(),
+                last_seen_ms: t0 - 11 * 60 * 1000,
                 trail: vec![
                     Point2D { x: 1.0, y: 1.0, ts_ms: t0 - 12 * 60 * 1000 }, // 12m old (expired)
                     Point2D { x: 2.0, y: 2.0, ts_ms: t0 - 11 * 60 * 1000 }, // 11m old (expired)
@@ -4150,6 +4269,132 @@ mod tests {
             has_divider,
             "expected an inferred vertical partition/attenuation wall near the x=6 divider, got {:?}",
             snap.inferred_walls
+        );
+    }
+
+    #[test]
+    fn test_target_reacquires_original_identity_after_long_pause() {
+        let fp = crate::store::preset_floorplan("room");
+        let m = Mapper::new(fp);
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        let make_frame = |ts_ms: i64, rssi_delta: f64| SignalFrame {
+            timestamp_ms: ts_ms,
+            source_mode: SourceMode::MacOSWifi,
+            interface: "en0".into(),
+            samples: vec![
+                SignalSample {
+                    source_node: "local".into(),
+                    bssid: "5a:04:4f:23:ff:4d".into(),
+                    ssid: "HomeMesh (connected)".into(),
+                    channel: 161,
+                    freq_mhz: 5805,
+                    rssi: -44.0 + rssi_delta,
+                    noise: -95.0,
+                    link_quality: 0.9,
+                    csi: Vec::new(),
+                    ..Default::default()
+                },
+                SignalSample {
+                    source_node: "local".into(),
+                    bssid: "5a:04:4f:23:ff:4e".into(),
+                    ssid: "HomeMesh".into(),
+                    channel: 36,
+                    freq_mhz: 5180,
+                    rssi: -52.0 + rssi_delta * 0.65,
+                    noise: -95.0,
+                    link_quality: 0.75,
+                    csi: Vec::new(),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        // 1. Calm baseline -> 0 targets.
+        for i in 0..8 {
+            let jitter = if i % 2 == 0 { 0.0 } else { -0.4 };
+            m.process_frame(make_frame(t0 + i * 250, jitter));
+        }
+        assert!(m.snapshot(cs.clone(), ss.clone()).targets.is_empty());
+
+        // 2. Movement begins -> creates original target-1.
+        for i in 0..10 {
+            let drop = if i % 2 == 0 { -4.5 } else { -7.0 };
+            m.process_frame(make_frame(t0 + (8 + i) * 250, drop));
+        }
+        let s1 = m.snapshot(cs.clone(), ss.clone());
+        let active1: Vec<_> = s1.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active1.len(), 1, "expected 1 active target initially, got {:?}", s1.targets);
+        let orig_id = active1[0].id.clone();
+        let orig_label = active1[0].label.clone();
+        assert_eq!(orig_id, "target-1");
+
+        // 3. Target stops moving for ~7s -> archives cleanly (0 active, target-1 archived trail retained).
+        let t_pause = t0 + 18 * 250;
+        for i in 0..30 {
+            m.process_frame(make_frame(t_pause + i * 250, 0.0));
+        }
+        let s_paused = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(
+            s_paused.targets.iter().filter(|t| t.active).count(),
+            0,
+            "expected 0 active targets while paused, got {:?}",
+            s_paused.targets
+        );
+        assert!(
+            s_paused.targets.iter().any(|t| t.id == orig_id && !t.active),
+            "expected archived target-1 trail during short pause, got {:?}",
+            s_paused.targets
+        );
+
+        // 4. Target starts moving again -> MUST keep original target-1 (no target-2, no duplicate).
+        let t_resume1 = t_pause + 30 * 250;
+        for i in 0..10 {
+            let drop = if i % 2 == 0 { -4.5 } else { -7.5 };
+            m.process_frame(make_frame(t_resume1 + i * 250, drop));
+        }
+        let s_res1 = m.snapshot(cs.clone(), ss.clone());
+        let active_res1: Vec<_> = s_res1.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active_res1.len(), 1, "expected 1 active target on resume, got {:?}", s_res1.targets);
+        assert_eq!(active_res1[0].id, orig_id, "must keep original target id after pause");
+        assert_eq!(active_res1[0].label, orig_label, "must keep original target label after pause");
+        assert_eq!(
+            s_res1.targets.iter().filter(|t| t.id == orig_id).count(),
+            1,
+            "must not duplicate archived entry for reactivated target"
+        );
+
+        // 5. Target stops for a LONG period (30 minutes, past 10m trail fade) and starts moving again.
+        let t_pause2 = t_resume1 + 10 * 250;
+        for i in 0..30 {
+            m.process_frame(make_frame(t_pause2 + i * 250, 0.0));
+        }
+        let t_long_later = t_pause2 + 30 * 60 * 1000;
+        // One calm tick at +30m expires the old 10m trail from display while keeping resting identity.
+        m.process_frame(make_frame(t_long_later, 0.0));
+        {
+            let inner = m.inner.read().unwrap();
+            assert!(!inner.faded_trails.is_empty(), "resting target identity must survive 30m pause");
+            assert!(inner.faded_trails[0].trail.is_empty(), "visible trail points >10m should be pruned");
+        }
+        // Movement starts again at +30m -> MUST still resume original target-1 (never target-2)!
+        for i in 1..=10 {
+            let drop = if i % 2 == 0 { -5.0 } else { -7.8 };
+            m.process_frame(make_frame(t_long_later + i * 250, drop));
+        }
+        let s_long = m.snapshot(cs, ss);
+        let active_long: Vec<_> = s_long.targets.iter().filter(|t| t.active).collect();
+        assert_eq!(active_long.len(), 1, "expected 1 active target after 30m pause, got {:?}", s_long.targets);
+        assert_eq!(
+            active_long[0].id, orig_id,
+            "target restarting after 30m pause must keep original id {}, got {:?}",
+            orig_id, active_long[0]
+        );
+        assert_eq!(
+            m.inner.read().unwrap().next_target_seq,
+            1,
+            "must never mint target-2 when original target resumes after long pause"
         );
     }
 }

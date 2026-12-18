@@ -53,6 +53,8 @@ type targetState struct {
 // tracked moving targets, and per-room occupancy states.
 const (
 	trailRetention           = 10 * time.Minute
+	targetIdentityRetention  = 24 * time.Hour
+	targetReacquireGateM     = 4.8
 	maxTrackedSignals        = 512
 	signalEvictAge           = 5 * time.Minute
 	maxFloorplanRooms        = 128
@@ -83,13 +85,14 @@ func isFinite(v float64) bool {
 }
 
 type fadedTrail struct {
-	id     string
-	label  string
-	x, y   float64
-	z      float64
-	layer  string
-	method string
-	trail  []model.Point2D
+	id       string
+	label    string
+	x, y     float64
+	z        float64
+	layer    string
+	method   string
+	lastSeen time.Time
+	trail    []model.Point2D
 }
 
 type lockedMeshPlacement struct {
@@ -251,6 +254,7 @@ func (m *Mapper) ResetSignals() {
 	m.nextMeshSlot = 0
 	m.targets = nil
 	m.fadedTrails = nil
+	m.nextTargetSeq = 0
 	m.latestCSI = nil
 	for i := range m.motionGrid.Values {
 		m.motionGrid.Values[i] = 0
@@ -1949,6 +1953,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	}
 
 	cutoffMS := now.Add(-trailRetention).UnixMilli()
+	identityCutoff := now.Add(-targetIdentityRetention)
 	nowMS := now.UnixMilli()
 	keptFaded := m.fadedTrails[:0]
 	for _, ft := range m.fadedTrails {
@@ -1958,8 +1963,8 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 				valid = append(valid, p)
 			}
 		}
-		if len(valid) >= 2 {
-			ft.trail = valid
+		ft.trail = valid
+		if len(ft.trail) >= 2 || (!ft.lastSeen.IsZero() && !ft.lastSeen.Before(identityCutoff)) {
 			keptFaded = append(keptFaded, ft)
 		}
 	}
@@ -1968,6 +1973,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 	// Associate peaks to existing trackers using greedy nearest-neighbor gating.
 	usedPeak := make([]bool, len(peaks))
 	alive := m.targets[:0]
+	var newlyFaded []fadedTrail
 	for _, tg := range m.targets {
 		valid := tg.trail[:0]
 		for _, p := range tg.trail {
@@ -2018,31 +2024,68 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			tg.confidence *= 0.8
 			if tg.missed < 7 && now.Sub(tg.lastUpdate) < 1400*time.Millisecond {
 				alive = append(alive, tg)
-			} else if len(tg.trail) >= 2 {
+			} else if len(tg.trail) >= 1 {
 				tz, tlayer := m.estimateTargetElevationLocked(tg.tracker.X, tg.tracker.Y)
-				m.fadedTrails = append(m.fadedTrails, fadedTrail{
-					id:     tg.id,
-					label:  tg.label,
-					x:      math.Round(tg.tracker.X*100) / 100,
-					y:      math.Round(tg.tracker.Y*100) / 100,
-					z:      tz,
-					layer:  tlayer,
-					method: tg.method,
-					trail:  append([]model.Point2D(nil), tg.trail...),
-				})
-				if len(m.fadedTrails) > 24 {
-					m.fadedTrails = m.fadedTrails[len(m.fadedTrails)-24:]
+				seenAt := tg.lastUpdate
+				if seenAt.Before(now) {
+					seenAt = now
 				}
+				newlyFaded = append(newlyFaded, fadedTrail{
+					id:       tg.id,
+					label:    tg.label,
+					x:        math.Round(tg.tracker.X*100) / 100,
+					y:        math.Round(tg.tracker.Y*100) / 100,
+					z:        tz,
+					layer:    tlayer,
+					method:   tg.method,
+					lastSeen: seenAt,
+					trail:    append([]model.Point2D(nil), tg.trail...),
+				})
 			}
 		}
 	}
 	m.targets = alive
+	for _, ft := range newlyFaded {
+		dedup := m.fadedTrails[:0]
+		for _, existing := range m.fadedTrails {
+			if existing.id != ft.id {
+				dedup = append(dedup, existing)
+			}
+		}
+		m.fadedTrails = append(dedup, ft)
+		if len(m.fadedTrails) > 24 {
+			m.fadedTrails = m.fadedTrails[len(m.fadedTrails)-24:]
+		}
+	}
 
-	// Spawn new trackers for unmatched peaks (capped at 3 concurrent tracked targets).
+	// Re-acquire stationary/archived targets before minting any new target ID so a target
+	// that stops moving for a long period and starts again keeps its original identity.
+	wasRoomCalm := len(m.targets) == 0
+	// Pass 1: spatial re-acquisition within targetReacquireGateM across all unmatched peaks.
 	for pi, pk := range peaks {
 		if usedPeak[pi] || len(m.targets) >= 3 {
 			continue
 		}
+		if fi := m.findReacquirableRestingTargetLocked(pk.x, pk.y, false); fi >= 0 {
+			usedPeak[pi] = true
+			m.reactivateRestingTargetLocked(fi, pk, now, nowMS, cutoffMS)
+		}
+	}
+	// Pass 2: if the room was completely calm (0 active targets), resume the closest resting
+	// target even if the first detected wakeup peak shifted across the room after a long pause;
+	// otherwise spawn a new target for genuinely concurrent entrants.
+	for pi, pk := range peaks {
+		if usedPeak[pi] || len(m.targets) >= 3 {
+			continue
+		}
+		if wasRoomCalm {
+			if fi := m.findReacquirableRestingTargetLocked(pk.x, pk.y, true); fi >= 0 {
+				usedPeak[pi] = true
+				m.reactivateRestingTargetLocked(fi, pk, now, nowMS, cutoffMS)
+				continue
+			}
+		}
+		usedPeak[pi] = true
 		m.nextTargetSeq++
 		m.targets = append(m.targets, &targetState{
 			id:         fmt.Sprintf("target-%d", m.nextTargetSeq),
@@ -2050,10 +2093,88 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 			tracker:    NewTracker2D(pk.x, pk.y),
 			confidence: pk.confidence,
 			method:     pk.method,
-			trail:      []model.Point2D{{X: pk.x, Y: pk.y, TS: nowMS}},
+			trail:      []model.Point2D{{X: math.Round(pk.x*100) / 100, Y: math.Round(pk.y*100) / 100, TS: nowMS}},
 			lastUpdate: now,
 		})
 	}
+}
+
+func (m *Mapper) reactivateRestingTargetLocked(fi int, pk peakCandidate, now time.Time, nowMS, cutoffMS int64) {
+	ft := m.fadedTrails[fi]
+	m.fadedTrails = append(m.fadedTrails[:fi], m.fadedTrails[fi+1:]...)
+	valid := make([]model.Point2D, 0, len(ft.trail)+1)
+	for _, p := range ft.trail {
+		if p.TS == 0 || p.TS >= cutoffMS {
+			valid = append(valid, p)
+		}
+	}
+	pt := model.Point2D{
+		X:  math.Round(pk.x*100) / 100,
+		Y:  math.Round(pk.y*100) / 100,
+		TS: nowMS,
+	}
+	if len(valid) == 0 ||
+		rfmath.Dist(valid[len(valid)-1].X, valid[len(valid)-1].Y, pt.X, pt.Y) >= 0.05 ||
+		nowMS-valid[len(valid)-1].TS >= 500 {
+		valid = append(valid, pt)
+		if len(valid) > 600 {
+			valid = valid[len(valid)-600:]
+		}
+	}
+	m.targets = append(m.targets, &targetState{
+		id:         ft.id,
+		label:      ft.label,
+		tracker:    NewTracker2D(pk.x, pk.y),
+		confidence: pk.confidence,
+		method:     pk.method,
+		trail:      valid,
+		lastUpdate: now,
+	})
+}
+
+func (m *Mapper) findReacquirableRestingTargetLocked(px, py float64, allowAnyDistance bool) int {
+	bestSpatialIdx := -1
+	bestSpatialDist := math.MaxFloat64
+	var bestSpatialSeen time.Time
+
+	bestAnyIdx := -1
+	bestAnyDist := math.MaxFloat64
+	var bestAnySeen time.Time
+
+	for i, ft := range m.fadedTrails {
+		active := false
+		for _, tg := range m.targets {
+			if tg.id == ft.id {
+				active = true
+				break
+			}
+		}
+		if active {
+			continue
+		}
+		d := rfmath.Dist(ft.x, ft.y, px, py)
+		if d <= targetReacquireGateM {
+			if bestSpatialIdx < 0 || d+0.15 < bestSpatialDist || (math.Abs(d-bestSpatialDist) <= 0.15 && ft.lastSeen.After(bestSpatialSeen)) {
+				bestSpatialIdx = i
+				bestSpatialDist = d
+				bestSpatialSeen = ft.lastSeen
+			}
+		}
+		if allowAnyDistance {
+			if bestAnyIdx < 0 || d+0.5 < bestAnyDist || (math.Abs(d-bestAnyDist) <= 0.5 && ft.lastSeen.After(bestAnySeen)) {
+				bestAnyIdx = i
+				bestAnyDist = d
+				bestAnySeen = ft.lastSeen
+			}
+		}
+	}
+	if bestSpatialIdx >= 0 {
+		return bestSpatialIdx
+	}
+	if allowAnyDistance {
+		return bestAnyIdx
+	}
+	return -1
 }
 
 // localizeByKNNLocked uses Weighted k-Nearest Neighbors (k=3) in RSSI signal space.

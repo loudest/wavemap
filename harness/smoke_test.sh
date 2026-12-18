@@ -159,7 +159,24 @@ try:
         time.sleep(0.35)
     assert len(active_after) == 0, f"expected 0 active targets after walkers=0, got {len(active_after)}"
     assert len(archived_after) >= 1, f"expected >=1 archived 10m trail after walkers=0, got {targets_after}"
+    orig_archived_ids = {t.get("id") for t in archived_after}
     print(f"  10m trail persistence ok ({len(archived_after)} archived trail(s) retained)")
+
+    # 5b. Resume movement after stop and verify original target identity is kept (not a brand new target)
+    req_json("POST", "/api/simulator/control", {"person_count": 1, "auto_walk": True, "speed_scale": 1.6})
+    resumed_ids = set()
+    resume_deadline = time.time() + 6.0
+    while time.time() < resume_deadline:
+        st_res = req_json("GET", "/api/state")["telemetry"]
+        act = [t for t in st_res.get("targets", []) if t.get("active", True)]
+        if act:
+            resumed_ids = {t.get("id") for t in act}
+            break
+        time.sleep(0.3)
+    assert resumed_ids and resumed_ids.issubset(orig_archived_ids), (
+        f"expected resumed movement to keep original target ID from {orig_archived_ids}, got {resumed_ids}"
+    )
+    print(f"  target identity persistence on resume ok ({sorted(resumed_ids)})")
 
     # 6. Survey fingerprint round-trip
     fp_res = req_json("POST", "/api/fingerprints", {"x": 3.0, "y": 4.0, "label": "SmokePt"})

@@ -641,3 +641,149 @@ func TestInferredInteriorPartitionAndRFAttenuationWall(t *testing.T) {
 		t.Fatalf("expected an inferred vertical partition/attenuation wall near x=6 divider, got %+v", snap.InferredWalls)
 	}
 }
+
+func TestTargetReacquiresOriginalIdentityAfterLongPause(t *testing.T) {
+	fp := model.Floorplan{
+		Name:    "Single Room",
+		WidthM:  10,
+		HeightM: 8,
+		Rooms:   []model.Room{{ID: "rm-main", Name: "Current Room", X: 0.4, Y: 0.4, W: 9.2, H: 7.2}},
+		Anchors: []model.Anchor{{ID: "rx-local", Label: "YOU", Role: "sensor", NodeID: "local", X: 5.0, Y: 4.0}},
+		Calibration: model.CalibrationConfig{
+			PathLossExponent: 2.65,
+			DefaultTxPower1m: -38,
+			MotionThreshold:  0.26,
+			BaselineAlpha:    0.008,
+			GridResolutionM:  0.4,
+		},
+	}
+
+	m := NewMapper(fp)
+	t0 := time.Now()
+
+	makeFrame := func(ts time.Time, rssiDelta float64) model.SignalFrame {
+		return model.SignalFrame{
+			Timestamp:  ts,
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "5a:04:4f:23:ff:4d", SSID: "HomeMesh (connected)", Channel: 161, FreqMHz: 5805, RSSI: -44.0 + rssiDelta, Noise: -95, LinkQuality: 0.9},
+				{SourceNode: "local", BSSID: "5a:04:4f:23:ff:4e", SSID: "HomeMesh", Channel: 36, FreqMHz: 5180, RSSI: -52.0 + rssiDelta*0.65, Noise: -95, LinkQuality: 0.75},
+			},
+		}
+	}
+
+	// 1. Calm baseline -> 0 targets.
+	for i := 0; i < 8; i++ {
+		jitter := 0.0
+		if i%2 == 1 {
+			jitter = -0.4
+		}
+		m.ProcessFrame(makeFrame(t0.Add(time.Duration(i*250)*time.Millisecond), jitter))
+	}
+	if got := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{}).Targets; len(got) != 0 {
+		t.Fatalf("expected 0 targets when calm, got %+v", got)
+	}
+
+	// 2. Movement begins -> spawns target-1.
+	for i := 0; i < 10; i++ {
+		drop := -4.5
+		if i%2 == 1 {
+			drop = -7.0
+		}
+		m.ProcessFrame(makeFrame(t0.Add(time.Duration((8+i)*250)*time.Millisecond), drop))
+	}
+	s1 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var active1 []model.TrackedTarget
+	for _, tg := range s1.Targets {
+		if tg.Active {
+			active1 = append(active1, tg)
+		}
+	}
+	if len(active1) != 1 || active1[0].ID != "target-1" {
+		t.Fatalf("expected 1 active target-1 initially, got %+v", s1.Targets)
+	}
+	origID := active1[0].ID
+	origLabel := active1[0].Label
+
+	// 3. Target stops moving for ~7s -> archives cleanly (0 active, archived trail retained).
+	tPause := t0.Add(18 * 250 * time.Millisecond)
+	for i := 0; i < 30; i++ {
+		m.ProcessFrame(makeFrame(tPause.Add(time.Duration(i*250)*time.Millisecond), 0))
+	}
+	sPaused := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	activePaused := 0
+	hasArchived := false
+	for _, tg := range sPaused.Targets {
+		if tg.Active {
+			activePaused++
+		} else if tg.ID == origID {
+			hasArchived = true
+		}
+	}
+	if activePaused != 0 || !hasArchived {
+		t.Fatalf("expected 0 active and archived %s while paused, got %+v", origID, sPaused.Targets)
+	}
+
+	// 4. Target starts moving again after short pause -> keeps original target-1 without duplicate.
+	tResume1 := tPause.Add(30 * 250 * time.Millisecond)
+	for i := 0; i < 10; i++ {
+		drop := -4.5
+		if i%2 == 1 {
+			drop = -7.5
+		}
+		m.ProcessFrame(makeFrame(tResume1.Add(time.Duration(i*250)*time.Millisecond), drop))
+	}
+	sRes1 := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var activeRes1 []model.TrackedTarget
+	sameIDCount := 0
+	for _, tg := range sRes1.Targets {
+		if tg.ID == origID {
+			sameIDCount++
+		}
+		if tg.Active {
+			activeRes1 = append(activeRes1, tg)
+		}
+	}
+	if len(activeRes1) != 1 || activeRes1[0].ID != origID || activeRes1[0].Label != origLabel || sameIDCount != 1 {
+		t.Fatalf("expected single reactivated %s (%s), got %+v", origID, origLabel, sRes1.Targets)
+	}
+
+	// 5. Target stops for 30 minutes (past 10m trail fade) and starts moving again -> MUST still keep target-1.
+	tPause2 := tResume1.Add(10 * 250 * time.Millisecond)
+	for i := 0; i < 30; i++ {
+		m.ProcessFrame(makeFrame(tPause2.Add(time.Duration(i*250)*time.Millisecond), 0))
+	}
+	tLongLater := tPause2.Add(30 * time.Minute)
+	m.ProcessFrame(makeFrame(tLongLater, 0))
+	m.mu.RLock()
+	if len(m.fadedTrails) == 0 || len(m.fadedTrails[0].trail) != 0 {
+		m.mu.RUnlock()
+		t.Fatalf("expected resting identity retained with pruned >10m trail, got %+v", m.fadedTrails)
+	}
+	m.mu.RUnlock()
+
+	for i := 1; i <= 10; i++ {
+		drop := -5.0
+		if i%2 == 1 {
+			drop = -7.8
+		}
+		m.ProcessFrame(makeFrame(tLongLater.Add(time.Duration(i*250)*time.Millisecond), drop))
+	}
+	sLong := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	var activeLong []model.TrackedTarget
+	for _, tg := range sLong.Targets {
+		if tg.Active {
+			activeLong = append(activeLong, tg)
+		}
+	}
+	if len(activeLong) != 1 || activeLong[0].ID != origID {
+		t.Fatalf("target restarting after 30m pause must keep original %s, got %+v", origID, sLong.Targets)
+	}
+	m.mu.RLock()
+	seq := m.nextTargetSeq
+	m.mu.RUnlock()
+	if seq != 1 {
+		t.Fatalf("expected nextTargetSeq == 1 (never minting target-2), got %d", seq)
+	}
+}
