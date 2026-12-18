@@ -25,11 +25,11 @@ fn main() {
         return;
     }
 
-    let mut listen_addr = ":8080".to_string();
+    let mut listen_addr = "127.0.0.1:8080".to_string();
     let mut data_dir = "./data".to_string();
     let mut mode_str = "auto".to_string();
     let mut iface = String::new();
-    let mut udp_addr = ":5500".to_string();
+    let mut udp_addr = "127.0.0.1:5500".to_string();
     let mut hz: u64 = 8;
 
     let mut i = 1;
@@ -91,6 +91,11 @@ fn main() {
     } else {
         listen_addr.clone()
     };
+    if bind_addr.starts_with("0.0.0.0:") || bind_addr.starts_with("[::]:") {
+        eprintln!(
+            "SECURITY WARNING: binding unauthenticated HTTP API to {bind_addr}; prefer 127.0.0.1:8080 or protect with a firewall/reverse proxy."
+        );
+    }
     let display_url = if listen_addr.starts_with(':') {
         format!("http://localhost{listen_addr}")
     } else {
@@ -152,7 +157,7 @@ fn print_usage() {
     println!(
         "WaveMap (Rust Backend) - Wi-Fi Room Mapper & Movement Tracker (Linux / macOS)\n\n\
          Usage:\n\
-         \twavemap [--listen :8080] [--data-dir ./data] [--mode auto|macos_wifi|linux_iw|linux_proc|udp_csi|simulator] [--iface en0|wlan0] [--udp-addr :5500] [--hz 8]\n\
+         \twavemap [--listen 127.0.0.1:8080] [--data-dir ./data] [--mode auto|macos_wifi|linux_iw|linux_proc|udp_csi|simulator] [--iface en0|wlan0] [--udp-addr 127.0.0.1:5500] [--hz 8]\n\
          \twavemap emit-udp [--target 127.0.0.1:5500] [--node node-west] [--bssid aa:bb:cc:11:22:01] [--duration 20]"
     );
 }

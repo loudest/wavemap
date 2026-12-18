@@ -105,6 +105,13 @@ struct SignalTracker {
 }
 
 const TRAIL_RETENTION_MS: i64 = 10 * 60 * 1000; // Keep target trails for 10 minutes
+const MAX_TRACKED_SIGNALS: usize = 512;
+const SIGNAL_EVICT_AGE_MS: i64 = 5 * 60 * 1000;
+const MAX_FLOORPLAN_ROOMS: usize = 128;
+const MAX_FLOORPLAN_WALLS: usize = 256;
+const MAX_FLOORPLAN_ANCHORS: usize = 128;
+const MAX_FLOORPLAN_FINGERPRINTS: usize = 512;
+const MAX_MESH_OVERRIDES: usize = 128;
 
 struct TargetState {
     id: String,
@@ -241,28 +248,46 @@ impl Mapper {
     }
 
     pub fn set_floorplan(&self, mut fp: Floorplan) {
-        let mut inner = self.inner.write().unwrap();
-        if fp.width_m <= 0.0 {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !fp.width_m.is_finite() || fp.width_m <= 0.0 {
             fp.width_m = 14.0;
+        } else {
+            fp.width_m = clamp(fp.width_m, 2.0, 200.0);
         }
-        if fp.height_m <= 0.0 {
+        if !fp.height_m.is_finite() || fp.height_m <= 0.0 {
             fp.height_m = 10.0;
+        } else {
+            fp.height_m = clamp(fp.height_m, 2.0, 200.0);
         }
-        if fp.calibration.path_loss_exponent <= 0.0 {
+        if !fp.calibration.path_loss_exponent.is_finite() || fp.calibration.path_loss_exponent <= 0.0 {
             fp.calibration.path_loss_exponent = 2.65;
+        } else {
+            fp.calibration.path_loss_exponent = clamp(fp.calibration.path_loss_exponent, 1.2, 6.0);
         }
-        if fp.calibration.default_tx_power_1m == 0.0 {
+        if !fp.calibration.default_tx_power_1m.is_finite() || fp.calibration.default_tx_power_1m == 0.0 {
             fp.calibration.default_tx_power_1m = -38.0;
+        } else {
+            fp.calibration.default_tx_power_1m = clamp(fp.calibration.default_tx_power_1m, -90.0, 0.0);
         }
-        if fp.calibration.motion_threshold <= 0.0 {
+        if !fp.calibration.motion_threshold.is_finite() || fp.calibration.motion_threshold <= 0.0 {
             fp.calibration.motion_threshold = 0.26;
+        } else {
+            fp.calibration.motion_threshold = clamp(fp.calibration.motion_threshold, 0.05, 0.95);
         }
-        if fp.calibration.baseline_alpha <= 0.0 {
+        if !fp.calibration.baseline_alpha.is_finite() || fp.calibration.baseline_alpha <= 0.0 {
             fp.calibration.baseline_alpha = 0.008;
+        } else {
+            fp.calibration.baseline_alpha = clamp(fp.calibration.baseline_alpha, 0.001, 0.25);
         }
-        if fp.calibration.grid_resolution_m < 0.2 {
+        if !fp.calibration.grid_resolution_m.is_finite() || fp.calibration.grid_resolution_m < 0.2 {
             fp.calibration.grid_resolution_m = 0.4;
+        } else {
+            fp.calibration.grid_resolution_m = clamp(fp.calibration.grid_resolution_m, 0.2, 2.0);
         }
+        fp.rooms.truncate(MAX_FLOORPLAN_ROOMS);
+        fp.walls.truncate(MAX_FLOORPLAN_WALLS);
+        fp.anchors.truncate(MAX_FLOORPLAN_ANCHORS);
+        fp.fingerprints.truncate(MAX_FLOORPLAN_FINGERPRINTS);
         fp.updated_at_ms = now_ms();
         inner.floorplan = fp;
         inner.locked_mesh.clear();
@@ -312,21 +337,27 @@ impl Mapper {
             inner.max_mesh_nodes = mx.clamp(2, 12);
         }
         if let Some(bs) = base_ssid {
-            inner.mesh_base_ssid = bs.trim().to_string();
+            inner.mesh_base_ssid = crate::capture::sanitize_untrusted_text(bs, 64);
         }
         if let (Some(bssid), Some(layer)) = (override_bssid, override_layer) {
-            let key = bssid.to_lowercase();
-            match layer {
-                "above" | "room" | "below" => {
-                    inner.mesh_layer_overrides.insert(key.clone(), layer.to_string());
-                    if let Some(lk) = inner.locked_mesh.get_mut(&key) {
-                        lk.layer = layer.to_string();
-                        lk.z = layer_elevation_z(layer, lk.is_primary, &key);
+            let key = crate::capture::sanitize_untrusted_text(bssid, 64).to_lowercase();
+            if !key.is_empty() {
+                match layer {
+                    "above" | "room" | "below" => {
+                        if inner.mesh_layer_overrides.len() < MAX_MESH_OVERRIDES
+                            || inner.mesh_layer_overrides.contains_key(&key)
+                        {
+                            inner.mesh_layer_overrides.insert(key.clone(), layer.to_string());
+                        }
+                        if let Some(lk) = inner.locked_mesh.get_mut(&key) {
+                            lk.layer = layer.to_string();
+                            lk.z = layer_elevation_z(layer, lk.is_primary, &key);
+                        }
                     }
-                }
-                _ => {
-                    inner.mesh_layer_overrides.remove(&key);
-                    inner.locked_mesh.remove(&key);
+                    _ => {
+                        inner.mesh_layer_overrides.remove(&key);
+                        inner.locked_mesh.remove(&key);
+                    }
                 }
             }
         }
@@ -388,14 +419,17 @@ impl Mapper {
         }
         let fp = Fingerprint {
             id: format!("fp-{}", now_ms()),
-            label: label.trim().to_string(),
-            x: round2(x),
-            y: round2(y),
+            label: crate::capture::sanitize_untrusted_text(label, 64),
+            x: round2(clamp(x, 0.0, inner.floorplan.width_m)),
+            y: round2(clamp(y, 0.0, inner.floorplan.height_m)),
             mean_rssi: round1(total / signals.len() as f64),
             sample_size: signals.len(),
             signals,
             recorded_at_ms: now,
         };
+        if inner.floorplan.fingerprints.len() >= MAX_FLOORPLAN_FINGERPRINTS {
+            inner.floorplan.fingerprints.remove(0);
+        }
         inner.floorplan.fingerprints.push(fp.clone());
         inner.floorplan.updated_at_ms = now;
         inner.rebuild_static_grids();
@@ -448,14 +482,17 @@ impl Mapper {
         };
         let fp = Fingerprint {
             id: format!("fp-{}", now_ms()),
-            label: label.trim().to_string(),
-            x: round2(x),
-            y: round2(y),
+            label: crate::capture::sanitize_untrusted_text(label, 64),
+            x: round2(clamp(x, 0.0, inner.floorplan.width_m)),
+            y: round2(clamp(y, 0.0, inner.floorplan.height_m)),
             mean_rssi,
             sample_size: signals.len(),
             signals,
             recorded_at_ms: now,
         };
+        if inner.floorplan.fingerprints.len() >= MAX_FLOORPLAN_FINGERPRINTS {
+            inner.floorplan.fingerprints.remove(0);
+        }
         inner.floorplan.fingerprints.push(fp.clone());
         inner.floorplan.updated_at_ms = now;
         inner.rebuild_static_grids();
@@ -540,14 +577,37 @@ impl Mapper {
         let mut seen_in_frame: HashSet<String> = HashSet::with_capacity(frame.samples.len());
 
         for sm in &frame.samples {
+            if !sm.rssi.is_finite() || sm.rssi < -120.0 || sm.rssi > 0.0 {
+                continue;
+            }
             let node = if sm.source_node.is_empty() {
                 "local".to_string()
             } else {
-                sm.source_node.clone()
+                crate::capture::sanitize_untrusted_text(&sm.source_node, 64)
             };
-            let bssid = sm.bssid.to_lowercase();
+            let bssid = crate::capture::sanitize_untrusted_text(&sm.bssid, 64).to_lowercase();
+            if bssid.is_empty() {
+                continue;
+            }
             let key = format!("{node}|{bssid}");
             seen_in_frame.insert(key.clone());
+
+            if !inner.signals.contains_key(&key) && inner.signals.len() >= MAX_TRACKED_SIGNALS {
+                // Evict expired trackers first, then oldest unseen entry to keep memory bounded.
+                inner
+                    .signals
+                    .retain(|_, v| now - v.last_seen_ms <= SIGNAL_EVICT_AGE_MS);
+                if inner.signals.len() >= MAX_TRACKED_SIGNALS {
+                    if let Some(oldest_key) = inner
+                        .signals
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_seen_ms)
+                        .map(|(k, _)| k.clone())
+                    {
+                        inner.signals.remove(&oldest_key);
+                    }
+                }
+            }
 
             let st = inner.signals.entry(key.clone()).or_insert_with(|| SignalTracker {
                 key: key.clone(),

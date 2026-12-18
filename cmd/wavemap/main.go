@@ -27,11 +27,11 @@ func main() {
 		return
 	}
 
-	listenAddr := flag.String("listen", ":8080", "HTTP server listen address (e.g. :8080 or 0.0.0.0:8080)")
+	listenAddr := flag.String("listen", "127.0.0.1:8080", "HTTP server listen address (e.g. 127.0.0.1:8080 or 0.0.0.0:8080)")
 	dataDir := flag.String("data-dir", "./data", "Directory for floorplan JSON and session recordings")
 	modeStr := flag.String("mode", "auto", "Capture mode: auto, macos_wifi, linux_iw, linux_proc, udp_csi, simulator")
 	iface := flag.String("iface", "", "Wireless interface (e.g. en0 on macOS, wlan0 on Linux; auto-detected if empty)")
-	udpAddr := flag.String("udp-addr", ":5500", "UDP listen address for CSI/RSSI packets")
+	udpAddr := flag.String("udp-addr", "127.0.0.1:5500", "UDP listen address for CSI/RSSI packets")
 	hz := flag.Int("hz", 8, "SSE UI telemetry broadcast rate in Hz")
 	flag.Parse()
 
@@ -63,6 +63,12 @@ func main() {
 		Addr:              *listenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+
+	if strings.HasPrefix(*listenAddr, ":") || strings.HasPrefix(*listenAddr, "0.0.0.0:") || strings.HasPrefix(*listenAddr, "[::]:") {
+		log.Printf("SECURITY WARNING: binding unauthenticated HTTP API to %s; prefer 127.0.0.1:8080 or protect with a firewall/reverse proxy.", *listenAddr)
 	}
 
 	go func() {

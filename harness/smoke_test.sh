@@ -16,6 +16,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 python3 - "$BIN_PATH" <<'PY'
+import http.client
 import json
 import os
 import shutil
@@ -139,11 +140,18 @@ try:
     assert saw_active_trail, "did not observe active target with timestamped trail in simulator"
 
     req_json("POST", "/api/simulator/control", {"person_count": 0})
-    time.sleep(2.4)
-    st_after = req_json("GET", "/api/state")["telemetry"]
-    targets_after = st_after.get("targets", [])
-    active_after = [t for t in targets_after if t.get("active", True)]
-    archived_after = [t for t in targets_after if t.get("active") is False and len(t.get("trail", [])) >= 2]
+    active_after = []
+    archived_after = []
+    targets_after = []
+    calm_deadline = time.time() + 6.0
+    while time.time() < calm_deadline:
+        st_after = req_json("GET", "/api/state")["telemetry"]
+        targets_after = st_after.get("targets", [])
+        active_after = [t for t in targets_after if t.get("active", True)]
+        archived_after = [t for t in targets_after if t.get("active") is False and len(t.get("trail", [])) >= 2]
+        if len(active_after) == 0 and len(archived_after) >= 1:
+            break
+        time.sleep(0.35)
     assert len(active_after) == 0, f"expected 0 active targets after walkers=0, got {len(active_after)}"
     assert len(archived_after) >= 1, f"expected >=1 archived 10m trail after walkers=0, got {targets_after}"
     print(f"  10m trail persistence ok ({len(archived_after)} archived trail(s) retained)")
@@ -153,6 +161,38 @@ try:
     assert fp_res.get("fingerprint", {}).get("label") == "SmokePt"
     req_json("DELETE", "/api/fingerprints")
     print("  fingerprints api ok")
+
+    # 7. Security & vulnerability checks (headers, CSRF, body cap, JSON depth, interface traversal)
+    with urllib.request.urlopen(base_url + "/", timeout=5.0) as sec_resp:
+        hdrs = {k.lower(): v for k, v in sec_resp.headers.items()}
+        assert "script-src 'self'" in hdrs.get("content-security-policy", ""), f"missing CSP: {hdrs}"
+        assert hdrs.get("x-content-type-options", "").lower() == "nosniff", f"missing nosniff: {hdrs}"
+        assert hdrs.get("x-frame-options", "").upper() == "DENY", f"missing X-Frame-Options: {hdrs}"
+        assert hdrs.get("referrer-policy", "").lower() == "no-referrer", f"missing Referrer-Policy: {hdrs}"
+
+    def expect_status(method, path, raw_body, extra_headers, expected_code):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        try:
+            hdrs = dict(extra_headers)
+            hdrs["Content-Length"] = str(len(raw_body))
+            try:
+                conn.request(method, path, body=raw_body, headers=hdrs)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            resp = conn.getresponse()
+            resp.read()
+            got = resp.status
+        finally:
+            conn.close()
+        assert got == expected_code, f"{method} {path} expected HTTP {expected_code}, got {got}"
+
+    expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Origin": "https://evil.example"}, 403)
+    expect_status("POST", "/api/source", b'{"mode":"simulator"}', {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, 403)
+    expect_status("POST", "/api/source", b'{"mode":"linux_iw","interface":"../etc/passwd"}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/ingest", ("[" * 120 + "]" * 120).encode("utf-8"), {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/ingest", b'{"a":"' + (b"x" * (1024 * 1024 + 1024)) + b'"}', {"Content-Type": "application/json"}, 413)
+    assert req_json("GET", "/api/health").get("status") == "ok", "server unhealthy after security probes"
+    print("  security & vuln checks ok")
 
 finally:
     proc.terminate()

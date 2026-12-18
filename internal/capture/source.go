@@ -3,14 +3,82 @@ package capture
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"wavemap/internal/model"
 )
+
+// IsValidInterfaceName checks strict network interface syntax (IFNAMSIZ <= 15, leading alphanumeric,
+// no path separators, traversal sequences, NUL bytes, whitespace, or leading dashes).
+func IsValidInterfaceName(iface string) bool {
+	name := strings.TrimSpace(iface)
+	if name == "" || len(name) > 15 || strings.Contains(name, "..") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidUDPAddr validates a UDP listen address (:port, ip:port, [ipv6]:port, or localhost:port)
+// without performing DNS resolution.
+func IsValidUDPAddr(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" || len(trimmed) > 128 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+			return false
+		}
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil || portStr == "" {
+		return false
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 0 || p > 65535 {
+		return false
+	}
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	return net.ParseIP(host) != nil
+}
+
+// SanitizeUntrustedText strips ASCII control characters and bounds external text fields.
+func SanitizeUntrustedText(raw string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // Source streams Wi-Fi signal frames from hardware, network UDP, or the RF simulator.
 type Source interface {
@@ -32,7 +100,7 @@ func DetectWirelessInterfaces() []string {
 // is a real IEEE 802.11 Wi-Fi device and NOT Ethernet, loopback, bridge, or virtual.
 func IsLinuxSysfsWiFi(sysNetDir, iface string) bool {
 	name := strings.TrimSpace(iface)
-	if name == "" || name == "lo" || strings.Contains(name, "/") || strings.Contains(name, "..") {
+	if !IsValidInterfaceName(name) || name == "lo" {
 		return false
 	}
 	base := filepath.Join(sysNetDir, name)
@@ -64,6 +132,9 @@ func IsLinuxSysfsWiFi(sysNetDir, iface string) bool {
 }
 
 func classifyLinuxNonWiFi(sysNetDir, iface string) string {
+	if !IsValidInterfaceName(iface) {
+		return "invalid interface name"
+	}
 	base := filepath.Join(sysNetDir, iface)
 	if _, err := os.Stat(base); err == nil {
 		if raw, err := os.ReadFile(filepath.Join(base, "uevent")); err == nil {
@@ -128,6 +199,9 @@ func ValidateLinuxWiFiInterfaceIn(sysNetDir, requested string) (string, error) {
 		}
 		return "", fmt.Errorf("no Wi-Fi interface detected on Linux (Ethernet interfaces cannot scan Wi-Fi RF)")
 	}
+	if !IsValidInterfaceName(req) {
+		return "", fmt.Errorf("invalid Wi-Fi interface name")
+	}
 	if IsLinuxSysfsWiFi(sysNetDir, req) {
 		return req, nil
 	}
@@ -154,9 +228,12 @@ func ValidateLinuxWiFiInterface(requested string) (string, error) {
 	return ValidateLinuxWiFiInterfaceIn("/sys/class/net", requested)
 }
 
-// ValidateSourceWiFiInterface rejects Ethernet or non-wireless interfaces for Wi-Fi capture modes on the current OS.
+// ValidateSourceWiFiInterface rejects Ethernet or invalid interfaces for Wi-Fi capture modes on the current OS.
 func ValidateSourceWiFiInterface(mode model.SourceMode, iface string) (string, error) {
 	trimmed := strings.TrimSpace(iface)
+	if trimmed != "" && !strings.EqualFold(trimmed, "auto") && !IsValidInterfaceName(trimmed) {
+		return "", fmt.Errorf("invalid Wi-Fi interface name")
+	}
 	switch mode {
 	case model.SourceMacOSWifi:
 		if runtime.GOOS == "darwin" {

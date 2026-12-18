@@ -4,10 +4,14 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,6 +21,12 @@ import (
 	"wavemap/internal/engine"
 	"wavemap/internal/model"
 	"wavemap/internal/store"
+)
+
+const (
+	maxRequestBodyBytes = 1024 * 1024
+	maxSSESubscribers   = 32
+	cspHeaderValue      = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
 //go:embed web/*
@@ -58,10 +68,10 @@ type Server struct {
 // New creates and wires up the WaveMap Server.
 func New(cfg Config) (*Server, error) {
 	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = ":8080"
+		cfg.ListenAddr = "127.0.0.1:8080"
 	}
 	if cfg.UDPAddr == "" {
-		cfg.UDPAddr = ":5500"
+		cfg.UDPAddr = "127.0.0.1:5500"
 	}
 	if cfg.BroadcastHz <= 0 {
 		cfg.BroadcastHz = 8
@@ -99,9 +109,106 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// Handler returns the HTTP handler (useful for tests and http.Server).
+// Handler returns the HTTP handler wrapped with security headers, CSRF origin guards, and body size caps.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return s.securityMiddleware(s.mux)
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", cspHeaderValue)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func splitHostPortDefault(authority, defaultPort string) (string, string, bool) {
+	a := strings.TrimSpace(authority)
+	if a == "" || strings.ContainsAny(a, " \t\r\n/@") {
+		return "", "", false
+	}
+	if host, port, err := net.SplitHostPort(a); err == nil {
+		return strings.ToLower(host), port, true
+	}
+	if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(a, "["), "]")), defaultPort, true
+	}
+	return strings.ToLower(a), defaultPort, true
+}
+
+func checkSameOrigin(r *http.Request) error {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			return errors.New("cross-origin request blocked")
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("invalid Origin header")
+		}
+		defPort := "80"
+		if u.Scheme == "https" {
+			defPort = "443"
+		}
+		oHost, oPort, ok1 := splitHostPortDefault(u.Host, defPort)
+		hHost, hPort, ok2 := splitHostPortDefault(r.Host, defPort)
+		if !ok1 || !ok2 {
+			return errors.New("invalid Origin or Host header")
+		}
+		sameHost := oHost == hHost || (isLoopbackHost(oHost) && isLoopbackHost(hHost))
+		if !sameHost || oPort != hPort {
+			return errors.New("cross-origin request blocked")
+		}
+	}
+	return nil
+}
+
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+			if err := checkSameOrigin(r); err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		}
+		return false
+	}
+	return true
+}
+
+func isValidSourceMode(m model.SourceMode) bool {
+	switch m {
+	case model.SourceSimulator, model.SourceLinuxIW, model.SourceLinuxProc, model.SourceMacOSWifi, model.SourceUDPCSI:
+		return true
+	default:
+		return false
+	}
 }
 
 // StartBackground loops frame ingestion, capture source execution, and SSE broadcasting.
@@ -315,6 +422,7 @@ func (s *Server) registerRoutes() {
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -350,6 +458,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ch := make(chan []byte, 4)
 	s.subMu.Lock()
+	if len(s.subscribers) >= maxSSESubscribers {
+		s.subMu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "too many active telemetry streams"})
+		return
+	}
 	s.subscribers[ch] = struct{}{}
 	s.subMu.Unlock()
 
@@ -384,14 +497,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveFloorplan(w http.ResponseWriter, r *http.Request) {
 	var fp model.Floorplan
-	if err := json.NewDecoder(r.Body).Decode(&fp); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid floorplan JSON"})
+	if !decodeJSONBody(w, r, &fp) {
 		return
 	}
 	s.mapper.SetFloorplan(fp)
 	saved := s.mapper.GetFloorplan()
 	if err := s.store.SaveFloorplan(saved); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save floorplan"})
 		return
 	}
 	writeJSON(w, http.StatusOK, saved)
@@ -401,8 +513,7 @@ func (s *Server) handleLoadPreset(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Preset string `json:"preset"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	fp := store.PresetFloorplan(req.Preset)
@@ -418,8 +529,11 @@ func (s *Server) handleAddFingerprint(w http.ResponseWriter, r *http.Request) {
 		Y     float64 `json:"y"`
 		Label string  `json:"label"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if math.IsNaN(req.X) || math.IsInf(req.X, 0) || math.IsNaN(req.Y) || math.IsInf(req.Y, 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid fingerprint coordinates"})
 		return
 	}
 
@@ -463,8 +577,16 @@ func (s *Server) handleSwitchSource(w http.ResponseWriter, r *http.Request) {
 		MotionThreshold *float64         `json:"motion_threshold,omitempty"`
 		PathLossExp     *float64         `json:"path_loss_exponent,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	if req.MotionThreshold != nil && (math.IsNaN(*req.MotionThreshold) || math.IsInf(*req.MotionThreshold, 0)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid motion_threshold"})
+		return
+	}
+	if req.PathLossExp != nil && (math.IsNaN(*req.PathLossExp) || math.IsInf(*req.PathLossExp, 0)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid path_loss_exponent"})
 		return
 	}
 
@@ -481,6 +603,15 @@ func (s *Server) handleSwitchSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Mode != "" {
+		if !isValidSourceMode(req.Mode) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid capture mode"})
+			return
+		}
+		udpAddr := strings.TrimSpace(req.UDPAddr)
+		if udpAddr != "" && !capture.IsValidUDPAddr(udpAddr) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid udp_addr"})
+			return
+		}
 		rawIface := strings.TrimSpace(req.Interface)
 		resolvedIface := rawIface
 		if rawIface != "" && !strings.EqualFold(rawIface, "auto") {
@@ -491,7 +622,7 @@ func (s *Server) handleSwitchSource(w http.ResponseWriter, r *http.Request) {
 			}
 			resolvedIface = valid
 		}
-		_ = s.SwitchSource(context.Background(), req.Mode, resolvedIface, req.UDPAddr)
+		_ = s.SwitchSource(context.Background(), req.Mode, resolvedIface, udpAddr)
 	}
 
 	writeJSON(w, http.StatusOK, s.captureStatus())
@@ -505,8 +636,7 @@ func (s *Server) handleMeshConfig(w http.ResponseWriter, r *http.Request) {
 		OverrideBSSID string  `json:"override_bssid"`
 		OverrideLayer string  `json:"override_layer"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	s.mapper.UpdateMeshConfig(req.AutoMesh, req.MaxNodes, req.BaseSSID, req.OverrideBSSID, req.OverrideLayer)
@@ -521,8 +651,14 @@ func (s *Server) handleCalibrateBaseline(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		DurationSec float64 `json:"duration_sec"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	if req.DurationSec <= 0 || req.DurationSec > 15 {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+	}
+	if math.IsNaN(req.DurationSec) || math.IsInf(req.DurationSec, 0) || req.DurationSec <= 0 || req.DurationSec > 15 {
 		req.DurationSec = 3.0
 	}
 	s.mapper.StartCalibration(time.Duration(req.DurationSec * float64(time.Second)))
@@ -539,8 +675,7 @@ func (s *Server) handleSimulatorControl(w http.ResponseWriter, r *http.Request) 
 		MoveToY     *float64 `json:"move_to_y"`
 		Immediate   bool     `json:"immediate"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	s.sim.UpdateControls(req.Paused, req.AutoWalk, req.SpeedScale, req.PersonCount)
@@ -552,8 +687,7 @@ func (s *Server) handleSimulatorControl(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleHTTPIngest(w http.ResponseWriter, r *http.Request) {
 	var raw json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSONBody(w, r, &raw) {
 		return
 	}
 	frame, ok := capture.ParseUDPPacket(raw, r.RemoteAddr)
@@ -571,7 +705,7 @@ func (s *Server) handleHTTPIngest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListRecordings(w http.ResponseWriter, _ *http.Request) {
 	recs, err := s.store.ListRecordings()
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list recordings"})
 		return
 	}
 	writeJSON(w, http.StatusOK, recs)
@@ -581,10 +715,16 @@ func (s *Server) handleStartRecording(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Label string `json:"label"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+	}
 	name, err := s.store.StartRecording(req.Label)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to start recording"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recording": true, "name": name})
@@ -600,13 +740,12 @@ func (s *Server) handleReplayRecording(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	frames, err := s.store.LoadRecording(req.Name)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
 		return
 	}
 	if len(frames) == 0 {

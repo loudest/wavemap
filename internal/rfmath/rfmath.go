@@ -6,8 +6,11 @@ import (
 	"wavemap/internal/model"
 )
 
-// Clamp restricts v to [lo, hi].
+// Clamp restricts v to [lo, hi], returning lo if v is NaN or infinite.
 func Clamp(v, lo, hi float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return lo
+	}
 	if v < lo {
 		return lo
 	}

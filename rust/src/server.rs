@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::capture::{
-    SimulatorController, SourceHealth, detect_wireless_interfaces, parse_udp_packet,
-    run_linux_iw_loop, run_linux_proc_loop, run_udp_csi_loop, validate_source_wifi_interface,
+    SimulatorController, SourceHealth, detect_wireless_interfaces, is_valid_udp_addr,
+    parse_udp_packet, run_linux_iw_loop, run_linux_proc_loop, run_udp_csi_loop,
+    validate_source_wifi_interface,
 };
 use crate::macos_wifi::run_macos_wifi_loop;
 use crate::engine::Mapper;
@@ -20,6 +21,20 @@ use crate::store::{Store, preset_floorplan};
 const INDEX_HTML: &str = include_str!("../../internal/server/web/index.html");
 const STYLES_CSS: &str = include_str!("../../internal/server/web/styles.css");
 const APP_JS: &str = include_str!("../../internal/server/web/app.js");
+
+const MAX_REQUEST_LINE_BYTES: usize = 4096;
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADERS: usize = 64;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 128;
+const MAX_SSE_SUBSCRIBERS: usize = 32;
+
+const SECURITY_HEADERS: &str = "\
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n\
+X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Referrer-Policy: no-referrer\r\n\
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -48,7 +63,16 @@ pub struct AppServer {
     frame_tx: SyncSender<SignalFrame>,
     source_state: Mutex<ActiveSourceState>,
     subscribers: Mutex<Vec<SyncSender<Arc<String>>>>,
+    active_conns: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl AppServer {
@@ -76,6 +100,7 @@ impl AppServer {
             sim,
             frame_tx,
             subscribers: Mutex::new(Vec::new()),
+            active_conns: Arc::new(AtomicUsize::new(0)),
             shutdown: shutdown.clone(),
         });
 
@@ -291,9 +316,20 @@ impl AppServer {
         let _ = listener.set_nonblocking(true);
         while !self.shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _addr)) => {
+                Ok((mut stream, _addr)) => {
+                    let prev = self.active_conns.fetch_add(1, Ordering::Relaxed);
+                    if prev >= MAX_CONCURRENT_CONNS {
+                        self.active_conns.fetch_sub(1, Ordering::Relaxed);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let (code, ct, body) = json_err(503, "server busy");
+                        let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
+                        continue;
+                    }
+                    let guard = ConnGuard(self.active_conns.clone());
                     let srv = self.clone();
                     thread::spawn(move || {
+                        let _guard = guard;
                         let _ = stream.set_nonblocking(false);
                         srv.handle_connection(stream);
                     });
@@ -316,8 +352,21 @@ impl AppServer {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "http-client".into());
 
-        let Ok(req) = read_http_request(&mut stream) else {
-            return;
+        let req = match read_http_request(&mut stream) {
+            Ok(r) => r,
+            Err(HttpReadError::Closed) => return,
+            Err(err) => {
+                let (code, ct, body) = match err {
+                    HttpReadError::PayloadTooLarge => json_err(413, "request body too large"),
+                    HttpReadError::HeaderTooLarge => json_err(431, "request headers too large"),
+                    HttpReadError::BadRequest | HttpReadError::Closed => {
+                        json_err(400, "malformed HTTP request")
+                    }
+                };
+                let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                return;
+            }
         };
 
         if req.method == "GET" && req.path == "/api/stream" {
@@ -331,11 +380,27 @@ impl AppServer {
 
     fn handle_sse(self: &Arc<Self>, mut stream: TcpStream) {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let headers = "HTTP/1.1 200 OK\r\n\
-            Content-Type: text/event-stream\r\n\
-            Cache-Control: no-cache\r\n\
-            Connection: keep-alive\r\n\
-            X-Accel-Buffering: no\r\n\r\n";
+
+        let (tx, rx) = mpsc::sync_channel::<Arc<String>>(4);
+        {
+            let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            if subs.len() >= MAX_SSE_SUBSCRIBERS {
+                drop(subs);
+                let (code, ct, body) = json_err(503, "too many active telemetry streams");
+                let _ = write_http_response(&mut stream, code, ct, body.as_bytes());
+                return;
+            }
+            subs.push(tx);
+        }
+
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream\r\n\
+             Cache-Control: no-cache\r\n\
+             Connection: keep-alive\r\n\
+             X-Accel-Buffering: no\r\n\
+             {SECURITY_HEADERS}\r\n"
+        );
         if stream.write_all(headers.as_bytes()).is_err() {
             return;
         }
@@ -345,9 +410,6 @@ impl AppServer {
         if write!(stream, "data: {init_json}\n\n").is_err() || stream.flush().is_err() {
             return;
         }
-
-        let (tx, rx) = mpsc::sync_channel::<Arc<String>>(4);
-        self.subscribers.lock().unwrap().push(tx);
 
         let mut last_send = Instant::now();
         while !self.shutdown.load(Ordering::Relaxed) {
@@ -373,6 +435,14 @@ impl AppServer {
     }
 
     fn route_request(self: &Arc<Self>, req: &HttpRequest, peer: &str) -> (u16, &'static str, String) {
+        if req.method == "OPTIONS" {
+            return (204, "text/plain; charset=utf-8", String::new());
+        }
+        if matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH") {
+            if let Err(resp) = check_same_origin(req) {
+                return resp;
+            }
+        }
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/") | ("GET", "/index.html") => (200, "text/html; charset=utf-8", INDEX_HTML.into()),
             ("GET", "/styles.css") => (200, "text/css; charset=utf-8", STYLES_CSS.into()),
@@ -408,8 +478,8 @@ impl AppServer {
                 };
                 self.mapper.set_floorplan(fp);
                 let saved = self.mapper.get_floorplan();
-                if let Err(e) = self.store.save_floorplan(&saved) {
-                    return json_err(500, &e);
+                if self.store.save_floorplan(&saved).is_err() {
+                    return json_err(500, "failed to save floorplan");
                 }
                 (200, "application/json", saved.to_json().to_json_string())
             }
@@ -432,8 +502,11 @@ impl AppServer {
                 };
                 let x = j.get_f64("x").unwrap_or(0.0);
                 let y = j.get_f64("y").unwrap_or(0.0);
+                if !x.is_finite() || !y.is_finite() {
+                    return json_err(400, "invalid fingerprint coordinates");
+                }
                 let label = j.get_str("label").unwrap_or("");
-                let mode = self.source_state.lock().unwrap().mode;
+                let mode = self.source_state.lock().unwrap_or_else(|e| e.into_inner()).mode;
 
                 let fp_res = if mode == SourceMode::Simulator {
                     Ok(self.mapper.capture_simulated_fingerprint_at(x, y, label))
@@ -467,6 +540,16 @@ impl AppServer {
                 };
                 let thresh = j.get_f64("motion_threshold");
                 let path_loss = j.get_f64("path_loss_exponent");
+                if let Some(t) = thresh {
+                    if !t.is_finite() {
+                        return json_err(400, "invalid motion_threshold");
+                    }
+                }
+                if let Some(pl) = path_loss {
+                    if !pl.is_finite() {
+                        return json_err(400, "invalid path_loss_exponent");
+                    }
+                }
                 if thresh.is_some() || path_loss.is_some() {
                     let mut fp = self.mapper.get_floorplan();
                     if let Some(t) = thresh {
@@ -479,10 +562,15 @@ impl AppServer {
                     let _ = self.store.save_floorplan(&self.mapper.get_floorplan());
                 }
                 if let Some(mode_str) = j.get_str("mode").filter(|s| !s.is_empty()) {
-                    let mode = SourceMode::from_str(mode_str).unwrap_or(SourceMode::Simulator);
+                    let Some(mode) = SourceMode::from_str(mode_str) else {
+                        return json_err(400, "invalid capture mode");
+                    };
                     let raw_iface = j.get_str("interface").unwrap_or("").trim().to_string();
-                    let udp = j.get_str("udp_addr").unwrap_or("").to_string();
-                    // Reject non-Wi-Fi (e.g. Ethernet) interfaces immediately with HTTP 400.
+                    let udp = j.get_str("udp_addr").unwrap_or("").trim().to_string();
+                    if !udp.is_empty() && !is_valid_udp_addr(&udp) {
+                        return json_err(400, "invalid udp_addr");
+                    }
+                    // Reject non-Wi-Fi (e.g. Ethernet) or syntactically invalid interfaces immediately with HTTP 400.
                     let resolved_iface = if !raw_iface.is_empty()
                         && !raw_iface.eq_ignore_ascii_case("auto")
                     {
@@ -593,7 +681,7 @@ impl AppServer {
                         m.insert("name".into(), Json::Str(name));
                         (200, "application/json", Json::Obj(m).to_json_string())
                     }
-                    Err(e) => json_err(500, &e),
+                    Err(_) => json_err(500, "failed to start recording"),
                 }
             }
 
@@ -617,7 +705,7 @@ impl AppServer {
                 let name = j.get_str("name").unwrap_or("");
                 let frames = match self.store.load_recording(name) {
                     Ok(f) => f,
-                    Err(e) => return json_err(404, &e),
+                    Err(_) => return json_err(404, "recording not found"),
                 };
                 if frames.is_empty() {
                     return json_err(400, "recording has no frames");
@@ -688,19 +776,126 @@ struct HttpRequest {
     method: String,
     path: String,
     query: HashMap<String, String>,
+    headers: HashMap<String, String>,
     body: String,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Err("empty request".into());
+enum HttpReadError {
+    Closed,
+    BadRequest,
+    PayloadTooLarge,
+    HeaderTooLarge,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+fn split_host_port(authority: &str, default_port: &str) -> Option<(String, String)> {
+    let a = authority.trim();
+    if a.is_empty() || a.bytes().any(|b| b <= 0x20 || b == b'/' || b == b'@') {
+        return None;
     }
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    if let Some(rest) = a.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        return Some((format!("[{}]", ip.to_ascii_lowercase()), port.to_string()));
+    }
+    if let Some((h, p)) = a.rsplit_once(':') {
+        if h.contains(':') {
+            return Some((a.to_ascii_lowercase(), default_port.to_string()));
+        }
+        return Some((h.to_ascii_lowercase(), p.to_string()));
+    }
+    Some((a.to_ascii_lowercase(), default_port.to_string()))
+}
+
+fn check_same_origin(req: &HttpRequest) -> Result<(), (u16, &'static str, String)> {
+    if let Some(sfs) = req.headers.get("sec-fetch-site") {
+        let v = sfs.trim().to_ascii_lowercase();
+        if !v.is_empty() && v != "same-origin" && v != "none" {
+            return Err(json_err(403, "cross-origin request blocked"));
+        }
+    }
+    if let Some(origin) = req.headers.get("origin") {
+        let o = origin.trim();
+        let (scheme_port, rest) = if let Some(r) = o.strip_prefix("http://") {
+            ("80", r)
+        } else if let Some(r) = o.strip_prefix("https://") {
+            ("443", r)
+        } else {
+            return Err(json_err(403, "invalid Origin header"));
+        };
+        if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+            return Err(json_err(403, "invalid Origin header"));
+        }
+        let Some((o_host, o_port)) = split_host_port(rest, scheme_port) else {
+            return Err(json_err(403, "invalid Origin header"));
+        };
+        let Some(host_hdr) = req.headers.get("host") else {
+            return Err(json_err(403, "missing Host header"));
+        };
+        let Some((h_host, h_port)) = split_host_port(host_hdr, scheme_port) else {
+            return Err(json_err(403, "invalid Host header"));
+        };
+        let same_host = o_host == h_host || (is_loopback_host(&o_host) && is_loopback_host(&h_host));
+        if !same_host || o_port != h_port {
+            return Err(json_err(403, "cross-origin request blocked"));
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Option<String>, HttpReadError> {
+    let mut buf = Vec::with_capacity(128);
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return Err(HttpReadError::Closed),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len() + take > max_len {
+                return Err(HttpReadError::HeaderTooLarge);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = available.len();
+            if buf.len() + take > max_len {
+                return Err(HttpReadError::HeaderTooLarge);
+            }
+            buf.extend_from_slice(available);
+            reader.consume(take);
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| HttpReadError::BadRequest)
+}
+
+fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
+    let mut reader = BufReader::new(stream);
+    let Some(req_line) = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? else {
+        return Err(HttpReadError::Closed);
+    };
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return Err("malformed request line".into());
+        return Err(HttpReadError::BadRequest);
     }
     let method = parts[0].to_uppercase();
     let raw_target = parts[1];
@@ -709,54 +904,85 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         None => (raw_target.to_string(), HashMap::new()),
     };
 
-    let mut content_length: usize = 0;
+    let mut headers = HashMap::new();
+    let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut header_count = 0;
     loop {
-        let mut line = String::new();
-        let bytes = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if bytes == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? else {
+            break;
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
         header_count += 1;
-        if header_count > 128 {
-            return Err("too many headers".into());
+        if header_count > MAX_HEADERS {
+            return Err(HttpReadError::HeaderTooLarge);
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse::<usize>().unwrap_or(0).min(8 * 1024 * 1024);
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpReadError::BadRequest);
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "content-length" {
+            let parsed = val.parse::<usize>().map_err(|_| HttpReadError::BadRequest)?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(HttpReadError::BadRequest);
+                }
             }
+            if parsed > MAX_BODY_BYTES {
+                return Err(HttpReadError::PayloadTooLarge);
+            }
+            content_length = Some(parsed);
+        } else if key == "transfer-encoding" {
+            if val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else {
+                return Err(HttpReadError::BadRequest);
+            }
+        } else if matches!(key.as_str(), "host" | "origin" | "sec-fetch-site" | "content-type") {
+            headers.insert(key, val.to_string());
         }
+    }
+
+    // Reject HTTP request smuggling attempts carrying both Transfer-Encoding and Content-Length.
+    if is_chunked && content_length.is_some() {
+        return Err(HttpReadError::BadRequest);
     }
 
     let body = if is_chunked {
         let mut buf = Vec::new();
         loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line).is_err() {
-                break;
-            }
-            let size_hex = size_line.trim().split(';').next().unwrap_or("0");
-            let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+            let Some(size_line) = read_bounded_line(&mut reader, 128)? else {
+                return Err(HttpReadError::BadRequest);
+            };
+            let size_hex = size_line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_hex, 16).map_err(|_| HttpReadError::BadRequest)?;
             if size == 0 {
                 break;
             }
-            let mut chunk = vec![0u8; size];
-            if reader.read_exact(&mut chunk).is_err() {
-                break;
+            if size > MAX_BODY_BYTES || buf.len().saturating_add(size) > MAX_BODY_BYTES {
+                return Err(HttpReadError::PayloadTooLarge);
             }
-            buf.extend_from_slice(&chunk);
-            let mut crlf = String::new();
-            let _ = reader.read_line(&mut crlf);
+            let start = buf.len();
+            buf.resize(start + size, 0);
+            reader
+                .read_exact(&mut buf[start..start + size])
+                .map_err(|_| HttpReadError::BadRequest)?;
+            let Some(crlf) = read_bounded_line(&mut reader, 16)? else {
+                return Err(HttpReadError::BadRequest);
+            };
+            if crlf != "\r\n" && crlf != "\n" {
+                return Err(HttpReadError::BadRequest);
+            }
         }
         String::from_utf8_lossy(&buf).to_string()
-    } else if content_length > 0 {
-        let mut buf = vec![0u8; content_length];
-        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    } else if let Some(cl) = content_length.filter(|&n| n > 0) {
+        let mut buf = vec![0u8; cl];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|_| HttpReadError::BadRequest)?;
         String::from_utf8_lossy(&buf).to_string()
     } else {
         String::new()
@@ -766,6 +992,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         method,
         path,
         query,
+        headers,
         body,
     })
 }
@@ -804,8 +1031,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn write_http_response(
-    stream: &mut TcpStream,
+fn write_http_response<W: Write>(
+    stream: &mut W,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -813,8 +1040,13 @@ fn write_http_response(
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
+        204 => "No Content",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     write!(
@@ -822,6 +1054,7 @@ fn write_http_response(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Cache-Control: no-store\r\n\
+         {SECURITY_HEADERS}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -843,6 +1076,7 @@ mod tests {
             method: method.to_string(),
             path: clean_path,
             query,
+            headers: HashMap::new(),
             body: body.to_string(),
         }
     }
@@ -901,6 +1135,108 @@ mod tests {
         let snap_json = srv.current_snapshot().to_json().to_json_string();
         let parsed = json::parse(&snap_json).expect("valid snapshot JSON");
         assert_eq!(parsed.get("capture").and_then(|c| c.get_str("backend")), Some("rust"));
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rust_server_security_hardening() {
+        let tmp = std::env::temp_dir().join(format!("wavemap-rust-sec-{}", now_ms()));
+        let srv = AppServer::new(ServerConfig {
+            data_dir: tmp.to_string_lossy().to_string(),
+            initial_mode: SourceMode::Simulator,
+            interface: String::new(),
+            udp_addr: "127.0.0.1:0".into(),
+            broadcast_hz: 10,
+        })
+        .expect("create server");
+
+        // 1. Cross-origin CSRF via Origin header and Sec-Fetch-Site must be blocked with 403.
+        let mut evil_origin = mk_req("POST", "/api/source", r#"{"mode":"simulator"}"#);
+        evil_origin.headers.insert("host".into(), "127.0.0.1:8080".into());
+        evil_origin.headers.insert("origin".into(), "https://evil.example".into());
+        let (code, _, _) = srv.route_request(&evil_origin, "127.0.0.1");
+        assert_eq!(code, 403, "cross-origin Origin must be blocked");
+
+        let mut evil_port = mk_req("POST", "/api/source", r#"{"mode":"simulator"}"#);
+        evil_port.headers.insert("host".into(), "127.0.0.1:8080".into());
+        evil_port.headers.insert("origin".into(), "http://127.0.0.1:9999".into());
+        let (code, _, _) = srv.route_request(&evil_port, "127.0.0.1");
+        assert_eq!(code, 403, "cross-port loopback Origin must be blocked");
+
+        let mut evil_fetch = mk_req("POST", "/api/source", r#"{"mode":"simulator"}"#);
+        evil_fetch.headers.insert("sec-fetch-site".into(), "cross-site".into());
+        let (code, _, _) = srv.route_request(&evil_fetch, "127.0.0.1");
+        assert_eq!(code, 403, "cross-site Sec-Fetch-Site must be blocked");
+
+        let mut same_origin = mk_req("POST", "/api/calibration/baseline", r#"{"duration_sec":1}"#);
+        same_origin.headers.insert("host".into(), "127.0.0.1:8080".into());
+        same_origin.headers.insert("origin".into(), "http://localhost:8080".into());
+        same_origin.headers.insert("sec-fetch-site".into(), "same-origin".into());
+        let (code, _, _) = srv.route_request(&same_origin, "127.0.0.1");
+        assert_eq!(code, 200, "same-origin loopback request must be allowed");
+
+        // 2. Interface path traversal / flag injection and invalid UDP address rejected with 400.
+        for bad_iface in ["../etc/passwd", "-listall", "en0;id", "wlan0/../../etc", "a_very_long_interface_name"] {
+            let body = format!(r#"{{"mode":"linux_iw","interface":"{bad_iface}"}}"#);
+            let (code, _, _) = srv.route_request(&mk_req("POST", "/api/source", &body), "127.0.0.1");
+            assert_eq!(code, 400, "expected 400 for malicious interface {bad_iface}");
+        }
+        let (code, _, _) = srv.route_request(
+            &mk_req("POST", "/api/source", r#"{"mode":"udp_csi","udp_addr":"bad host:99999"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 400, "expected 400 for invalid udp_addr");
+
+        // 3. Deeply nested JSON rejected cleanly without stack overflow.
+        let deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        let (code, _, _) = srv.route_request(&mk_req("POST", "/api/ingest", &deep), "127.0.0.1");
+        assert_eq!(code, 400);
+
+        // 4. Recording traversal blocked without leaking host filesystem paths.
+        let (code, _, body) = srv.route_request(
+            &mk_req("POST", "/api/recordings/replay", r#"{"name":"../floorplan.json"}"#),
+            "127.0.0.1",
+        );
+        assert_eq!(code, 404);
+        assert!(!body.contains(&tmp.to_string_lossy().to_string()), "must not leak data_dir path: {body}");
+
+        // 5. In-memory HTTP wire parser/writer tests: security headers, 413 body cap, chunked OOM, CL+TE smuggling.
+        let mut resp_bytes = Vec::new();
+        let (code, ct, health_body) = srv.route_request(&mk_req("GET", "/api/health", ""), "127.0.0.1");
+        write_http_response(&mut resp_bytes, code, ct, health_body.as_bytes()).expect("write resp");
+        let resp = String::from_utf8(resp_bytes).expect("utf8 resp");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected health response: {resp}");
+        assert!(resp.contains("Content-Security-Policy: default-src 'self'"));
+        assert!(resp.contains("X-Content-Type-Options: nosniff"));
+        assert!(resp.contains("X-Frame-Options: DENY"));
+        assert!(resp.contains("Referrer-Policy: no-referrer"));
+        assert!(resp.contains("Permissions-Policy:"));
+
+        let oversized_cl = read_http_request(
+            b"POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999\r\n\r\n"
+                .as_slice(),
+        );
+        assert!(matches!(oversized_cl, Err(HttpReadError::PayloadTooLarge)));
+
+        let oversized_chunk = read_http_request(
+            b"POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffff\r\n"
+                .as_slice(),
+        );
+        assert!(matches!(oversized_chunk, Err(HttpReadError::PayloadTooLarge)));
+
+        let smuggling = read_http_request(
+            b"POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}"
+                .as_slice(),
+        );
+        assert!(matches!(smuggling, Err(HttpReadError::BadRequest)));
+
+        let long_header = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", "a".repeat(MAX_HEADER_LINE_BYTES + 128));
+        assert!(matches!(
+            read_http_request(long_header.as_bytes()),
+            Err(HttpReadError::HeaderTooLarge)
+        ));
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&tmp);

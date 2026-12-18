@@ -51,7 +51,36 @@ type targetState struct {
 // Mapper processes incoming SignalFrames into real-time room coverage maps,
 // inferred RF obstructions, Radio Tomographic Imaging (RTI) motion heatmaps,
 // tracked moving targets, and per-room occupancy states.
-const trailRetention = 10 * time.Minute
+const (
+	trailRetention           = 10 * time.Minute
+	maxTrackedSignals        = 512
+	signalEvictAge           = 5 * time.Minute
+	maxFloorplanRooms        = 128
+	maxFloorplanWalls        = 256
+	maxFloorplanAnchors      = 128
+	maxFloorplanFingerprints = 512
+	maxMeshOverrides         = 128
+)
+
+func sanitizeMapperText(raw string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
 
 type fadedTrail struct {
 	id     string
@@ -144,26 +173,52 @@ func NewMapper(fp model.Floorplan) *Mapper {
 func (m *Mapper) SetFloorplan(fp model.Floorplan) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if fp.WidthM <= 0 {
+	if !isFinite(fp.WidthM) || fp.WidthM <= 0 {
 		fp.WidthM = 14
+	} else {
+		fp.WidthM = rfmath.Clamp(fp.WidthM, 2.0, 200.0)
 	}
-	if fp.HeightM <= 0 {
+	if !isFinite(fp.HeightM) || fp.HeightM <= 0 {
 		fp.HeightM = 10
+	} else {
+		fp.HeightM = rfmath.Clamp(fp.HeightM, 2.0, 200.0)
 	}
-	if fp.Calibration.PathLossExponent <= 0 {
+	if !isFinite(fp.Calibration.PathLossExponent) || fp.Calibration.PathLossExponent <= 0 {
 		fp.Calibration.PathLossExponent = 2.65
+	} else {
+		fp.Calibration.PathLossExponent = rfmath.Clamp(fp.Calibration.PathLossExponent, 1.2, 6.0)
 	}
-	if fp.Calibration.DefaultTxPower1m == 0 {
+	if !isFinite(fp.Calibration.DefaultTxPower1m) || fp.Calibration.DefaultTxPower1m == 0 {
 		fp.Calibration.DefaultTxPower1m = -38.0
+	} else {
+		fp.Calibration.DefaultTxPower1m = rfmath.Clamp(fp.Calibration.DefaultTxPower1m, -90.0, 0.0)
 	}
-	if fp.Calibration.MotionThreshold <= 0 {
-		fp.Calibration.MotionThreshold = 0.28
+	if !isFinite(fp.Calibration.MotionThreshold) || fp.Calibration.MotionThreshold <= 0 {
+		fp.Calibration.MotionThreshold = 0.26
+	} else {
+		fp.Calibration.MotionThreshold = rfmath.Clamp(fp.Calibration.MotionThreshold, 0.05, 0.95)
 	}
-	if fp.Calibration.BaselineAlpha <= 0 {
+	if !isFinite(fp.Calibration.BaselineAlpha) || fp.Calibration.BaselineAlpha <= 0 {
 		fp.Calibration.BaselineAlpha = 0.008
+	} else {
+		fp.Calibration.BaselineAlpha = rfmath.Clamp(fp.Calibration.BaselineAlpha, 0.001, 0.25)
 	}
-	if fp.Calibration.GridResolutionM <= 0 {
+	if !isFinite(fp.Calibration.GridResolutionM) || fp.Calibration.GridResolutionM < 0.2 {
 		fp.Calibration.GridResolutionM = 0.4
+	} else {
+		fp.Calibration.GridResolutionM = rfmath.Clamp(fp.Calibration.GridResolutionM, 0.2, 2.0)
+	}
+	if len(fp.Rooms) > maxFloorplanRooms {
+		fp.Rooms = fp.Rooms[:maxFloorplanRooms]
+	}
+	if len(fp.Walls) > maxFloorplanWalls {
+		fp.Walls = fp.Walls[:maxFloorplanWalls]
+	}
+	if len(fp.Anchors) > maxFloorplanAnchors {
+		fp.Anchors = fp.Anchors[:maxFloorplanAnchors]
+	}
+	if len(fp.Fingerprints) > maxFloorplanFingerprints {
+		fp.Fingerprints = fp.Fingerprints[:maxFloorplanFingerprints]
 	}
 	fp.UpdatedAt = time.Now()
 	m.floorplan = fp
@@ -227,20 +282,24 @@ func (m *Mapper) UpdateMeshConfig(autoMesh *bool, maxNodes *int, baseSSID *strin
 		m.maxMeshNodes = n
 	}
 	if baseSSID != nil {
-		m.meshBaseSSID = strings.TrimSpace(*baseSSID)
+		m.meshBaseSSID = sanitizeMapperText(*baseSSID, 64)
 	}
 	if overrideBSSID != "" {
-		k := strings.ToLower(overrideBSSID)
-		switch overrideLayer {
-		case "above", "room", "below":
-			m.meshLayerOverrides[k] = overrideLayer
-			if lk, ok := m.lockedMesh[k]; ok {
-				lk.layer = overrideLayer
-				lk.z = goLayerElevationZ(overrideLayer, lk.isPrimary, k)
+		k := strings.ToLower(sanitizeMapperText(overrideBSSID, 64))
+		if k != "" {
+			switch overrideLayer {
+			case "above", "room", "below":
+				if _, exists := m.meshLayerOverrides[k]; exists || len(m.meshLayerOverrides) < maxMeshOverrides {
+					m.meshLayerOverrides[k] = overrideLayer
+				}
+				if lk, ok := m.lockedMesh[k]; ok {
+					lk.layer = overrideLayer
+					lk.z = goLayerElevationZ(overrideLayer, lk.isPrimary, k)
+				}
+			default:
+				delete(m.meshLayerOverrides, k)
+				delete(m.lockedMesh, k)
 			}
-		default:
-			delete(m.meshLayerOverrides, k)
-			delete(m.lockedMesh, k)
 		}
 	}
 	for len(m.lockedMesh) > m.maxMeshNodes {
@@ -312,9 +371,11 @@ func (m *Mapper) CaptureFingerprint(x, y float64, label string) (model.Fingerpri
 
 	// If multiple simulator sensors exist, adjust simulated survey fingerprint to reflect physical (x, y)
 	// so walk-through room mapping demonstrates accurate spatial signal decay & wall shadowing.
+	x = rfmath.Clamp(x, 0, m.floorplan.WidthM)
+	y = rfmath.Clamp(y, 0, m.floorplan.HeightM)
 	fp := model.Fingerprint{
 		ID:         fmt.Sprintf("fp-%d", time.Now().UnixNano()),
-		Label:      strings.TrimSpace(label),
+		Label:      sanitizeMapperText(label, 64),
 		X:          math.Round(x*100) / 100,
 		Y:          math.Round(y*100) / 100,
 		MeanRSSI:   math.Round((meanSum/float64(len(signalsByBSSID)))*10) / 10,
@@ -323,6 +384,9 @@ func (m *Mapper) CaptureFingerprint(x, y float64, label string) (model.Fingerpri
 		RecordedAt: time.Now(),
 	}
 
+	if len(m.floorplan.Fingerprints) >= maxFloorplanFingerprints {
+		m.floorplan.Fingerprints = m.floorplan.Fingerprints[1:]
+	}
 	m.floorplan.Fingerprints = append(m.floorplan.Fingerprints, fp)
 	m.floorplan.UpdatedAt = time.Now()
 	m.coverageDirty = true
@@ -372,9 +436,11 @@ func (m *Mapper) CaptureSimulatedFingerprintAt(x, y float64, label string) model
 		meanRSSI = math.Round((sum/float64(len(signals)))*10) / 10
 	}
 
+	x = rfmath.Clamp(x, 0, m.floorplan.WidthM)
+	y = rfmath.Clamp(y, 0, m.floorplan.HeightM)
 	fp := model.Fingerprint{
 		ID:         fmt.Sprintf("fp-%d", time.Now().UnixNano()),
-		Label:      strings.TrimSpace(label),
+		Label:      sanitizeMapperText(label, 64),
 		X:          math.Round(x*100) / 100,
 		Y:          math.Round(y*100) / 100,
 		MeanRSSI:   meanRSSI,
@@ -383,6 +449,9 @@ func (m *Mapper) CaptureSimulatedFingerprintAt(x, y float64, label string) model
 		RecordedAt: time.Now(),
 	}
 
+	if len(m.floorplan.Fingerprints) >= maxFloorplanFingerprints {
+		m.floorplan.Fingerprints = m.floorplan.Fingerprints[1:]
+	}
 	m.floorplan.Fingerprints = append(m.floorplan.Fingerprints, fp)
 	m.floorplan.UpdatedAt = time.Now()
 	m.coverageDirty = true
@@ -476,16 +545,42 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	// 1. Update per-link Kalman filters, variance, CSI spectral energy, and motion score.
 	seenInFrame := make(map[string]bool, len(frame.Samples))
 	for _, sm := range frame.Samples {
-		node := sm.SourceNode
+		if !isFinite(sm.RSSI) || sm.RSSI < -120 || sm.RSSI > 0 {
+			continue
+		}
+		node := sanitizeMapperText(sm.SourceNode, 64)
 		if node == "" {
 			node = "local"
 		}
-		bssid := strings.ToLower(sm.BSSID)
+		bssid := strings.ToLower(sanitizeMapperText(sm.BSSID, 64))
+		if bssid == "" {
+			continue
+		}
 		key := node + "|" + bssid
 		seenInFrame[key] = true
 
 		st, ok := m.signals[key]
 		if !ok {
+			if len(m.signals) >= maxTrackedSignals {
+				for k, v := range m.signals {
+					if now.Sub(v.lastSeen) > signalEvictAge {
+						delete(m.signals, k)
+					}
+				}
+				if len(m.signals) >= maxTrackedSignals {
+					oldestKey := ""
+					var oldestTime time.Time
+					for k, v := range m.signals {
+						if oldestKey == "" || v.lastSeen.Before(oldestTime) {
+							oldestKey = k
+							oldestTime = v.lastSeen
+						}
+					}
+					if oldestKey != "" {
+						delete(m.signals, oldestKey)
+					}
+				}
+			}
 			st = &signalTracker{
 				key:          key,
 				sourceNode:   node,

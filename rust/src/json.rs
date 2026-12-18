@@ -210,11 +210,15 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Maximum nested container depth permitted when parsing untrusted JSON.
+const MAX_JSON_DEPTH: usize = 64;
+
 /// Parses a UTF-8 JSON document into a Json value.
 pub fn parse(input: &str) -> Result<Json, String> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     p.skip_ws();
     let val = p.parse_value()?;
@@ -228,6 +232,7 @@ pub fn parse(input: &str) -> Result<Json, String> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -342,15 +347,23 @@ impl<'a> Parser<'a> {
         let num = s
             .parse::<f64>()
             .map_err(|_| format!("invalid number '{}' at {}", s, start))?;
+        if !num.is_finite() {
+            return Err(format!("non-finite number '{}' at {}", s, start));
+        }
         Ok(Json::Num(num))
     }
 
     fn parse_array(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Arr(items));
         }
         loop {
@@ -362,6 +375,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Arr(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
@@ -370,11 +384,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Obj(map));
         }
         loop {
@@ -394,6 +413,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Obj(map));
                 }
                 _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
@@ -416,5 +436,15 @@ mod tests {
         let encoded = parsed.to_json_string();
         let reparsed = parse(&encoded).expect("reparse should succeed");
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_and_non_finite_numbers() {
+        let deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        let err = parse(&deep).expect_err("deep nesting must fail safely");
+        assert!(err.contains("depth"), "unexpected error: {err}");
+
+        assert!(parse("1e9999").is_err(), "overflow float must be rejected");
+        assert!(parse("-1e9999").is_err(), "negative overflow float must be rejected");
     }
 }

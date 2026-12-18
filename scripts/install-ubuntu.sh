@@ -62,6 +62,7 @@ if ! id -u wavemap >/dev/null 2>&1; then
 fi
 mkdir -p /var/lib/wavemap
 chown -R wavemap:wavemap /var/lib/wavemap
+chmod 0700 /var/lib/wavemap
 
 if [[ -f "$ROOT_DIR/deploy/wavemap.service" ]]; then
   echo "Installing systemd unit..."

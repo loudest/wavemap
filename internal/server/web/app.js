@@ -1904,20 +1904,24 @@
     // Vertical Strata Cards (inside Settings Drawer)
     const layers = snap.layers || [];
     el.strataList.innerHTML = layers.map((ly) => {
-      const pct = Math.min(100, Math.round((ly.motion_level || 0) * 100));
-      const fillCol = ly.state === "active" ? "#f43f5e" : ly.state === "subtle" ? "#f59e0b" : "#10b981";
+      const pct = Math.max(0, Math.min(100, Math.round((Number(ly.motion_level) || 0) * 100)));
+      const safeLayer = ly.layer === "above" || ly.layer === "below" ? ly.layer : "room";
+      const safeState = ly.state === "active" || ly.state === "subtle" ? ly.state : "calm";
+      const nodeCount = Math.max(0, Math.round(Number(ly.node_count) || 0));
+      const meanRssi = Number(ly.mean_rssi);
+      const fillCol = safeState === "active" ? "#f43f5e" : safeState === "subtle" ? "#f59e0b" : "#10b981";
       const nodeNoun = state.autoMesh
-        ? (ly.node_count === 1 ? "mesh AP" : "mesh APs")
-        : (ly.node_count === 1 ? "router" : "routers");
+        ? (nodeCount === 1 ? "mesh AP" : "mesh APs")
+        : (nodeCount === 1 ? "router" : "routers");
       return `
-        <div class="room-card layer-${ly.layer} state-${ly.state}">
+        <div class="room-card layer-${safeLayer} state-${safeState}">
           <div class="room-top">
             <span class="room-name">${escapeHTML(ly.label)}</span>
-            <span class="room-badge ${ly.state}">${ly.state}</span>
+            <span class="room-badge ${safeState}">${escapeHTML(safeState)}</span>
           </div>
           <div class="room-meta mono">
-            <span>${ly.node_count} ${nodeNoun} | Mot ${pct}%</span>
-            <span>${ly.node_count > 0 ? ly.mean_rssi.toFixed(0) + " dBm" : "--"}</span>
+            <span>${nodeCount} ${nodeNoun} | Mot ${pct}%</span>
+            <span>${nodeCount > 0 && Number.isFinite(meanRssi) ? meanRssi.toFixed(0) + " dBm" : "--"}</span>
           </div>
           <div class="meter"><div class="meter-fill" style="width:${pct}%;background:${fillCol};"></div></div>
         </div>
@@ -1932,15 +1936,17 @@
           const sqCol = mn.is_primary ? "#0ea5e9" : mn.layer === "above" ? "#a855f7" : mn.layer === "below" ? "#f59e0b" : "#06b6d4";
           const rolePrefix = mn.is_primary ? (state.autoMesh ? "[MAIN] " : "[ROUTER] ") : "";
           const genTag = mn.wifi_gen ? ` | ${mn.wifi_gen}` : "";
+          const chLabel = Number.isFinite(Number(mn.channel)) && Number(mn.channel) > 0 ? String(Math.round(Number(mn.channel))) : "-";
+          const rssiLabel = Number.isFinite(Number(mn.rssi)) ? Number(mn.rssi).toFixed(0) : "--";
           return `
           <div class="mesh-card ${mn.is_primary ? "primary" : ""}">
             <div class="mesh-head">
               <span class="mesh-title" title="${escapeHTML(mn.bssid)}"><i class="mesh-hud-sq" style="display:inline-block;background:${sqCol};margin-right:5px;vertical-align:middle;"></i>${rolePrefix}${escapeHTML(mn.ssid)}</span>
-              <span class="mono" style="font-size:10px;color:#7dd3fc;">${mn.rssi.toFixed(0)} dBm</span>
+              <span class="mono" style="font-size:10px;color:#7dd3fc;">${rssiLabel} dBm</span>
             </div>
             <div class="mesh-loc mono" title="${escapeHTML(loc.fullTag)}">Loc: ${escapeHTML(loc.fullTag)}</div>
             <div class="mesh-sub mono">
-              <span>${mn.band} ch${mn.channel || "-"}${escapeHTML(genTag)}</span>
+              <span>${escapeHTML(mn.band || "")} ch${escapeHTML(chLabel)}${escapeHTML(genTag)}</span>
               <span class="layer-pills">
                 <button class="layer-pill ${mn.layer === "above" ? "active-above" : ""}" data-ov-bssid="${escapeHTML(mn.bssid)}" data-ov-layer="above">Up</button>
                 <button class="layer-pill ${mn.layer === "room" ? "active-room" : ""}" data-ov-bssid="${escapeHTML(mn.bssid)}" data-ov-layer="room">Rm</button>
@@ -2001,9 +2007,10 @@
       ? `<div class="hint">Room is calm. Movement detections will appear here.</div>`
       : evs.slice(0, 16).map((ev) => {
           const ts = new Date(ev.timestamp).toLocaleTimeString([], { hour12: false });
+          const safeSev = ev.severity === "alert" || ev.severity === "warn" ? ev.severity : "info";
           return `
-            <div class="event-item sev-${ev.severity}">
-              <span class="event-time mono">${ts}</span>
+            <div class="event-item sev-${safeSev}">
+              <span class="event-time mono">${escapeHTML(ts)}</span>
               <span>${escapeHTML(ev.message)}</span>
             </div>
           `;
@@ -2011,11 +2018,13 @@
   }
 
   function escapeHTML(str) {
-    return String(str || "")
+    return String(str == null ? "" : str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;")
+      .replace(/\//g, "&#x2F;");
   }
 
   // ---------- Camera Presets & Smooth 2D/3D Switching ----------

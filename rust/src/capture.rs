@@ -1,5 +1,5 @@
 use std::fs;
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +7,62 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
+
+const MAX_SAMPLES_PER_FRAME: usize = 256;
+const MAX_CSI_SUBCARRIERS: usize = 512;
+const MAX_UDP_PACKET_BYTES: usize = 65_535;
+
+/// Validates strict network interface syntax (IFNAMSIZ <= 15, leading alphanumeric,
+/// no path separators, traversal sequences, NUL bytes, whitespace, or leading dashes).
+pub fn is_valid_interface_name(iface: &str) -> bool {
+    let name = iface.trim();
+    if name.is_empty() || name.len() > 15 || name.contains("..") {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates a UDP bind/listen address (`:port`, `ip:port`, `[ipv6]:port`, or `localhost:port`)
+/// without performing DNS resolution.
+pub fn is_valid_udp_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+        return false;
+    }
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().is_ok()
+}
+
+/// Strips ASCII control characters and bounds untrusted external labels (SSIDs, nodes, BSSIDs).
+pub fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| c >= ' ' && c != '\x7f')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
 
 use crate::model::{
     Anchor, Floorplan, Point2D, SignalFrame, SignalSample, SimPerson, SimulatorState, SourceMode,
@@ -29,7 +85,7 @@ pub fn detect_wireless_interfaces() -> Vec<String> {
 /// is a real IEEE 802.11 Wi-Fi interface and NOT Ethernet, loopback, bridge, or virtual.
 pub fn is_linux_sysfs_wifi(sys_net_dir: &Path, iface: &str) -> bool {
     let name = iface.trim();
-    if name.is_empty() || name == "lo" || name.contains('/') || name.contains("..") {
+    if !is_valid_interface_name(name) || name == "lo" {
         return false;
     }
     let base = sys_net_dir.join(name);
@@ -56,6 +112,9 @@ pub fn is_linux_sysfs_wifi(sys_net_dir: &Path, iface: &str) -> bool {
 }
 
 fn classify_linux_non_wifi(sys_net_dir: &Path, iface: &str) -> String {
+    if !is_valid_interface_name(iface) {
+        return "invalid interface name".to_string();
+    }
     let base = sys_net_dir.join(iface);
     if base.exists() {
         if let Ok(uevent) = fs::read_to_string(base.join("uevent")) {
@@ -124,6 +183,10 @@ pub fn validate_linux_wifi_interface_in(sys_net_dir: &Path, requested: &str) -> 
         );
     }
 
+    if !is_valid_interface_name(req) {
+        return Err("invalid Wi-Fi interface name".to_string());
+    }
+
     if is_linux_sysfs_wifi(sys_net_dir, req) {
         return Ok(req.to_string());
     }
@@ -160,9 +223,13 @@ pub fn validate_linux_wifi_interface(requested: &str) -> Result<String, String> 
 }
 
 /// Validates a user-requested interface for a capture mode on the current OS so Ethernet
-/// interfaces are rejected cleanly before switching capture sources.
+/// or syntactically invalid interfaces are rejected cleanly before switching capture sources.
 pub fn validate_source_wifi_interface(mode: SourceMode, iface: &str) -> Result<String, String> {
     let trimmed = iface.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") && !is_valid_interface_name(trimmed)
+    {
+        return Err("invalid Wi-Fi interface name".to_string());
+    }
     match mode {
         SourceMode::MacOSWifi if cfg!(target_os = "macos") => {
             crate::macos_wifi::validate_macos_wifi_interface(trimmed)
@@ -362,7 +429,7 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
                 has_rssi = true;
             }
         } else if let Some(v) = trimmed.strip_prefix("SSID:") {
-            s.ssid = v.trim().to_string();
+            s.ssid = sanitize_untrusted_text(v, 64);
         } else if let Some(v) = trimmed.strip_prefix("DS Parameter set: channel") {
             if let Ok(ch) = v.trim().split_whitespace().next().unwrap_or("").parse::<i32>() {
                 s.channel = ch;
@@ -427,7 +494,7 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
         } else if trimmed.starts_with("MLD addr:") {
             is_mld = true;
         } else if let Some(v) = trimmed.strip_prefix("SSID:") {
-            root_ssid = v.trim().to_string();
+            root_ssid = sanitize_untrusted_text(v, 64);
         } else if let Some(mac) = extract_link_bssid(trimmed) {
             if let Some(prev) = cur_mlo.take() {
                 mlo_links.push(prev);
@@ -540,7 +607,7 @@ pub fn parse_nmcli(raw: &str, source_node: &str) -> Vec<SignalSample> {
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0);
         let mut ch = rest[n - 3].trim().parse::<i32>().unwrap_or(0);
-        let mut ssid = rest[..n - 3].join(":");
+        let mut ssid = sanitize_untrusted_text(&rest[..n - 3].join(":"), 64);
         if ssid.is_empty() {
             ssid = "<hidden>".to_string();
         }
@@ -669,8 +736,11 @@ pub fn parse_proc_wireless(raw: &str, filter_iface: &str, source_node: &str) -> 
 
 /// Parses a UDP or HTTP JSON telemetry packet containing a single sample or batch `samples[]`.
 pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFrame> {
+    if payload.len() > MAX_UDP_PACKET_BYTES {
+        return None;
+    }
     let j = crate::json::parse(payload).ok()?;
-    let node = j
+    let raw_node = j
         .get_str("source_node")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -682,55 +752,86 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| fallback_node.to_string())
         });
+    let node = sanitize_untrusted_text(&raw_node, 64);
+    let node = if node.is_empty() {
+        "udp-node".to_string()
+    } else {
+        node
+    };
 
     let mut samples = Vec::new();
     if let Some(arr) = j.get("samples").and_then(|v| v.as_arr()) {
-        for item in arr {
+        for item in arr.iter().take(MAX_SAMPLES_PER_FRAME) {
             if let Some(mut sm) = SignalSample::from_json(item) {
-                if sm.bssid.is_empty() {
+                sm.bssid = sanitize_untrusted_text(&sm.bssid, 64).to_lowercase();
+                if sm.bssid.is_empty()
+                    || !sm.rssi.is_finite()
+                    || sm.rssi < -120.0
+                    || sm.rssi > 0.0
+                {
                     continue;
                 }
+                sm.ssid = sanitize_untrusted_text(&sm.ssid, 64);
+                sm.wifi_gen = sanitize_untrusted_text(&sm.wifi_gen, 24);
+                sm.source_node = sanitize_untrusted_text(&sm.source_node, 64);
                 if sm.source_node.is_empty() {
                     sm.source_node = node.clone();
                 }
-                if sm.noise == 0.0 {
+                if !sm.noise.is_finite() || sm.noise == 0.0 || sm.noise < -120.0 || sm.noise > -10.0 {
                     sm.noise = -95.0;
                 }
                 if sm.channel == 0 && sm.freq_mhz > 0 {
                     sm.channel = freq_mhz_to_channel(sm.freq_mhz);
                 }
-                if sm.link_quality == 0.0 {
+                sm.csi.retain(|v| v.is_finite());
+                if sm.csi.len() > MAX_CSI_SUBCARRIERS {
+                    sm.csi.truncate(MAX_CSI_SUBCARRIERS);
+                }
+                if !sm.link_quality.is_finite() || sm.link_quality == 0.0 {
                     sm.link_quality = rssi_to_quality(sm.rssi);
+                } else {
+                    sm.link_quality = clamp(sm.link_quality, 0.0, 1.0);
                 }
                 samples.push(sm);
             }
         }
     } else if let (Some(bssid), Some(rssi)) = (j.get_str("bssid"), j.get_f64("rssi")) {
-        let freq = j.get_i64("freq_mhz").unwrap_or(0) as i32;
-        let mut ch = j.get_i64("channel").unwrap_or(0) as i32;
+        let clean_bssid = sanitize_untrusted_text(bssid, 64).to_lowercase();
+        if clean_bssid.is_empty() || !rssi.is_finite() || rssi < -120.0 || rssi > 0.0 {
+            return None;
+        }
+        let freq = j.get_i64("freq_mhz").unwrap_or(0).clamp(0, 10_000) as i32;
+        let mut ch = j.get_i64("channel").unwrap_or(0).clamp(0, 300) as i32;
         if ch == 0 && freq > 0 {
             ch = freq_mhz_to_channel(freq);
         }
         let mut noise = j.get_f64("noise").unwrap_or(-95.0);
-        if noise == 0.0 {
+        if !noise.is_finite() || noise == 0.0 || noise < -120.0 || noise > -10.0 {
             noise = -95.0;
         }
-        let ssid = j
-            .get_str("ssid")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("csi-link")
-            .to_string();
-        let csi = j
+        let ssid_clean = sanitize_untrusted_text(j.get_str("ssid").unwrap_or(""), 64);
+        let ssid = if ssid_clean.is_empty() {
+            "csi-link".to_string()
+        } else {
+            ssid_clean
+        };
+        let csi: Vec<f64> = j
             .get("csi")
             .and_then(|v| v.as_arr())
-            .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+            .map(|arr| {
+                arr.iter()
+                    .take(MAX_CSI_SUBCARRIERS)
+                    .filter_map(|x| x.as_f64())
+                    .filter(|v| v.is_finite())
+                    .collect()
+            })
             .unwrap_or_default();
         samples.push(SignalSample {
-            bssid: bssid.to_lowercase(),
+            bssid: clean_bssid,
             ssid,
             channel: ch,
             freq_mhz: freq,
-            wifi_gen: j.get_str("wifi_gen").unwrap_or("").to_string(),
+            wifi_gen: sanitize_untrusted_text(j.get_str("wifi_gen").unwrap_or(""), 24),
             rssi,
             noise,
             link_quality: rssi_to_quality(rssi),
@@ -743,11 +844,12 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
         return None;
     }
 
-    let iface = j
-        .get_str("interface")
-        .filter(|s| !s.is_empty())
-        .unwrap_or("udp")
-        .to_string();
+    let iface_clean = sanitize_untrusted_text(j.get_str("interface").unwrap_or(""), 32);
+    let iface = if iface_clean.is_empty() {
+        "udp".to_string()
+    } else {
+        iface_clean
+    };
 
     Some(SignalFrame {
         timestamp_ms: now_ms(),
@@ -1200,7 +1302,7 @@ pub fn run_udp_csi_loop(
     let bind_addr = if udp_addr.starts_with(':') {
         format!("0.0.0.0{udp_addr}")
     } else if udp_addr.is_empty() {
-        "0.0.0.0:5500".to_string()
+        "127.0.0.1:5500".to_string()
     } else {
         udp_addr.clone()
     };
@@ -1385,7 +1487,9 @@ impl SimulatorController {
             inner.auto_walk = aw;
         }
         if let Some(s) = speed_scale {
-            inner.speed_scale = clamp(s, 0.2, 3.0);
+            if s.is_finite() {
+                inner.speed_scale = clamp(s, 0.2, 3.0);
+            }
         }
         if let Some(n) = person_count {
             set_person_count_inner(&mut inner, n);
@@ -1393,7 +1497,10 @@ impl SimulatorController {
     }
 
     pub fn move_primary_walker(&self, x: f64, y: f64, immediate: bool, fp: &Floorplan) {
-        let mut inner = self.inner.lock().unwrap();
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.walkers.is_empty() {
             set_person_count_inner(&mut inner, 1);
         }

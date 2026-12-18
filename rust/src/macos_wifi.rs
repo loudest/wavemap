@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::capture::SourceHealth;
+use crate::capture::{SourceHealth, is_valid_interface_name, sanitize_untrusted_text};
 use crate::json;
 use crate::model::{SignalFrame, SignalSample, SourceMode, now_ms};
 use crate::rfmath::rssi_to_quality;
@@ -82,10 +82,12 @@ pub fn list_macos_preferred_ssids(iface: &str) -> Vec<String> {
             Some(d) => d,
             None => return Vec::new(),
         }
-    } else {
+    } else if is_valid_interface_name(iface) {
         iface.to_string()
+    } else {
+        return Vec::new();
     };
-    let Ok(out) = Command::new("networksetup")
+    let Ok(out) = Command::new("/usr/sbin/networksetup")
         .args(["-listpreferredwirelessnetworks", &resolved])
         .output()
     else {
@@ -103,16 +105,16 @@ pub fn parse_preferred_ssids(raw: &str) -> Vec<String> {
         if idx == 0 && line.to_ascii_lowercase().contains("preferred networks") {
             continue;
         }
-        let name = line.trim();
+        let name = sanitize_untrusted_text(line, 64);
         if name.is_empty()
-            || is_redacted(name)
+            || is_redacted(&name)
             || name.starts_with("AuthorizationCreate")
             || name.starts_with("Error:")
         {
             continue;
         }
-        if !out.iter().any(|x| x == name) {
-            out.push(name.to_string());
+        if !out.iter().any(|x| x == &name) {
+            out.push(name);
         }
     }
     out
@@ -125,32 +127,34 @@ pub fn detect_macos_active_ssid(iface: &str) -> Option<String> {
     }
     let resolved = if iface.is_empty() || iface == "auto" {
         detect_macos_wireless_interfaces().into_iter().next()?
-    } else {
+    } else if is_valid_interface_name(iface) {
         iface.to_string()
+    } else {
+        return None;
     };
-    if let Ok(out) = Command::new("networksetup")
+    if let Ok(out) = Command::new("/usr/sbin/networksetup")
         .args(["-getairportnetwork", &resolved])
         .output()
     {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some((_, rhs)) = text.split_once("Current Wi-Fi Network:") {
-                let s = rhs.trim();
-                if !s.is_empty() && !is_redacted(s) {
-                    return Some(s.to_string());
+                let s = sanitize_untrusted_text(rhs, 64);
+                if !s.is_empty() && !is_redacted(&s) {
+                    return Some(s);
                 }
             }
         }
     }
-    if let Ok(out) = Command::new("ipconfig").args(["getsummary", &resolved]).output() {
+    if let Ok(out) = Command::new("/usr/sbin/ipconfig").args(["getsummary", &resolved]).output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 let t = line.trim();
                 if let Some(rest) = t.strip_prefix("SSID :") {
-                    let s = rest.trim();
-                    if !s.is_empty() && !is_redacted(s) {
-                        return Some(s.to_string());
+                    let s = sanitize_untrusted_text(rest, 64);
+                    if !s.is_empty() && !is_redacted(&s) {
+                        return Some(s);
                     }
                 }
             }
@@ -274,6 +278,10 @@ pub fn validate_macos_wifi_interface_with(
         );
     }
 
+    if !is_valid_interface_name(req) {
+        return Err("invalid Wi-Fi interface name".to_string());
+    }
+
     if wifi_ifaces.iter().any(|w| w == req) {
         return Ok(req.to_string());
     }
@@ -292,7 +300,7 @@ pub fn validate_macos_wifi_interface_with(
 
 #[cfg(target_os = "macos")]
 fn list_macos_hardware_ports() -> Vec<MacHardwarePort> {
-    let Ok(out) = Command::new("networksetup")
+    let Ok(out) = Command::new("/usr/sbin/networksetup")
         .arg("-listallhardwareports")
         .output()
     else {
@@ -388,14 +396,15 @@ pub fn parse_system_profiler_json(
                         cur.get_str("spairport_network_phymode").unwrap_or(""),
                         &band,
                     );
-                    let raw_name = cur.get_str("_name").unwrap_or("");
+                    let raw_name = sanitize_untrusted_text(cur.get_str("_name").unwrap_or(""), 64);
                     let btag = band_short_tag(&band);
                     let bssid = cur
                         .get_str("spairport_network_bssid")
+                        .map(|s| sanitize_untrusted_text(s, 64))
                         .filter(|s| !s.is_empty() && !is_redacted(s))
                         .map(|s| s.to_lowercase())
                         .unwrap_or_else(|| format!("mac:{iface_name}:connected:{btag}:ch{ch}"));
-                    let ssid = if raw_name.is_empty() || is_redacted(raw_name) {
+                    let ssid = if raw_name.is_empty() || is_redacted(&raw_name) {
                         format!("Connected AP (Ch{ch} {band})")
                     } else {
                         format!("{raw_name} (connected)")
@@ -435,8 +444,12 @@ pub fn parse_system_profiler_json(
                         net.get_str("spairport_network_phymode").unwrap_or(""),
                         &band,
                     );
-                    let raw_name = net.get_str("_name").unwrap_or("").to_string();
-                    let raw_bssid = net.get_str("spairport_network_bssid").unwrap_or("").to_lowercase();
+                    let raw_name = sanitize_untrusted_text(net.get_str("_name").unwrap_or(""), 64);
+                    let raw_bssid = sanitize_untrusted_text(
+                        net.get_str("spairport_network_bssid").unwrap_or(""),
+                        64,
+                    )
+                    .to_lowercase();
                     let sec = short_security(net.get_str("spairport_security_mode").unwrap_or(""));
                     parsed_others.push((ch, band, width, sec, wifi_gen, raw_name, raw_bssid, rssi, noise));
                 }
@@ -982,6 +995,7 @@ mod corewlan {
     use std::mem::transmute;
 
     use super::{RawMacAp, channel_to_freq_mhz, is_redacted};
+    use crate::capture::sanitize_untrusted_text;
     use crate::model::SignalSample;
     use crate::rfmath::rssi_to_quality;
 
@@ -1078,7 +1092,9 @@ mod corewlan {
         if ns_cls.is_null() {
             return std::ptr::null_mut();
         }
-        let c = CString::new(s).unwrap();
+        let Ok(c) = CString::new(s) else {
+            return std::ptr::null_mut();
+        };
         let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
             unsafe { transmute(objc_msgSend as *const ()) };
         unsafe { f(ns_cls, sel("stringWithUTF8String:"), c.as_ptr()) }
@@ -1217,10 +1233,15 @@ mod corewlan {
                 let phy_num = msg0_isize(iface, "activePHYMode");
                 let wifi_gen = phy_mode_to_wifi_gen(phy_num, band).to_string();
 
-                let raw_ssid = nsstring_to_string(msg0_ptr(iface, "ssid")).unwrap_or_default();
-                let raw_bssid = nsstring_to_string(msg0_ptr(iface, "bssid"))
-                    .unwrap_or_default()
-                    .to_lowercase();
+                let raw_ssid = sanitize_untrusted_text(
+                    &nsstring_to_string(msg0_ptr(iface, "ssid")).unwrap_or_default(),
+                    64,
+                );
+                let raw_bssid = sanitize_untrusted_text(
+                    &nsstring_to_string(msg0_ptr(iface, "bssid")).unwrap_or_default(),
+                    64,
+                )
+                .to_lowercase();
 
                 let btag = super::band_short_tag(band);
                 let bssid = if !raw_bssid.is_empty() && !is_redacted(&raw_bssid) {
@@ -1314,10 +1335,15 @@ mod corewlan {
                         let width = channel_width_label(msg0_isize(chan_obj, "channelWidth"));
                         let wifi_gen = detect_network_wifi_gen(net, band);
                         let beacon = msg0_isize(net, "beaconInterval");
-                        let raw_ssid = nsstring_to_string(msg0_ptr(net, "ssid")).unwrap_or_default();
-                        let raw_bssid = nsstring_to_string(msg0_ptr(net, "bssid"))
-                            .unwrap_or_default()
-                            .to_lowercase();
+                        let raw_ssid = sanitize_untrusted_text(
+                            &nsstring_to_string(msg0_ptr(net, "ssid")).unwrap_or_default(),
+                            64,
+                        );
+                        let raw_bssid = sanitize_untrusted_text(
+                            &nsstring_to_string(msg0_ptr(net, "bssid")).unwrap_or_default(),
+                            64,
+                        )
+                        .to_lowercase();
                         raw_list.push(RawMacAp {
                             channel: ch,
                             band: band.to_string(),

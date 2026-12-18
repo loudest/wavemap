@@ -102,7 +102,7 @@ func (s *SimulatorSource) UpdateControls(paused *bool, autoWalk *bool, speedScal
 	if autoWalk != nil {
 		s.autoWalk = *autoWalk
 	}
-	if speedScale != nil {
+	if speedScale != nil && !math.IsNaN(*speedScale) && !math.IsInf(*speedScale, 0) {
 		s.speedScale = rfmath.Clamp(*speedScale, 0.2, 3.0)
 	}
 	if personCount != nil {
@@ -112,6 +112,9 @@ func (s *SimulatorSource) UpdateControls(paused *bool, autoWalk *bool, speedScal
 
 // MovePrimaryWalker guides the first simulated person toward (x, y) on the floorplan.
 func (s *SimulatorSource) MovePrimaryWalker(x, y float64, immediate bool) {
+	if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.walkers) == 0 {

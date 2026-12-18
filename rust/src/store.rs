@@ -26,9 +26,34 @@ impl RecordingInfo {
     }
 }
 
+const MAX_RECORDING_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_REPLAY_FRAMES: usize = 20_000;
+const MAX_RECORDING_PREFIX_LEN: usize = 48;
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) {}
+
+fn is_safe_recording_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || !name.ends_with(".jsonl") {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 struct RecorderState {
     file: Option<File>,
     name: String,
+    bytes_written: u64,
 }
 
 pub struct Store {
@@ -46,12 +71,15 @@ impl Store {
         };
         let record_dir = base.join("recordings");
         fs::create_dir_all(&record_dir).map_err(|e| format!("create data dir: {e}"))?;
+        set_mode(&base, 0o700);
+        set_mode(&record_dir, 0o700);
         Ok(Self {
             data_dir: base,
             record_dir,
             rec: Mutex::new(RecorderState {
                 file: None,
                 name: String::new(),
+                bytes_written: 0,
             }),
         })
     }
@@ -81,11 +109,12 @@ impl Store {
         let data = copy.to_json().to_json_pretty();
         let tmp = self.data_dir.join("floorplan.json.tmp");
         fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        set_mode(&tmp, 0o600);
         fs::rename(&tmp, self.floorplan_path()).map_err(|e| e.to_string())
     }
 
     pub fn start_recording(&self, label: &str) -> Result<String, String> {
-        let mut st = self.rec.lock().unwrap();
+        let mut st = self.rec.lock().unwrap_or_else(|e| e.into_inner());
         if st.file.is_some() {
             return Ok(st.name.clone());
         }
@@ -99,31 +128,49 @@ impl Store {
                     '-'
                 }
             })
+            .take(MAX_RECORDING_PREFIX_LEN)
             .collect();
-        let prefix = if safe.is_empty() { "capture" } else { &safe };
+        let trimmed = safe.trim_matches('-');
+        let prefix = if trimmed.is_empty() { "capture" } else { trimmed };
         let name = format!("{prefix}-{}.jsonl", now_ms() / 1000);
-        let f = File::create(self.record_dir.join(&name)).map_err(|e| e.to_string())?;
+        let full_path = self.record_dir.join(&name);
+        let f = File::create(&full_path).map_err(|e| e.to_string())?;
+        set_mode(&full_path, 0o600);
         st.file = Some(f);
         st.name = name.clone();
+        st.bytes_written = 0;
         Ok(name)
     }
 
     pub fn append_frame(&self, frame: &SignalFrame) {
-        let mut st = self.rec.lock().unwrap();
+        let mut st = self.rec.lock().unwrap_or_else(|e| e.into_inner());
+        if st.file.is_none() {
+            return;
+        }
+        let line = frame.to_json().to_json_string();
+        let add_bytes = line.len() as u64 + 1;
+        if st.bytes_written.saturating_add(add_bytes) > MAX_RECORDING_BYTES {
+            st.file = None;
+            st.name.clear();
+            st.bytes_written = 0;
+            return;
+        }
         if let Some(ref mut f) = st.file {
-            let line = frame.to_json().to_json_string();
-            let _ = writeln!(f, "{line}");
+            if writeln!(f, "{line}").is_ok() {
+                st.bytes_written = st.bytes_written.saturating_add(add_bytes);
+            }
         }
     }
 
     pub fn stop_recording(&self) -> String {
-        let mut st = self.rec.lock().unwrap();
+        let mut st = self.rec.lock().unwrap_or_else(|e| e.into_inner());
         st.file = None;
+        st.bytes_written = 0;
         std::mem::take(&mut st.name)
     }
 
     pub fn recording_status(&self) -> (bool, String) {
-        let st = self.rec.lock().unwrap();
+        let st = self.rec.lock().unwrap_or_else(|e| e.into_inner());
         (st.file.is_some(), st.name.clone())
     }
 
@@ -159,17 +206,24 @@ impl Store {
     }
 
     pub fn load_recording(&self, name: &str) -> Result<Vec<SignalFrame>, String> {
-        let clean = Path::new(name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| "invalid recording name".to_string())?;
-        if !clean.ends_with(".jsonl") {
+        if !is_safe_recording_filename(name) {
             return Err("invalid recording name".to_string());
         }
-        let file = File::open(self.record_dir.join(clean)).map_err(|e| e.to_string())?;
+        let path = self.record_dir.join(name);
+        let meta = fs::symlink_metadata(&path).map_err(|_| "recording not found".to_string())?;
+        if !meta.file_type().is_file() || meta.len() > MAX_RECORDING_BYTES {
+            return Err("invalid recording file".to_string());
+        }
+        let file = File::open(&path).map_err(|_| "recording not found".to_string())?;
         let reader = BufReader::new(file);
         let mut frames = Vec::new();
         for line in reader.lines().map_while(Result::ok) {
+            if frames.len() >= MAX_REPLAY_FRAMES {
+                break;
+            }
+            if line.len() > 256 * 1024 {
+                continue;
+            }
             if let Ok(j) = json::parse(&line) {
                 if let Some(fr) = SignalFrame::from_json(&j) {
                     frames.push(fr);

@@ -50,7 +50,7 @@ build-linux:
 	@./scripts/build.sh --linux
 
 run: build
-	./$(DIST_DIR)/$(APP_NAME) --listen :8080 --mode auto
+	./$(DIST_DIR)/$(APP_NAME) --listen 127.0.0.1:8080 --mode auto
 
 clean:
 	rm -rf $(DIST_DIR) rust/target

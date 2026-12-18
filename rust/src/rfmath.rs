@@ -1,7 +1,10 @@
 use crate::model::{Room, Wall};
 
 pub fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
-    v.max(lo).min(hi)
+    if !v.is_finite() {
+        return lo;
+    }
+    v.clamp(lo, hi)
 }
 
 pub fn round1(v: f64) -> f64 {

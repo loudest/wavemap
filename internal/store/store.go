@@ -14,14 +14,38 @@ import (
 	"wavemap/internal/model"
 )
 
+const (
+	maxRecordingBytes     = 50 * 1024 * 1024
+	maxReplayFrames       = 20000
+	maxRecordingPrefixLen = 48
+)
+
+func isSafeRecordingFilename(name string) bool {
+	if name == "" || len(name) > 128 || !strings.HasSuffix(name, ".jsonl") {
+		return false
+	}
+	if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // Store manages floorplan JSON persistence and RF session JSONL recordings.
 type Store struct {
-	dataDir    string
-	recordDir  string
-	mu         sync.Mutex
-	recFile    *os.File
-	recName    string
-	recEncoder *json.Encoder
+	dataDir      string
+	recordDir    string
+	mu           sync.Mutex
+	recFile      *os.File
+	recName      string
+	recBytes     int64
+	recEncoder   *json.Encoder
 }
 
 // RecordingInfo describes a saved RF capture log.
@@ -37,9 +61,11 @@ func NewStore(dataDir string) (*Store, error) {
 		dataDir = "./data"
 	}
 	recDir := filepath.Join(dataDir, "recordings")
-	if err := os.MkdirAll(recDir, 0o755); err != nil {
+	if err := os.MkdirAll(recDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
+	_ = os.Chmod(dataDir, 0o700)
+	_ = os.Chmod(recDir, 0o700)
 	return &Store{
 		dataDir:   dataDir,
 		recordDir: recDir,
@@ -81,7 +107,7 @@ func (s *Store) SaveFloorplan(fp model.Floorplan) error {
 		return err
 	}
 	tmp := s.floorplanPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, s.floorplanPath())
@@ -100,16 +126,21 @@ func (s *Store) StartRecording(label string) (string, error) {
 		}
 		return '-'
 	}, strings.TrimSpace(label))
+	if len(safe) > maxRecordingPrefixLen {
+		safe = safe[:maxRecordingPrefixLen]
+	}
+	safe = strings.Trim(safe, "-")
 	if safe == "" {
 		safe = "capture"
 	}
 	name := fmt.Sprintf("%s-%s.jsonl", safe, time.Now().Format("20060102-150405"))
-	f, err := os.Create(filepath.Join(s.recordDir, name))
+	f, err := os.OpenFile(filepath.Join(s.recordDir, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", err
 	}
 	s.recFile = f
 	s.recName = name
+	s.recBytes = 0
 	s.recEncoder = json.NewEncoder(f)
 	return name, nil
 }
@@ -118,10 +149,26 @@ func (s *Store) StartRecording(label string) (string, error) {
 func (s *Store) AppendFrame(frame model.SignalFrame) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.recEncoder == nil {
+	if s.recFile == nil {
 		return
 	}
-	_ = s.recEncoder.Encode(frame)
+	line, err := json.Marshal(frame)
+	if err != nil {
+		return
+	}
+	addBytes := int64(len(line) + 1)
+	if s.recBytes+addBytes > maxRecordingBytes {
+		_ = s.recFile.Close()
+		s.recFile = nil
+		s.recEncoder = nil
+		s.recName = ""
+		s.recBytes = 0
+		return
+	}
+	line = append(line, '\n')
+	if n, err := s.recFile.Write(line); err == nil {
+		s.recBytes += int64(n)
+	}
 }
 
 // StopRecording closes the active recording file.
@@ -136,6 +183,7 @@ func (s *Store) StopRecording() string {
 	s.recFile = nil
 	s.recEncoder = nil
 	s.recName = ""
+	s.recBytes = 0
 	return name
 }
 
@@ -173,27 +221,37 @@ func (s *Store) ListRecordings() ([]RecordingInfo, error) {
 
 // LoadRecording reads all SignalFrames from a saved JSONL recording.
 func (s *Store) LoadRecording(name string) ([]model.SignalFrame, error) {
-	clean := filepath.Base(name)
-	if !strings.HasSuffix(clean, ".jsonl") {
+	if !isSafeRecordingFilename(name) {
 		return nil, fmt.Errorf("invalid recording name")
 	}
-	f, err := os.Open(filepath.Join(s.recordDir, clean))
+	fullPath := filepath.Join(s.recordDir, name)
+	info, err := os.Lstat(fullPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("recording not found")
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxRecordingBytes {
+		return nil, fmt.Errorf("invalid recording file")
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return nil, fmt.Errorf("recording not found")
 	}
 	defer f.Close()
 
 	var frames []model.SignalFrame
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
 	for scanner.Scan() {
+		if len(frames) >= maxReplayFrames {
+			break
+		}
 		var fr model.SignalFrame
 		if err := json.Unmarshal(scanner.Bytes(), &fr); err == nil {
 			frames = append(frames, fr)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to read recording")
 	}
 	return frames, nil
 }

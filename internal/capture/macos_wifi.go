@@ -155,6 +155,9 @@ func ValidateMacOSWiFiInterfaceWith(requested string, ports []MacHardwarePort) (
 		}
 		return "", fmt.Errorf("no Wi-Fi interface detected on MacOS (Ethernet interfaces are not supported for Wi-Fi scanning)")
 	}
+	if !IsValidInterfaceName(req) {
+		return "", fmt.Errorf("invalid Wi-Fi interface name")
+	}
 	for _, w := range wifiIfaces {
 		if w == req {
 			return req, nil
@@ -172,7 +175,7 @@ func listMacOSHardwarePorts() []MacHardwarePort {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	out, err := exec.Command("networksetup", "-listallhardwareports").CombinedOutput()
+	out, err := exec.Command("/usr/sbin/networksetup", "-listallhardwareports").CombinedOutput()
 	if err != nil {
 		return nil
 	}
@@ -219,8 +222,10 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 			return nil
 		}
 		iface = detected[0]
+	} else if !IsValidInterfaceName(iface) {
+		return nil
 	}
-	out, err := exec.Command("networksetup", "-listpreferredwirelessnetworks", iface).Output()
+	out, err := exec.Command("/usr/sbin/networksetup", "-listpreferredwirelessnetworks", iface).Output()
 	if err != nil {
 		return nil
 	}
@@ -230,7 +235,7 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 		if i == 0 && strings.Contains(strings.ToLower(line), "preferred networks") {
 			continue
 		}
-		name := strings.TrimSpace(line)
+		name := SanitizeUntrustedText(line, 64)
 		if name == "" || isMacRedacted(name) || strings.HasPrefix(name, "AuthorizationCreate") || strings.HasPrefix(name, "Error:") {
 			continue
 		}
@@ -593,11 +598,11 @@ func parseSystemProfilerJSONWithMatcher(raw []byte, filterIface string, sourceNo
 					ch, band, _ := parseMacChannelSpec(iface.Current.Channel)
 					freq := channelToFreqMHz(ch, band)
 					wifiGen := parseMacPHYMode(iface.Current.PHYMode, band)
-					bssid := strings.ToLower(strings.TrimSpace(iface.Current.BSSID))
+					bssid := strings.ToLower(SanitizeUntrustedText(iface.Current.BSSID, 64))
 					if isMacRedacted(bssid) {
 						bssid = fmt.Sprintf("mac:%s:connected:%s:ch%d", iface.Name, macBandTag(band), ch)
 					}
-					ssid := strings.TrimSpace(iface.Current.Name)
+					ssid := SanitizeUntrustedText(iface.Current.Name, 64)
 					if isMacRedacted(ssid) {
 						ssid = fmt.Sprintf("Connected AP (Ch%d %s)", ch, band)
 					} else {
@@ -632,8 +637,8 @@ func parseSystemProfilerJSONWithMatcher(raw []byte, filterIface string, sourceNo
 					Width:    width,
 					WiFiGen:  parseMacPHYMode(n.PHYMode, band),
 					Security: shortMacSecurity(n.Security),
-					SSID:     strings.TrimSpace(n.Name),
-					BSSID:    strings.ToLower(strings.TrimSpace(n.BSSID)),
+					SSID:     SanitizeUntrustedText(n.Name, 64),
+					BSSID:    strings.ToLower(SanitizeUntrustedText(n.BSSID, 64)),
 					RSSI:     rssi,
 					Noise:    noise,
 				})

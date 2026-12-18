@@ -511,7 +511,7 @@ func ParseIWScan(raw string, sourceNode string) []model.SignalSample {
 				hasRSSI = true
 			}
 		} else if m := iwSSIDRe.FindStringSubmatch(line); m != nil {
-			cur.SSID = strings.TrimSpace(m[1])
+			cur.SSID = SanitizeUntrustedText(m[1], 64)
 		} else if m := iwDSChanRe.FindStringSubmatch(line); m != nil {
 			if v, err := strconv.Atoi(m[1]); err == nil {
 				cur.Channel = v
@@ -562,7 +562,7 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 		} else if strings.HasPrefix(trimmed, "MLD addr:") {
 			isMLD = true
 		} else if m := iwSSIDRe.FindStringSubmatch(line); m != nil {
-			rootSSID = strings.TrimSpace(m[1])
+			rootSSID = SanitizeUntrustedText(m[1], 64)
 		} else if m := iwLinkMLORe.FindStringSubmatch(line); m != nil {
 			if curMLO != nil {
 				mloLinks = append(mloLinks, *curMLO)
@@ -686,7 +686,7 @@ func ParseNMCLI(raw string, sourceNode string) []model.SignalSample {
 			freq, _ = strconv.Atoi(freqStr[0])
 		}
 		ch, _ := strconv.Atoi(strings.TrimSpace(rest[n-3]))
-		ssid := strings.Join(rest[:n-3], ":")
+		ssid := SanitizeUntrustedText(strings.Join(rest[:n-3], ":"), 64)
 		if ssid == "" {
 			ssid = "<hidden>"
 		}
