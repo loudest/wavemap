@@ -31,7 +31,7 @@ Run deterministic backend, API/SSE/security, and live browser UI verification be
 4. When UI files (`internal/server/web/*`) or capture drivers changed, perform live browser verification:
    - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on MacOS, live CoreWLAN scanning requires running outside restrictive Mach IPC sandboxes; on Linux, `iw` uses `CAP_NET_ADMIN` / `CAP_NET_RAW`).
    - Open `http://127.0.0.1:8090` at `1440x900` and verify zero console, page, or HTTP errors.
-   - Verify camera buttons are ordered **`2D` -> `Side` -> `3D Orbit`**, with **`2D`** active by default and `Above (+Z)` / `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, Targets = multi-color Circles, 2D legend visible).
+   - Verify camera buttons are ordered **`2D` -> `Side` -> `3D Orbit`**, with **`2D`** active by default and `Above (+Z)` / `Below (-Z)` disabled (`YOU` = dark red Triangle, Wi-Fi/Mesh = flat Squares, People = multi-color Circles, `PEOPLE` header chip, 2D legend visible).
    - In `2D` mode, click and drag to verify click-to-center and pan, then click **`Center`** (or press `C` / double-click) to re-center on `YOU`.
    - Click **`Side`** or **`3D Orbit`** (or enable `Above (+Z)`) to confirm 3D Pyramid/Cubes/Orbs, 3D legend, and working **`Auto Orbit`** toggle (`O`).
    - Open the **Settings** drawer and verify:

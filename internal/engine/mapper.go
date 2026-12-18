@@ -2852,7 +2852,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 		m.nextTargetSeq++
 		m.targets = append(m.targets, &targetState{
 			id:         fmt.Sprintf("target-%d", m.nextTargetSeq),
-			label:      fmt.Sprintf("Target %d", m.nextTargetSeq),
+			label:      fmt.Sprintf("Person %d", m.nextTargetSeq),
 			tracker:    NewTracker2D(pk.x, pk.y),
 			confidence: pk.confidence,
 			method:     pk.method,

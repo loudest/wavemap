@@ -1028,6 +1028,12 @@
     { highlight: "#fefce8", mid: "#fde047", core: "#facc15", deep: "#713f12", rgb: "250, 204, 21", badge: "#fef08a" },
   ];
 
+  function formatPersonLabel(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "Person";
+    return s.replace(/^target\b/i, "Person");
+  }
+
   function getTargetPalette(target, fallbackIdx) {
     const m = String(target.id || "").match(/(\d+)$/);
     const idx = m ? Math.max(0, parseInt(m[1], 10) - 1) : fallbackIdx;
@@ -1512,7 +1518,7 @@
               ctx.lineWidth = 1.6;
               ctx.stroke();
               ctx.globalAlpha = Math.max(0.45, fade);
-              drawBadge(ctx, ep.x + 8, ep.y + 3, `${tg.label} (${remTag})`, pal.badge, rect.width);
+              drawBadge(ctx, ep.x + 8, ep.y + 3, `${formatPersonLabel(tg.label)} (${remTag})`, pal.badge, rect.width);
               ctx.restore();
             }
           }
@@ -1555,9 +1561,10 @@
           draw3DOrb(ctx, p.x, p.y, 9.5, pal);
         }
 
+        const personLabel = formatPersonLabel(tg.label);
         const labelText = mode2d
-          ? tg.label
-          : `${tg.label} [${(tg.layer || "room").toUpperCase()}]`;
+          ? personLabel
+          : `${personLabel} [${(tg.layer || "room").toUpperCase()}]`;
         drawBadge(ctx, p.x + 12, p.y + 3, labelText, pal.badge, rect.width);
         ctx.restore();
       });

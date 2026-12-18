@@ -2,6 +2,18 @@
 
 WaveMap is a single-binary web application for device-free movement detection, movement-inferred wall discovery, and 3D vertical Wi-Fi topography on **MacOS** and **Linux**. It supports **2.4 GHz, 5 GHz, and 6 GHz** bands across **Wi-Fi 1 through Wi-Fi 8 (802.11b / a / g / n / ac / ax / be / bn)** and ships with **feature-parity Rust and Go backends** (zero external crate/module dependencies, zero Swift) using **automatic Rust-first toolchain detection**: whenever `cargo` and `rustc` are installed, the build and Linux installer compile and run the **Rust** backend, falling back to **Go** only when Rust is unavailable.
 
+## Demo Previews (1080p, Anonymized)
+
+*All previews are supersampled from 4K Retina to 1080p (`1920x1080`) in isolated simulator mode with all Wi-Fi SSIDs (`AnonWiFi-6E`), router identifiers, mesh nodes, and telemetry fully anonymized (zero real network, host, or file metadata PII).*
+
+### 2D View (Default)
+
+![WaveMap 1080p 2D Layout Demo (Anonymized Wi-Fi & Mesh Telemetry)](docs/wavemap-demo-2d.png)
+
+### Side Elevation View
+
+![WaveMap 1080p Side Layout Demo (Anonymized Wi-Fi & Mesh Telemetry)](docs/wavemap-demo-side.png)
+
 ## Supported Platforms & Wi-Fi Standards
 
 - **Operating Systems**: **MacOS** (Apple Silicon & Intel via CoreWLAN FFI / `system_profiler`) and **Linux** (Ubuntu/Debian and other distributions via trusted system `iw` / `nmcli` binaries and `/proc/net/wireless`). The browser automatically detects the client OS to show only Apple capture sources (`AirPort Scanner` + `Live RF Simulator`) on iOS/iPadOS/MacOS and only Linux capture sources (`iw`/`nmcli`, `/proc/net/wireless`, + `Live RF Simulator`) on Linux.
@@ -45,10 +57,10 @@ Both backends embed the exact same zero-build HTML5/Canvas/SSE frontend (`intern
   - **Edge Detection (No LLM, Default)**: Analyzes target walking trajectories, abrupt movement stops/reversals, and Fresnel RF excess attenuation at 4-8 Hz to automatically infer perimeter and interior walls (`inferred_walls`), toggled via the **Walls** overlay button and tracked live in the header `WALLS` counter.
   - **Browser 3B LLM (WebGPU)**: Optional hybrid mode running a 3B WebLLM model (`Qwen2.5-3B-Instruct`, `Llama-3.2-3B-Instruct`, or `Qwen2.5-1.5B-Instruct`) inside an isolated `/llm-worker.js` Web Worker with backend deterministic anti-hallucination guardrails that reject proposed walls crossing walked space.
   - **Local LLM Server (`127.0.0.1`)**: Optional hybrid mode calling a loopback OpenAI-compatible server (LM Studio `:1234`, Ollama `:11434`, or custom loopback URL) from the Rust/Go backend with strict loopback-only SSRF guards, zero redirects, and walked-space wall validation.
-- **Persistent Target Identity & Configurable Dotted Trails (1m to 60m)**:
-  - Distinct 3D vs 2D markers: 3D renders `YOU` as a dark red Pyramid, Wi-Fi/Mesh nodes as shaded Cubes, and moving Targets as multi-color Orbs; 2D switches to dark red Triangle, flat Squares, and Circles.
-  - Each target renders a per-target colored dotted movement trail with a configurable visible duration in **Settings -> Trail Duration** (default **10m**, adjustable from **1m** up to **60m**, with oldest-half trail thinning to cap memory and SSE payload size).
-  - When a target stops moving for an extended period (even past visible trail fade) and starts moving again, WaveMap re-acquires and keeps the **original target identity** instead of spawning a brand-new target.
+- **Persistent Person Identity & Configurable Dotted Trails (1m to 60m)**:
+  - Distinct 3D vs 2D markers: 3D renders `YOU` as a dark red Pyramid, Wi-Fi/Mesh nodes as shaded Cubes, and moving People (`Person 1`, `Person 2`, ...) as multi-color Orbs; 2D switches to dark red Triangle, flat Squares, and Circles.
+  - Each person renders a distinct colored dotted movement trail with a configurable visible duration in **Settings -> Trail Duration** (default **10m**, adjustable from **1m** up to **60m**, with oldest-half trail thinning to cap memory and SSE payload size).
+  - When a person stops moving for an extended period (even past visible trail fade) and starts moving again, WaveMap re-acquires and keeps the **original person identity** instead of creating a brand-new label.
 - **Static Mesh Auto-Mapper & Connected Router Identification**:
   - Uses the connected Wi-Fi base station name and locks discovered Mesh node coordinates (zero jiggle on RSSI fluctuations).
   - Turning Mesh Auto-Mapping off (`AUTO: OFF`) retains and highlights the single connected **Router location** across the canvas (`ROUTER:` tag), proximity HUD, `ROUTER LOCATION (FROM YOU)` card, and Settings drawer.
@@ -176,6 +188,7 @@ make verify
 - `cmd/wavemap/` & `internal/`: Fallback zero-dependency Go backend (`model`, `rfmath`, `capture`, `engine`, `store`, `server`) and shared embedded web UI (`internal/server/web/`).
 - `harness/` & `.agents/`: Executable agent verification harness, evaluation rubric, 5 workspace skills, and lifecycle hooks.
 - `scripts/build.sh` & `Makefile`: Rust-first toolchain detection and build automation.
+- `docs/`: Documentation assets including anonymized 1080p demo previews (`wavemap-demo-2d.png`, `wavemap-demo-side.png`).
 - `deploy/wavemap.service` & `scripts/install-ubuntu.sh`: Hardened Ubuntu systemd deployment assets with Rust-first detection.
 
 ## License

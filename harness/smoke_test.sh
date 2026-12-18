@@ -94,6 +94,7 @@ try:
     assert "autoOrbit" in js and "pan2d" in js, "app.js missing 3D auto-orbit or 2D pan/center state"
     assert "detectBrowserOS" in js and "applySourceModeOptions" in js, "app.js missing browser OS source filtering"
     assert "gen-8" in js and "gen-legacy" in js, "app.js missing Wi-Fi 8 / legacy Wi-Fi 1-3 badge classes"
+    assert ">PEOPLE<" in html and "People (" in html, "index.html must use People label instead of Targets"
     assert "btn-auto-orbit" in html and "btn-center-2d" in html, "index.html missing Auto Orbit or Center button"
     assert "slider-trail-ttl" in html and 'max="60"' in html, "index.html missing custom 1-60m trail slider"
     assert "wall-mode-group" in html and 'data-wall-mode="edge"' in html and 'data-wall-mode="browser_llm"' in html and 'data-wall-mode="local_llm"' in html, (
@@ -146,6 +147,9 @@ try:
         for tg in st.get("targets", []):
             trail = tg.get("trail", [])
             if tg.get("active", True) and len(trail) >= 2 and trail[-1].get("ts", 0) > 0:
+                assert str(tg.get("label", "")).startswith("Person "), (
+                    f"expected friendly 'Person N' label, got {tg.get('label')!r}"
+                )
                 saw_active_trail = True
                 break
         if saw_active_trail:

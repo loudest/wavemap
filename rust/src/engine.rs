@@ -2697,7 +2697,7 @@ impl MapperInner {
             let seq = self.next_target_seq;
             self.targets.push(TargetState {
                 id: format!("target-{seq}"),
-                label: format!("Target {seq}"),
+                label: format!("Person {seq}"),
                 tracker: Tracker2D::new(pk.0, pk.1),
                 prev_vx: 0.0,
                 prev_vy: 0.0,
