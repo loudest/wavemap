@@ -96,11 +96,45 @@ pub fn freq_mhz_to_channel(freq: i32) -> i32 {
         14
     } else if (2412..=2472).contains(&freq) {
         (freq - 2407) / 5
-    } else if (5160..=5885).contains(&freq) {
+    } else if (5005..=5895).contains(&freq) {
         (freq - 5000) / 5
+    } else if freq == 5935 {
+        2
     } else if (5955..=7115).contains(&freq) {
         (freq - 5950) / 5
     } else {
         0
+    }
+}
+
+pub fn band_from_freq_channel(freq_mhz: i32, channel: i32) -> &'static str {
+    if freq_mhz >= 5925 {
+        "6GHz"
+    } else if freq_mhz >= 5000 {
+        "5GHz"
+    } else if (2400..3000).contains(&freq_mhz) {
+        "2.4GHz"
+    } else if channel > 14 {
+        "5GHz"
+    } else if channel > 0 {
+        "2.4GHz"
+    } else {
+        "5GHz"
+    }
+}
+
+pub fn is_24ghz_band(freq_mhz: i32, channel: i32) -> bool {
+    (2400..3000).contains(&freq_mhz) || (freq_mhz == 0 && (1..=14).contains(&channel))
+}
+
+/// Applies Friis wavelength reference adjustment at 1m so 2.4 GHz, 5 GHz, and 6 GHz
+/// distance estimates stay consistent across Wi-Fi 4 through Wi-Fi 7 bands.
+pub fn band_tx_power_1m(default_tx: f64, freq_mhz: i32, channel: i32) -> f64 {
+    if freq_mhz >= 5925 {
+        default_tx - 2.0
+    } else if is_24ghz_band(freq_mhz, channel) {
+        default_tx + 5.0
+    } else {
+        default_tx
     }
 }

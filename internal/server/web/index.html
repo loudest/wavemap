@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap 3D - Wi-Fi Mesh Topography &amp; Volumetric Movement Scanner</title>
-  <link rel="stylesheet" href="/styles.css?v=3d9" />
+  <link rel="stylesheet" href="/styles.css?v=3d10" />
 </head>
 <body>
   <div class="app-shell">
@@ -83,7 +83,7 @@
             <label class="field">
               <span>Driver / Mode</span>
               <select id="source-mode">
-                <option value="macos_wifi">macOS CoreWLAN / AirPort Scanner</option>
+                <option value="macos_wifi">MacOS CoreWLAN / AirPort Scanner</option>
                 <option value="linux_iw">Linux iw / nmcli Scanner</option>
                 <option value="linux_proc">Linux /proc/net/wireless</option>
                 <option value="udp_csi" disabled hidden>UDP CSI / Multi-Node Ingest</option>
@@ -155,7 +155,7 @@
             </label>
             <button id="btn-set-base-ssid" class="btn btn-ghost" style="height:29px;padding:0 8px;">Set</button>
           </div>
-          <div id="ssid-redacted-hint" class="hint hidden" style="margin-top:-4px;margin-bottom:7px;">macOS redacts neighbor SSIDs for unsigned CLI tools; showing known base station + channel/band IDs.</div>
+          <div id="ssid-redacted-hint" class="hint hidden" style="margin-top:-4px;margin-bottom:7px;">MacOS redacts neighbor SSIDs for unsigned CLI tools; showing known base station + channel/band IDs.</div>
           <div class="slider-group">
             <div class="slider-head">
               <span>Max Mesh Nodes</span>
@@ -399,6 +399,6 @@
     </main>
   </div>
 
-  <script src="/app.js?v=3d9"></script>
+  <script src="/app.js?v=3d10"></script>
 </body>
 </html>

@@ -68,7 +68,96 @@ impl Default for SourceHealth {
     }
 }
 
-/// Parses output from `iw dev <iface> scan` or `iw dev <iface> scan dump`.
+fn wifi_gen_from_rank(rank: u8, freq_mhz: i32) -> String {
+    match rank {
+        7 => "Wi-Fi 7".to_string(),
+        6 => {
+            if freq_mhz >= 5925 {
+                "Wi-Fi 6E".to_string()
+            } else {
+                "Wi-Fi 6".to_string()
+            }
+        }
+        5 => {
+            if (2400..3000).contains(&freq_mhz) {
+                "Wi-Fi 4".to_string()
+            } else {
+                "Wi-Fi 5".to_string()
+            }
+        }
+        4 => "Wi-Fi 4".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn wifi_gen_rank(wifi_gen: &str) -> u8 {
+    match wifi_gen {
+        "Wi-Fi 7" => 70,
+        "Wi-Fi 6E" => 65,
+        "Wi-Fi 6" => 60,
+        "Wi-Fi 5" => 50,
+        "Wi-Fi 4" => 40,
+        _ => 0,
+    }
+}
+
+fn detect_iw_scan_gen_rank(trimmed: &str) -> u8 {
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("eht capabilities")
+        || low.starts_with("eht operation")
+        || low.starts_with("eht mac capabilities")
+        || low.starts_with("eht phy capabilities")
+        || low.starts_with("multi-link:")
+    {
+        7
+    } else if low.starts_with("he capabilities")
+        || low.starts_with("he operation")
+        || low.starts_with("he mac capabilities")
+        || low.starts_with("he phy capabilities")
+    {
+        6
+    } else if low.starts_with("vht capabilities") || low.starts_with("vht operation") {
+        5
+    } else if low.starts_with("ht capabilities") || low.starts_with("ht operation") {
+        4
+    } else {
+        0
+    }
+}
+
+fn detect_iw_bitrate_gen_rank(line: &str) -> u8 {
+    let mut best = 0u8;
+    for tok in line.split_whitespace() {
+        let u = tok.to_ascii_uppercase();
+        if u.starts_with("EHT-MCS") || u.starts_with("EHT-NSS") || u == "320MHZ" {
+            return 7;
+        } else if u.starts_with("HE-MCS") || u.starts_with("HE-NSS") {
+            best = best.max(6);
+        } else if u.starts_with("VHT-MCS") || u.starts_with("VHT-NSS") {
+            best = best.max(5);
+        } else if u == "MCS" {
+            best = best.max(4);
+        }
+    }
+    best
+}
+
+fn extract_link_bssid(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with("Link ") {
+        return None;
+    }
+    let idx = trimmed.find("BSSID")?;
+    let after = trimmed[idx + 5..].trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+    let mac: String = after.chars().take(17).collect::<String>().to_lowercase();
+    if is_mac_address(&mac) {
+        Some(mac)
+    } else {
+        None
+    }
+}
+
+/// Parses output from `iw dev <iface> scan` or `iw dev <iface> scan dump` across
+/// 2.4 GHz, 5 GHz, and 6 GHz bands (Wi-Fi 4 through Wi-Fi 7).
 pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
     let node = if source_node.is_empty() {
         "local"
@@ -78,8 +167,12 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
     let mut samples = Vec::new();
     let mut cur: Option<SignalSample> = None;
     let mut has_rssi = false;
+    let mut cur_gen_rank: u8 = 0;
 
-    let flush = |cur: &mut Option<SignalSample>, has_rssi: &mut bool, out: &mut Vec<SignalSample>| {
+    let flush = |cur: &mut Option<SignalSample>,
+                 has_rssi: &mut bool,
+                 gen_rank: &mut u8,
+                 out: &mut Vec<SignalSample>| {
         if let Some(mut s) = cur.take() {
             if !s.bssid.is_empty() && *has_rssi {
                 if s.channel == 0 && s.freq_mhz > 0 {
@@ -88,12 +181,16 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
                 if s.ssid.is_empty() {
                     s.ssid = "<hidden>".to_string();
                 }
+                if *gen_rank > 0 {
+                    s.wifi_gen = wifi_gen_from_rank(*gen_rank, s.freq_mhz);
+                }
                 s.noise = -95.0;
                 s.link_quality = rssi_to_quality(s.rssi);
                 out.push(s);
             }
         }
         *has_rssi = false;
+        *gen_rank = 0;
     };
 
     for line in raw.lines() {
@@ -105,12 +202,13 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
                 .collect::<String>()
                 .to_lowercase();
             if is_mac_address(&bssid) {
-                flush(&mut cur, &mut has_rssi, &mut samples);
+                flush(&mut cur, &mut has_rssi, &mut cur_gen_rank, &mut samples);
                 cur = Some(SignalSample {
                     bssid,
                     ssid: String::new(),
                     channel: 0,
                     freq_mhz: 0,
+                    wifi_gen: String::new(),
                     rssi: -95.0,
                     noise: -95.0,
                     link_quality: 0.0,
@@ -140,14 +238,26 @@ pub fn parse_iw_scan(raw: &str, source_node: &str) -> Vec<SignalSample> {
             if let Ok(ch) = v.trim().split_whitespace().next().unwrap_or("").parse::<i32>() {
                 s.channel = ch;
             }
+        } else if let Some(v) = trimmed.strip_prefix("* primary channel:") {
+            if s.channel == 0 {
+                if let Ok(ch) = v.trim().split_whitespace().next().unwrap_or("").parse::<i32>() {
+                    s.channel = ch;
+                }
+            }
+        } else {
+            let r = detect_iw_scan_gen_rank(trimmed);
+            if r > cur_gen_rank {
+                cur_gen_rank = r;
+            }
         }
     }
-    flush(&mut cur, &mut has_rssi, &mut samples);
+    flush(&mut cur, &mut has_rssi, &mut cur_gen_rank, &mut samples);
     dedup_samples(samples)
 }
 
-/// Parses output from `iw dev <iface> link`.
-pub fn parse_iw_link(raw: &str, source_node: &str) -> Result<SignalSample, String> {
+/// Parses output from `iw dev <iface> link`, supporting both single-link (Wi-Fi 4/5/6/6E)
+/// and Wi-Fi 7 (802.11be) MLO multi-link associations across 2.4/5/6 GHz.
+pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalSample>, String> {
     if raw.contains("Not connected.") {
         return Err("interface not connected to an AP".to_string());
     }
@@ -156,11 +266,22 @@ pub fn parse_iw_link(raw: &str, source_node: &str) -> Result<SignalSample, Strin
     } else {
         source_node
     };
-    let mut bssid = String::new();
-    let mut ssid = String::new();
-    let mut freq_mhz = 0;
-    let mut rssi = 0.0;
-    let mut has_rssi = false;
+
+    #[derive(Default)]
+    struct LinkAccum {
+        bssid: String,
+        freq_mhz: i32,
+        rssi: f64,
+        has_rssi: bool,
+        gen_rank: u8,
+    }
+
+    let mut root_bssid = String::new();
+    let mut root_ssid = String::new();
+    let mut is_mld = false;
+    let mut single = LinkAccum::default();
+    let mut mlo_links: Vec<LinkAccum> = Vec::new();
+    let mut cur_mlo: Option<LinkAccum> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -172,39 +293,91 @@ pub fn parse_iw_link(raw: &str, source_node: &str) -> Result<SignalSample, Strin
                 .collect::<String>()
                 .to_lowercase();
             if is_mac_address(&mac) {
-                bssid = mac;
+                root_bssid = mac;
             }
+        } else if trimmed.starts_with("MLD addr:") {
+            is_mld = true;
         } else if let Some(v) = trimmed.strip_prefix("SSID:") {
-            ssid = v.trim().to_string();
-        } else if let Some(v) = trimmed.strip_prefix("freq:") {
-            if let Ok(f) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
-                freq_mhz = f.round() as i32;
+            root_ssid = v.trim().to_string();
+        } else if let Some(mac) = extract_link_bssid(trimmed) {
+            if let Some(prev) = cur_mlo.take() {
+                mlo_links.push(prev);
             }
-        } else if let Some(v) = trimmed.strip_prefix("signal:") {
-            if let Ok(sig) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
-                rssi = sig;
-                has_rssi = true;
+            cur_mlo = Some(LinkAccum {
+                bssid: mac,
+                ..Default::default()
+            });
+        } else {
+            let target = cur_mlo.as_mut().unwrap_or(&mut single);
+            if let Some(v) = trimmed.strip_prefix("freq:") {
+                if let Ok(f) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                    target.freq_mhz = f.round() as i32;
+                }
+            } else if let Some(v) = trimmed.strip_prefix("signal:") {
+                if let Ok(sig) = v.trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                    target.rssi = sig;
+                    target.has_rssi = true;
+                }
+            } else if trimmed.starts_with("tx bitrate:") || trimmed.starts_with("rx bitrate:") {
+                target.gen_rank = target.gen_rank.max(detect_iw_bitrate_gen_rank(trimmed));
             }
         }
     }
+    if let Some(prev) = cur_mlo.take() {
+        mlo_links.push(prev);
+    }
 
-    if bssid.is_empty() || !has_rssi {
+    let ssid = if root_ssid.is_empty() {
+        "<connected>".to_string()
+    } else {
+        root_ssid
+    };
+
+    let mut out = Vec::new();
+    for lk in mlo_links {
+        if !lk.bssid.is_empty() && lk.has_rssi {
+            let rank = lk.gen_rank.max(if is_mld { 7 } else { 0 });
+            out.push(SignalSample {
+                bssid: lk.bssid,
+                ssid: ssid.clone(),
+                channel: freq_mhz_to_channel(lk.freq_mhz),
+                freq_mhz: lk.freq_mhz,
+                wifi_gen: wifi_gen_from_rank(rank, lk.freq_mhz),
+                rssi: lk.rssi,
+                noise: -95.0,
+                link_quality: rssi_to_quality(lk.rssi),
+                csi: Vec::new(),
+                source_node: node.to_string(),
+            });
+        }
+    }
+
+    if !out.is_empty() {
+        return Ok(out);
+    }
+
+    if root_bssid.is_empty() || !single.has_rssi {
         return Err("incomplete iw link output".to_string());
     }
-    if ssid.is_empty() {
-        ssid = "<connected>".to_string();
-    }
-    Ok(SignalSample {
-        bssid,
+    let rank = single.gen_rank.max(if is_mld { 7 } else { 0 });
+    Ok(vec![SignalSample {
+        bssid: root_bssid,
         ssid,
-        channel: freq_mhz_to_channel(freq_mhz),
-        freq_mhz,
-        rssi,
+        channel: freq_mhz_to_channel(single.freq_mhz),
+        freq_mhz: single.freq_mhz,
+        wifi_gen: wifi_gen_from_rank(rank, single.freq_mhz),
+        rssi: single.rssi,
         noise: -95.0,
-        link_quality: rssi_to_quality(rssi),
+        link_quality: rssi_to_quality(single.rssi),
         csi: Vec::new(),
         source_node: node.to_string(),
-    })
+    }])
+}
+
+/// Parses output from `iw dev <iface> link`, returning the primary connected link.
+#[allow(dead_code)]
+pub fn parse_iw_link(raw: &str, source_node: &str) -> Result<SignalSample, String> {
+    parse_iw_link_samples(raw, source_node).map(|mut v| v.remove(0))
 }
 
 /// Parses output from `nmcli -t -e no -f BSSID,SSID,CHAN,FREQ,SIGNAL dev wifi list`.
@@ -251,6 +424,7 @@ pub fn parse_nmcli(raw: &str, source_node: &str) -> Vec<SignalSample> {
             ssid,
             channel: ch,
             freq_mhz: freq,
+            wifi_gen: String::new(),
             rssi,
             noise: -95.0,
             link_quality: clamp(sig_pct / 100.0, 0.0, 1.0),
@@ -285,6 +459,9 @@ pub fn dedup_samples(samples: Vec<SignalSample>) -> Vec<SignalSample> {
             }
             if cur.channel == 0 && sm.channel > 0 {
                 cur.channel = sm.channel;
+            }
+            if wifi_gen_rank(&sm.wifi_gen) > wifi_gen_rank(&cur.wifi_gen) {
+                cur.wifi_gen = sm.wifi_gen;
             }
             // Prefer stronger RSSI only when both have equal SSID quality or new has a real SSID.
             if (!new_placeholder || cur_placeholder) && sm.rssi > cur.rssi {
@@ -350,6 +527,7 @@ pub fn parse_proc_wireless(raw: &str, filter_iface: &str, source_node: &str) -> 
             ssid: format!("{iface} (active link)"),
             channel: 0,
             freq_mhz: 0,
+            wifi_gen: String::new(),
             rssi: level_val,
             noise: noise_val,
             link_quality: quality,
@@ -423,6 +601,7 @@ pub fn parse_udp_packet(payload: &str, fallback_node: &str) -> Option<SignalFram
             ssid,
             channel: ch,
             freq_mhz: freq,
+            wifi_gen: j.get_str("wifi_gen").unwrap_or("").to_string(),
             rssi,
             noise,
             link_quality: rssi_to_quality(rssi),
@@ -567,8 +746,16 @@ pub fn run_linux_iw_loop(
     while !stop.load(Ordering::Relaxed) {
         let mut fresh_scan: Option<Vec<SignalSample>> = None;
         let mut scan_err: Option<String> = None;
+        let mut cached_meta: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
         if let Ok(st) = scan_state.lock() {
             known_ap_count = st.samples.len();
+            for s in &st.samples {
+                cached_meta.insert(
+                    s.bssid.to_lowercase(),
+                    (s.ssid.clone(), s.wifi_gen.clone()),
+                );
+            }
             if st.seq != last_emitted_seq && !st.samples.is_empty() {
                 fresh_scan = Some(st.samples.clone());
                 last_emitted_seq = st.seq;
@@ -582,36 +769,52 @@ pub fn run_linux_iw_loop(
         let mut has_live_link = false;
 
         if has_iw {
-            if let Ok(mut link_sample) = poll_iw_link(&iface) {
-                has_live_link = true;
-                let clean_ssid = if !is_placeholder_ssid(&link_sample.ssid) {
-                    link_sample.ssid.clone()
-                } else {
-                    frame_samples
-                        .iter()
-                        .find(|s| s.bssid.eq_ignore_ascii_case(&link_sample.bssid) && !is_placeholder_ssid(&s.ssid))
-                        .map(|s| s.ssid.clone())
-                        .unwrap_or_default()
-                };
-                if !clean_ssid.is_empty() {
-                    if !clean_ssid.to_ascii_lowercase().contains("(connected)") {
-                        link_sample.ssid = format!("{clean_ssid} (connected)");
+            if let Ok(mut link_samples) = poll_iw_link_samples(&iface) {
+                has_live_link = !link_samples.is_empty();
+                let mut connected_ssid = String::new();
+                for link_sample in &mut link_samples {
+                    let key = link_sample.bssid.to_lowercase();
+                    let meta = cached_meta.get(&key);
+                    let clean_ssid = if !is_placeholder_ssid(&link_sample.ssid) {
+                        link_sample.ssid.clone()
+                    } else if let Some((s, _)) = meta.filter(|(s, _)| !is_placeholder_ssid(s)) {
+                        s.clone()
                     } else {
-                        link_sample.ssid = clean_ssid.clone();
+                        String::new()
+                    };
+                    if link_sample.wifi_gen.is_empty() {
+                        if let Some((_, cached_gen)) = meta.filter(|(_, g)| !g.is_empty()) {
+                            link_sample.wifi_gen = cached_gen.clone();
+                        }
                     }
+                    if !clean_ssid.is_empty() {
+                        if connected_ssid.is_empty() {
+                            connected_ssid = clean_ssid.clone();
+                        }
+                        if !clean_ssid.to_ascii_lowercase().contains("(connected)") {
+                            link_sample.ssid = format!("{clean_ssid} (connected)");
+                        } else {
+                            link_sample.ssid = clean_ssid;
+                        }
+                    }
+                    frame_samples.retain(|s| !s.bssid.eq_ignore_ascii_case(&link_sample.bssid));
                 }
 
-                // Remove any duplicate entries for the connected BSSID before pushing the live reading.
-                frame_samples.retain(|s| !s.bssid.eq_ignore_ascii_case(&link_sample.bssid));
-                frame_samples.insert(0, link_sample);
+                let link_count = link_samples.len();
+                link_samples.extend(frame_samples);
+                frame_samples = link_samples;
 
                 let total_aps = known_ap_count.max(frame_samples.len());
                 if let Ok(mut h) = health.write() {
                     h.healthy = true;
                     h.iface_name = iface.clone();
-                    h.message = format!("live link + {total_aps} APs on {iface}");
-                    if !clean_ssid.is_empty() {
-                        h.connected_ssid = clean_ssid;
+                    h.message = if link_count > 1 {
+                        format!("live MLO ({link_count} links) + {total_aps} APs on {iface}")
+                    } else {
+                        format!("live link + {total_aps} APs on {iface}")
+                    };
+                    if !connected_ssid.is_empty() {
+                        h.connected_ssid = connected_ssid;
                     }
                 }
             }
@@ -738,7 +941,7 @@ fn scan_iw_dump(iface: &str) -> Result<Vec<SignalSample>, String> {
     Ok(parse_iw_scan(&String::from_utf8_lossy(&out.stdout), "local"))
 }
 
-fn poll_iw_link(iface: &str) -> Result<SignalSample, String> {
+fn poll_iw_link_samples(iface: &str) -> Result<Vec<SignalSample>, String> {
     let out = Command::new("iw")
         .args(["dev", iface, "link"])
         .output()
@@ -746,7 +949,7 @@ fn poll_iw_link(iface: &str) -> Result<SignalSample, String> {
     if !out.status.success() {
         return Err("iw link failed".into());
     }
-    parse_iw_link(&String::from_utf8_lossy(&out.stdout), "local")
+    parse_iw_link_samples(&String::from_utf8_lossy(&out.stdout), "local")
 }
 
 fn scan_with_nmcli(iface: &str, rescan: bool) -> Result<Vec<SignalSample>, String> {
@@ -1210,6 +1413,7 @@ impl SimulatorController {
         };
         let channels = [36, 44, 149, 6, 11, 1];
         let freqs = [5180, 5220, 5745, 2437, 2462, 2412];
+        let gens = ["Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 4", "Wi-Fi 4"];
         let phase = inner.phase;
         let walkers_snap = inner.walkers.clone();
 
@@ -1229,6 +1433,7 @@ impl SimulatorController {
             };
             let ch = channels[ai % channels.len()];
             let freq = freqs[ai % freqs.len()];
+            let wifi_gen = gens[ai % gens.len()];
 
             for (si, sensor) in sensors.iter().enumerate() {
                 let node_id = if sensor.node_id.is_empty() {
@@ -1291,6 +1496,7 @@ impl SimulatorController {
                     ssid: ap.label.clone(),
                     channel: ch,
                     freq_mhz: freq,
+                    wifi_gen: wifi_gen.to_string(),
                     rssi: round1(rssi),
                     noise: -95.0,
                     link_quality: rssi_to_quality(rssi),
@@ -1418,12 +1624,85 @@ mod tests {
         assert_eq!(deduped[0].channel, 161);
 
         let float_link = parse_iw_link(
-            "Connected to 5a:04:4f:23:ff:4d (on wlp0s20f3)\n\tSSID: loudest\n\tfreq: 5805.0\n\tsignal: -44 dBm\n",
+            "Connected to 5a:04:4f:23:ff:4d (on wlp0s20f3)\n\tSSID: loudest\n\tfreq: 5805.0\n\tsignal: -44 dBm\n\ttx bitrate: 1200.9 MBit/s 80MHz HE-MCS 11 HE-NSS 2\n",
             "local",
         )
         .expect("float freq iw link should parse");
         assert_eq!(float_link.freq_mhz, 5805);
         assert_eq!(float_link.channel, 161);
+        assert_eq!(float_link.wifi_gen, "Wi-Fi 6");
+    }
+
+    #[test]
+    fn test_parse_iw_wifi4_to_wifi7_and_mlo() {
+        let scan_raw = "BSS 00:11:22:33:44:04(on wlan0)\n\
+                        \tfreq: 2437\n\
+                        \tsignal: -56.00 dBm\n\
+                        \tSSID: Legacy24-N\n\
+                        \tHT capabilities:\n\
+                        \tHT operation:\n\
+                        \t\t* primary channel: 6\n\
+                        BSS 00:11:22:33:44:05(on wlan0)\n\
+                        \tfreq: 5220.0\n\
+                        \tsignal: -52.00 dBm\n\
+                        \tSSID: Office5-AC\n\
+                        \tHT capabilities:\n\
+                        \tVHT capabilities:\n\
+                        BSS 00:11:22:33:44:06(on wlan0)\n\
+                        \tfreq: 5935.0\n\
+                        \tsignal: -50.00 dBm\n\
+                        \tSSID: Studio6E\n\
+                        \tHE capabilities:\n\
+                        BSS 00:11:22:33:44:07(on wlan0)\n\
+                        \tfreq: 5180.0\n\
+                        \tsignal: -46.00 dBm\n\
+                        \tSSID: Mesh7-MLO\n\
+                        \tHT capabilities:\n\
+                        \tVHT capabilities:\n\
+                        \tHE capabilities:\n\
+                        \tEHT capabilities:\n";
+        let got = parse_iw_scan(scan_raw, "local");
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].channel, 6);
+        assert_eq!(got[0].wifi_gen, "Wi-Fi 4");
+        assert_eq!(got[1].channel, 44);
+        assert_eq!(got[1].wifi_gen, "Wi-Fi 5");
+        assert_eq!(got[2].channel, 2);
+        assert_eq!(got[2].wifi_gen, "Wi-Fi 6E");
+        assert_eq!(got[3].channel, 36);
+        assert_eq!(got[3].wifi_gen, "Wi-Fi 7");
+
+        // Wi-Fi 4 single-link (2.4 GHz)
+        let link_n = parse_iw_link(
+            "Connected to 00:11:22:33:44:04 (on wlan0)\n\tSSID: Legacy24-N\n\tfreq: 2437\n\tsignal: -58 dBm\n\ttx bitrate: 144.4 MBit/s MCS 15 short GI\n",
+            "local",
+        )
+        .expect("wifi 4 link");
+        assert_eq!(link_n.channel, 6);
+        assert_eq!(link_n.wifi_gen, "Wi-Fi 4");
+
+        // Wi-Fi 7 MLO multi-link (simultaneous 2.4 GHz + 5 GHz links)
+        let mlo_raw = "Connected to 24:a4:3c:10:22:00 (on wlan0)\n\
+                       \tMLD addr: 24:a4:3c:10:22:00\n\
+                       \tSSID: HomeMesh-7\n\
+                       \tLink 0 BSSID 24:a4:3c:10:22:01\n\
+                       \t\tfreq: 2437.0\n\
+                       \t\tsignal: -45 dBm\n\
+                       \t\ttx bitrate: 286.8 MBit/s 40MHz EHT-MCS 11 EHT-NSS 2\n\
+                       \tLink 1 BSSID 24:a4:3c:10:22:02\n\
+                       \t\tfreq: 5180.0\n\
+                       \t\tsignal: -49 dBm\n\
+                       \t\ttx bitrate: 2882.4 MBit/s 160MHz EHT-MCS 13 EHT-NSS 2\n";
+        let mlo = parse_iw_link_samples(mlo_raw, "local").expect("MLO link parse");
+        assert_eq!(mlo.len(), 2);
+        assert_eq!(mlo[0].bssid, "24:a4:3c:10:22:01");
+        assert_eq!(mlo[0].channel, 6);
+        assert_eq!(mlo[0].freq_mhz, 2437);
+        assert_eq!(mlo[0].wifi_gen, "Wi-Fi 7");
+        assert_eq!(mlo[1].bssid, "24:a4:3c:10:22:02");
+        assert_eq!(mlo[1].channel, 36);
+        assert_eq!(mlo[1].freq_mhz, 5180);
+        assert_eq!(mlo[1].wifi_gen, "Wi-Fi 7");
     }
 
     #[test]

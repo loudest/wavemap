@@ -197,9 +197,15 @@ run_tests() {
 
   if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
     if [[ "$JSON_MODE" -eq 0 ]]; then
-      cargo test --manifest-path "$ROOT_DIR/rust/Cargo.toml"
+      if ! cargo test --manifest-path "$ROOT_DIR/rust/Cargo.toml"; then
+        record_stage "test" "FAIL" "rust tests failed"
+        return 1
+      fi
     else
-      cargo test --manifest-path "$ROOT_DIR/rust/Cargo.toml" >/dev/null 2>&1
+      if ! cargo test --manifest-path "$ROOT_DIR/rust/Cargo.toml" >/dev/null 2>&1; then
+        record_stage "test" "FAIL" "rust tests failed"
+        return 1
+      fi
     fi
     ran=$((ran + 1))
     detail="rust:ok"
@@ -207,9 +213,15 @@ run_tests() {
 
   if command -v go >/dev/null 2>&1; then
     if [[ "$JSON_MODE" -eq 0 ]]; then
-      (cd "$ROOT_DIR" && go test -race ./...)
+      if ! (cd "$ROOT_DIR" && go test -race ./...); then
+        record_stage "test" "FAIL" "go race tests failed"
+        return 1
+      fi
     else
-      (cd "$ROOT_DIR" && go test -race ./... >/dev/null 2>&1)
+      if ! (cd "$ROOT_DIR" && go test -race ./... >/dev/null 2>&1); then
+        record_stage "test" "FAIL" "go race tests failed"
+        return 1
+      fi
     fi
     ran=$((ran + 1))
     detail="${detail:+${detail} }go-race:ok"
@@ -225,11 +237,15 @@ run_tests() {
 
 run_build() {
   if [[ "$JSON_MODE" -eq 0 ]]; then
-    "$ROOT_DIR/scripts/build.sh"
-    "$ROOT_DIR/scripts/build.sh" --linux
+    if ! "$ROOT_DIR/scripts/build.sh" || ! "$ROOT_DIR/scripts/build.sh" --linux; then
+      record_stage "build" "FAIL" "backend release or linux build failed"
+      return 1
+    fi
   else
-    "$ROOT_DIR/scripts/build.sh" >/dev/null 2>&1
-    "$ROOT_DIR/scripts/build.sh" --linux >/dev/null 2>&1
+    if ! "$ROOT_DIR/scripts/build.sh" >/dev/null 2>&1 || ! "$ROOT_DIR/scripts/build.sh" --linux >/dev/null 2>&1; then
+      record_stage "build" "FAIL" "backend release or linux build failed"
+      return 1
+    fi
   fi
 
   if [[ ! -x "$ROOT_DIR/dist/wavemap" ]]; then

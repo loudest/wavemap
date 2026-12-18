@@ -15,8 +15,8 @@ Use this checklist whenever adding features or fixing bugs in the backends or fr
 - **Domain & JSON Models**: `rust/src/model.rs` <-> `internal/model/types.go`
 - **RF Propagation & Wall Raycasting**: `rust/src/rfmath.rs` <-> `internal/rfmath/rfmath.go`
 - **Capture Drivers**:
-  - Linux `iw`/`nmcli`, `/proc/net/wireless`, UDP CSI, Simulator: `rust/src/capture.rs` <-> `internal/capture/`
-  - macOS CoreWLAN FFI & AirPort fallback: `rust/src/macos_wifi.rs` <-> `internal/capture/macos_wifi.go`
+  - Linux `iw`/`nmcli` (Wi-Fi 4-7 + MLO), `/proc/net/wireless`, UDP CSI, Simulator: `rust/src/capture.rs` <-> `internal/capture/`
+  - MacOS CoreWLAN FFI & AirPort fallback (2.4 / 5 / 6 GHz, Wi-Fi 4-7): `rust/src/macos_wifi.rs` <-> `internal/capture/macos_wifi.go`
 - **RF Engine (Kalman, RTI, Static Mesh Locking, 10m Trails)**: `rust/src/engine.rs` <-> `internal/engine/mapper.go`
 - **Persistence & Recordings**: `rust/src/store.rs` <-> `internal/store/store.go`
 - **HTTP & SSE Server**: `rust/src/server.rs` <-> `internal/server/server.go`

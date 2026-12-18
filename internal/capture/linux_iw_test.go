@@ -87,11 +87,91 @@ BSS 5a:04:4f:23:ff:4d(on wlp0s20f3)
 		t.Fatalf("unexpected deduplicated sample: %+v", got[0])
 	}
 
-	link, err := ParseIWLink("Connected to 5a:04:4f:23:ff:4d (on wlp0s20f3)\n\tSSID: loudest\n\tfreq: 5805.0\n\tsignal: -44 dBm\n", "local")
+	link, err := ParseIWLink("Connected to 5a:04:4f:23:ff:4d (on wlp0s20f3)\n\tSSID: loudest\n\tfreq: 5805.0\n\tsignal: -44 dBm\n\ttx bitrate: 1200.9 MBit/s 80MHz HE-MCS 11 HE-NSS 2\n", "local")
 	if err != nil {
 		t.Fatalf("unexpected float freq iw link error: %v", err)
 	}
-	if link.FreqMHz != 5805 || link.Channel != 161 {
+	if link.FreqMHz != 5805 || link.Channel != 161 || link.WiFiGen != "Wi-Fi 6" {
 		t.Fatalf("unexpected float freq link: %+v", link)
+	}
+}
+
+func TestParseIWWiFi4To7AndMLO(t *testing.T) {
+	scanRaw := `BSS 00:11:22:33:44:04(on wlan0)
+	freq: 2437
+	signal: -56.00 dBm
+	SSID: Legacy24-N
+	HT capabilities:
+	HT operation:
+		* primary channel: 6
+BSS 00:11:22:33:44:05(on wlan0)
+	freq: 5220.0
+	signal: -52.00 dBm
+	SSID: Office5-AC
+	HT capabilities:
+	VHT capabilities:
+BSS 00:11:22:33:44:06(on wlan0)
+	freq: 5935.0
+	signal: -50.00 dBm
+	SSID: Studio6E
+	HE capabilities:
+BSS 00:11:22:33:44:07(on wlan0)
+	freq: 5180.0
+	signal: -46.00 dBm
+	SSID: Mesh7-MLO
+	HT capabilities:
+	VHT capabilities:
+	HE capabilities:
+	EHT capabilities:
+`
+	got := ParseIWScan(scanRaw, "local")
+	if len(got) != 4 {
+		t.Fatalf("expected 4 samples, got %d", len(got))
+	}
+	if got[0].Channel != 6 || got[0].WiFiGen != "Wi-Fi 4" {
+		t.Fatalf("expected Wi-Fi 4 Ch6, got %+v", got[0])
+	}
+	if got[1].Channel != 44 || got[1].WiFiGen != "Wi-Fi 5" {
+		t.Fatalf("expected Wi-Fi 5 Ch44, got %+v", got[1])
+	}
+	if got[2].Channel != 2 || got[2].WiFiGen != "Wi-Fi 6E" {
+		t.Fatalf("expected Wi-Fi 6E Ch2 (5935 MHz), got %+v", got[2])
+	}
+	if got[3].Channel != 36 || got[3].WiFiGen != "Wi-Fi 7" {
+		t.Fatalf("expected Wi-Fi 7 Ch36, got %+v", got[3])
+	}
+
+	linkN, err := ParseIWLink("Connected to 00:11:22:33:44:04 (on wlan0)\n\tSSID: Legacy24-N\n\tfreq: 2437\n\tsignal: -58 dBm\n\ttx bitrate: 144.4 MBit/s MCS 15 short GI\n", "local")
+	if err != nil {
+		t.Fatalf("unexpected Wi-Fi 4 link error: %v", err)
+	}
+	if linkN.Channel != 6 || linkN.WiFiGen != "Wi-Fi 4" {
+		t.Fatalf("unexpected Wi-Fi 4 link: %+v", linkN)
+	}
+
+	mloRaw := `Connected to 24:a4:3c:10:22:00 (on wlan0)
+	MLD addr: 24:a4:3c:10:22:00
+	SSID: HomeMesh-7
+	Link 0 BSSID 24:a4:3c:10:22:01
+		freq: 2437.0
+		signal: -45 dBm
+		tx bitrate: 286.8 MBit/s 40MHz EHT-MCS 11 EHT-NSS 2
+	Link 1 BSSID 24:a4:3c:10:22:02
+		freq: 5180.0
+		signal: -49 dBm
+		tx bitrate: 2882.4 MBit/s 160MHz EHT-MCS 13 EHT-NSS 2
+`
+	mlo, err := ParseIWLinkSamples(mloRaw, "local")
+	if err != nil {
+		t.Fatalf("unexpected MLO link error: %v", err)
+	}
+	if len(mlo) != 2 {
+		t.Fatalf("expected 2 MLO links, got %d (%+v)", len(mlo), mlo)
+	}
+	if mlo[0].BSSID != "24:a4:3c:10:22:01" || mlo[0].Channel != 6 || mlo[0].WiFiGen != "Wi-Fi 7" {
+		t.Fatalf("unexpected MLO link 0: %+v", mlo[0])
+	}
+	if mlo[1].BSSID != "24:a4:3c:10:22:02" || mlo[1].Channel != 36 || mlo[1].WiFiGen != "Wi-Fi 7" {
+		t.Fatalf("unexpected MLO link 1: %+v", mlo[1])
 	}
 }

@@ -3,7 +3,7 @@ name = "wavemap"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "WaveMap Linux Wi-Fi Room Mapper and Movement Tracker (Rust Backend)"
+description = "WaveMap 3D MacOS and Linux Wi-Fi Room Mapper and Movement Tracker (Rust Backend)"
 
 [profile.release]
 opt-level = 3

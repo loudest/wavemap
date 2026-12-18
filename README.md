@@ -1,6 +1,12 @@
-# WaveMap - Linux Wi-Fi Room Mapper & Movement Tracker
+# WaveMap 3D - MacOS & Linux Wi-Fi Room Mapper & Movement Tracker
 
-WaveMap is a single-binary web application for mapping indoor rooms using Wi-Fi signals and tracking real-time movement across rooms on Ubuntu Linux. It provides **feature-parity Rust and Go backends** (zero external crate/module dependencies, zero Swift) with **automatic Rust-first toolchain detection**: whenever `cargo` and `rustc` are installed, the build and Ubuntu installer automatically build and use the **Rust** backend, falling back to **Go** only when Rust is unavailable.
+WaveMap 3D is a single-binary web application for mapping indoor rooms using Wi-Fi signals and tracking real-time movement across rooms on **MacOS** and **Linux**. It supports **2.4 GHz, 5 GHz, and 6 GHz** bands across **Wi-Fi 4 through Wi-Fi 7 (802.11n / ac / ax / be)** and provides **feature-parity Rust and Go backends** (zero external crate/module dependencies, zero Swift) with **automatic Rust-first toolchain detection**: whenever `cargo` and `rustc` are installed, the build and Linux installer automatically build and use the **Rust** backend, falling back to **Go** only when Rust is unavailable.
+
+## Supported Platforms & Wi-Fi Standards
+
+- **Operating Systems**: **MacOS** (Apple Silicon & Intel via CoreWLAN / `system_profiler`) and **Linux** (Ubuntu/Debian and other distributions via `iw` / `nmcli` and `/proc/net/wireless`).
+- **Wi-Fi Bands**: **2.4 GHz** (Ch 1-14), **5 GHz** (Ch 36-177), and **6 GHz** (Ch 1-233, including Ch 2 / 5935 MHz), with band-aware Friis distance calibration and band-tuned RSSI motion sensitivity.
+- **Wi-Fi Generations**: **Wi-Fi 4 (802.11n)**, **Wi-Fi 5 (802.11ac)**, **Wi-Fi 6 / 6E (802.11ax)**, and **Wi-Fi 7 (802.11be)**, including 20/40/80/160/320 MHz channels and Linux Wi-Fi 7 Multi-Link Operation (MLO).
 
 ## Backend Auto-Detection (Rust Preferred over Go)
 
@@ -30,11 +36,11 @@ Both backends share the exact same embedded HTML5/Canvas/SSE frontend (`internal
 ## Capabilities
 
 - **5 Live Wi-Fi Data Sources** (auto-detected by OS on startup and switchable live in the browser):
-  1. **macOS CoreWLAN / AirPort Scanner (`macos_wifi`)**: Automatically selected on macOS. In the Rust backend, polls connected AP RSSI and noise at ~4 Hz via native CoreWLAN FFI (zero Swift) and discovers nearby APs via CoreWLAN / `system_profiler SPAirPortDataType -json` (handling macOS 14+/27+ privacy redaction cleanly).
-  2. **Linux `iw` / `nmcli` Scanner (`linux_iw`)**: Automatically selected on Ubuntu/Linux when a wireless NIC is detected via `/sys/class/net/*/wireless`, combining periodic BSS scans (`iw dev <iface> scan dump` / `scan`, with `nmcli` fallback) with high-frequency `iw dev <iface> link` polling.
+  1. **MacOS CoreWLAN / AirPort Scanner (`macos_wifi`)**: Automatically selected on MacOS. Polls connected AP RSSI, noise, band (2.4 / 5 / 6 GHz), and active Wi-Fi generation (Wi-Fi 4 to Wi-Fi 7) at ~4 Hz while running non-blocking background CoreWLAN / `system_profiler` AP scans (zero Swift, handling MacOS 14+/27+ privacy redaction with persistent band-isolated AP matching).
+  2. **Linux `iw` / `nmcli` Scanner (`linux_iw`)**: Automatically selected on Linux when a wireless NIC is detected via `/sys/class/net/*/wireless`, combining non-blocking background BSS scans (`iw dev <iface> scan` / `scan dump`, with `nmcli` fallback) with 4 Hz `iw dev <iface> link` polling supporting single-link Wi-Fi 4/5/6/6E and Wi-Fi 7 MLO multi-link associations across 2.4 / 5 / 6 GHz.
   3. **Linux `/proc/net/wireless` Poller (`linux_proc`)**: Zero-subprocess kernel reader polling active Wi-Fi link signal and noise levels at ~8-10 Hz.
-  4. **UDP CSI & Multi-Node Sensor Ingest (`udp_csi` + `POST /api/ingest`)**: Receives JSON packets with RSSI and OFDM Channel State Information (CSI) subcarrier amplitude arrays from distributed Ubuntu laptops, Raspberry Pis, or ESP32-CSI / Nexmon / PicoScenes nodes.
-  5. **Physics-Based Multi-Wall RF Simulator (`simulator`)**: Models Log-Distance Path Loss, Keenan-Motley wall attenuation (drywall, glass, wood, concrete), Fresnel-zone human-body shadowing, and 52-subcarrier OFDM CSI synthesis for testing and calibration on any machine.
+  4. **UDP CSI & Multi-Node Sensor Ingest (`udp_csi` + `POST /api/ingest`)**: Receives JSON packets with RSSI and OFDM Channel State Information (CSI) subcarrier amplitude arrays from distributed Linux or MacOS hosts, Raspberry Pis, or ESP32-CSI / Nexmon / PicoScenes nodes.
+  5. **Physics-Based Multi-Wall RF Simulator (`simulator`)**: Models Log-Distance Path Loss, Keenan-Motley wall attenuation (drywall, glass, wood, concrete), Fresnel-zone human-body shadowing, and 52-subcarrier OFDM CSI synthesis across 2.4 GHz and 5 GHz (Wi-Fi 4 to Wi-Fi 7) for testing and calibration on any machine.
 - **Single-Room 3D Topography & Volumetric RF Analytics**:
   - Default **Side Z-Slice** 3D wireframe + heatmap renderer scanning **Above (+3.4m)**, **Current Room (0m)**, and **Below (-3.0m)** strata, plus **3D Orbit** and **Top 2D** plan views.
   - **Static Mesh Wi-Fi Auto-Mapper & Router Identification**: Uses the connected Wi-Fi base station name and locks discovered Mesh node coordinates (zero jiggle on RSSI noise). Turning Mesh Auto-Mapping off (`AUTO: OFF`) retains and highlights the connected **Router location** on the 3D/2D map, top-left proximity HUD, bottom-right `ROUTER LOCATION (FROM YOU)` card, and sidebar.
@@ -49,7 +55,16 @@ Both backends share the exact same embedded HTML5/Canvas/SSE frontend (`internal
 make run
 ```
 
-Open `http://localhost:8080` in your browser. On non-Linux hosts or machines without an active Linux wireless interface, `--mode auto` starts in **RF Physics Simulator** mode automatically.
+Open `http://localhost:8080` in your browser. `--mode auto` selects `macos_wifi` automatically on **MacOS**, `linux_iw` automatically on **Linux** when a wireless NIC is present, and falls back to **RF Physics Simulator** mode when no active wireless interface is available.
+
+### Run on MacOS
+
+```bash
+make build
+./dist/wavemap --listen 127.0.0.1:8080 --mode auto
+```
+
+On MacOS, `--mode auto` binds to `en0` (or the detected CoreWLAN interface) and scans 2.4 GHz, 5 GHz, and 6 GHz APs across Wi-Fi 4 through Wi-Fi 7.
 
 ### Test Both Backends
 
@@ -57,7 +72,7 @@ Open `http://localhost:8080` in your browser. On non-Linux hosts or machines wit
 make test
 ```
 
-### Deploy on Ubuntu Linux
+### Deploy on Linux (Ubuntu / Debian)
 
 Copy the repository to your Ubuntu machine and run:
 

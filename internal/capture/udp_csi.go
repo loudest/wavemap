@@ -22,6 +22,7 @@ type UDPPacket struct {
 	SSID       string               `json:"ssid,omitempty"`
 	Channel    int                  `json:"channel,omitempty"`
 	FreqMHz    int                  `json:"freq_mhz,omitempty"`
+	WiFiGen    string               `json:"wifi_gen,omitempty"`
 	RSSI       *float64             `json:"rssi,omitempty"`
 	Noise      float64              `json:"noise,omitempty"`
 	CSI        []float64            `json:"csi,omitempty"`
@@ -165,6 +166,7 @@ func ParseUDPPacket(payload []byte, fallbackNode string) (model.SignalFrame, boo
 			SSID:        ssid,
 			Channel:     ch,
 			FreqMHz:     pkt.FreqMHz,
+			WiFiGen:     pkt.WiFiGen,
 			RSSI:        *pkt.RSSI,
 			Noise:       noise,
 			LinkQuality: rfmath.RSSIToQuality(*pkt.RSSI),

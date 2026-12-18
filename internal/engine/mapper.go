@@ -19,6 +19,7 @@ type signalTracker struct {
 	ssid         string
 	channel      int
 	freqMHz      int
+	wifiGen      string
 	kf           *Kalman1D
 	window       []float64
 	rawRSSI      float64
@@ -462,6 +463,7 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	)
 
 	// 1. Update per-link Kalman filters, variance, CSI spectral energy, and motion score.
+	seenInFrame := make(map[string]bool, len(frame.Samples))
 	for _, sm := range frame.Samples {
 		node := sm.SourceNode
 		if node == "" {
@@ -469,6 +471,7 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 		bssid := strings.ToLower(sm.BSSID)
 		key := node + "|" + bssid
+		seenInFrame[key] = true
 
 		st, ok := m.signals[key]
 		if !ok {
@@ -491,6 +494,9 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 		if sm.FreqMHz > 0 {
 			st.freqMHz = sm.FreqMHz
+		}
+		if sm.WiFiGen != "" {
+			st.wifiGen = sm.WiFiGen
 		}
 		st.rawRSSI = sm.RSSI
 		st.filteredRSSI = st.kf.Update(sm.RSSI)
@@ -558,11 +564,17 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		// Combine body shadowing (deltaDB), multipath variance (stdDev), and CSI subcarrier energy.
 		var rawMotion float64
 		if len(sm.CSI) == 0 && st.csiEnergy < 0.01 {
-			// RSSI-only capture (Linux iw/proc, macOS Wi-Fi): re-normalize weights across
-			// delta and variance so walking perturbations (2-6 dB) use the full 0..1 range
-			// while staying calm under idle +/- 1 dB quantization noise.
-			deltaTerm := rfmath.Clamp((st.deltaDB-0.9)/4.2, 0, 1)
-			varTerm := rfmath.Clamp((st.stdDev-0.65)/1.85, 0, 1)
+			// RSSI-only capture (Linux iw/proc, macOS Wi-Fi): band-aware scaling.
+			// 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
+			// than 5/6 GHz, producing smaller (2-4 dB) dips while staying calm under idle jitter.
+			var deltaTerm, varTerm float64
+			if rfmath.Is24GHzBand(st.freqMHz, st.channel) {
+				deltaTerm = rfmath.Clamp((st.deltaDB-0.75)/3.1, 0, 1)
+				varTerm = rfmath.Clamp((st.stdDev-0.55)/1.45, 0, 1)
+			} else {
+				deltaTerm = rfmath.Clamp((st.deltaDB-0.9)/4.2, 0, 1)
+				varTerm = rfmath.Clamp((st.stdDev-0.65)/1.85, 0, 1)
+			}
 			rawMotion = rfmath.Clamp(deltaTerm*0.62+varTerm*0.38, 0, 1)
 		} else {
 			deltaTerm := rfmath.Clamp((st.deltaDB-0.85)/6.2, 0, 1)
@@ -581,6 +593,18 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 		}
 	}
 
+	// Gently decay motionScore for signals not refreshed in this frame once > 1.5s old
+	// so transient neighbor scan spikes settle back to calm instead of freezing for 15s.
+	decay := math.Exp(-dt / 2.2)
+	for key, st := range m.signals {
+		if !seenInFrame[key] && now.Sub(st.lastSeen) > 1500*time.Millisecond && st.motionScore > 0 {
+			st.motionScore *= decay
+			if st.motionScore < 0.005 {
+				st.motionScore = 0
+			}
+		}
+	}
+
 	if len(bestCSISpectrum) > 0 {
 		m.latestCSI = append(m.latestCSI[:0], bestCSISpectrum...)
 	}
@@ -588,7 +612,7 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	// 2. Auto-map Mesh Wi-Fi nodes -> build 3D links -> update Room, Above & Below grids.
 	m.inferMeshNodesLocked(now)
 	links := m.buildLinksLocked(now)
-	globalMotion, meanRSSI, maxCSI := m.computeGlobalMetricsLocked(now)
+	globalMotion, meanRSSI, maxCSI := m.computeGlobalMetricsLocked(now, links)
 	m.updateMotionGridLocked(links, globalMotion)
 	m.updateVerticalGridsLocked()
 
@@ -653,7 +677,7 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 		if now.Sub(st.lastSeen) > 25*time.Second {
 			continue
 		}
-		tx := defaultTx
+		tx := rfmath.BandTxPower1m(defaultTx, st.freqMHz, st.channel)
 		anchorID := ""
 		if ap, ok := apByBSSID[st.bssid]; ok {
 			anchorID = ap.ID
@@ -672,6 +696,7 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 			SSID:         displaySSID,
 			Channel:      st.channel,
 			FreqMHz:      st.freqMHz,
+			WiFiGen:      st.wifiGen,
 			RawRSSI:      math.Round(st.rawRSSI*10) / 10,
 			FilteredRSSI: math.Round(st.filteredRSSI*10) / 10,
 			BaselineRSSI: math.Round(st.baselineRSSI*10) / 10,
@@ -758,7 +783,7 @@ func (m *Mapper) Snapshot(capStatus model.CaptureStatus, simState model.Simulato
 		}
 	}
 
-	globalMotion, _, _ := m.computeGlobalMetricsLocked(now)
+	globalMotion, _, _ := m.computeGlobalMetricsLocked(now, links)
 	motionState := m.classifyMotionLocked(globalMotion)
 
 	return model.TelemetrySnapshot{
@@ -1025,13 +1050,15 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 	primaryBase := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(primary.ssid), "(connected)"))
 	primaryHasSSID := primaryBase != "" && !strings.HasPrefix(primaryBase, "Connected AP") && !strings.HasPrefix(primaryBase, "AP Ch") && primaryBase != "<hidden>"
 	primaryOUI := goMacOUI(primary.bssid)
-	primary5G := primary.freqMHz >= 5000 || primary.channel > 14
+	primaryBand := rfmath.BandFromFreqChannel(primary.freqMHz, primary.channel)
+	primaryTx := rfmath.BandTxPower1m(defaultTx, primary.freqMHz, primary.channel)
+	primaryPathLoss := primaryTx - primary.baselineRSSI
 
 	maxRX := math.Max(1.8, m.floorplan.WidthM*0.44)
 	maxRY := math.Max(1.6, m.floorplan.HeightM*0.44)
 
 	if _, ok := m.lockedMesh[primaryBSSID]; !ok {
-		d := rfmath.EstimateDistanceM(primary.baselineRSSI, defaultTx, pathLoss)
+		d := rfmath.EstimateDistanceM(primary.baselineRSSI, primaryTx, pathLoss)
 		layer := "room"
 		if ov, has := m.meshLayerOverrides[primaryBSSID]; has {
 			layer = ov
@@ -1081,8 +1108,8 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 			if o := goMacOUI(st.bssid); primaryOUI != "" && o == primaryOUI {
 				sc += 45.0
 			}
-			if (st.freqMHz >= 5000 || st.channel > 14) == primary5G {
-				sc += 8.0
+			if rfmath.BandFromFreqChannel(st.freqMHz, st.channel) == primaryBand {
+				sc += 4.0
 			}
 			if st.channel != primary.channel && st.channel > 0 {
 				sc += 5.0
@@ -1110,28 +1137,26 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 					belowCount++
 				}
 			}
-			band := "2.4GHz"
-			if st.freqMHz >= 5900 {
-				band = "6GHz"
-			} else if st.freqMHz >= 5000 || st.channel > 14 {
-				band = "5GHz"
-			}
+			band := rfmath.BandFromFreqChannel(st.freqMHz, st.channel)
+			stTx := rfmath.BandTxPower1m(defaultTx, st.freqMHz, st.channel)
+			stPathLoss := stTx - st.baselineRSSI
+			normRSSI := defaultTx - stPathLoss
 
 			layer := "room"
 			h := goStableHash(st.bssid)
 			if ov, has := m.meshLayerOverrides[st.bssid]; has {
 				layer = ov
 			} else {
-				relLoss := primary.baselineRSSI - st.baselineRSSI
-				if relLoss <= 9.0 && st.baselineRSSI >= -52.0 && slot <= 2 {
+				relLoss := stPathLoss - primaryPathLoss
+				if relLoss <= 9.0 && normRSSI >= -52.0 && slot <= 2 {
 					layer = "room"
 				} else if aboveCount == 0 && slot >= 1 {
 					layer = "above"
 				} else if belowCount == 0 && slot >= 2 {
 					layer = "below"
-				} else if relLoss <= 14.0 && st.baselineRSSI >= -57.0 && slot%3 == 0 {
+				} else if relLoss <= 14.0 && normRSSI >= -57.0 && slot%3 == 0 {
 					layer = "room"
-				} else if (band == "5GHz" && h%3 != 0) || (aboveCount <= belowCount && h%2 == 0) {
+				} else if ((band == "5GHz" || band == "6GHz") && h%3 != 0) || (aboveCount <= belowCount && h%2 == 0) {
 					layer = "above"
 				} else {
 					layer = "below"
@@ -1139,7 +1164,7 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 			}
 
 			z := goLayerElevationZ(layer, false, st.bssid)
-			d := rfmath.EstimateDistanceM(st.baselineRSSI, defaultTx, pathLoss)
+			d := rfmath.EstimateDistanceM(st.baselineRSSI, stTx, pathLoss)
 			var nx, ny float64
 			if ap, has := apAnchors[st.bssid]; has {
 				nx, ny = ap.X, ap.Y
@@ -1197,13 +1222,12 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 			lk.x = math.Round(ap.X*100) / 100
 			lk.y = math.Round(ap.Y*100) / 100
 		}
-		band := "2.4GHz"
-		if st.freqMHz >= 5900 {
-			band = "6GHz"
-		} else if st.freqMHz >= 5000 || st.channel > 14 {
-			band = "5GHz"
+		band := rfmath.BandFromFreqChannel(st.freqMHz, st.channel)
+		nodeTx := rfmath.BandTxPower1m(defaultTx, st.freqMHz, st.channel)
+		if ap, has := apAnchors[st.bssid]; has && ap.TxPower1m != 0 {
+			nodeTx = ap.TxPower1m
 		}
-		steadyD := rfmath.EstimateDistanceM(st.baselineRSSI, defaultTx, pathLoss)
+		steadyD := rfmath.EstimateDistanceM(st.baselineRSSI, nodeTx, pathLoss)
 
 		rawClean := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(st.ssid), "(connected)"))
 		isGeneric := rawClean == "" || strings.HasPrefix(rawClean, "AP Ch") || strings.HasPrefix(rawClean, "Connected AP") || rawClean == "<hidden>"
@@ -1243,6 +1267,7 @@ func (m *Mapper) inferMeshNodesLocked(now time.Time) {
 			EstDistanceM: math.Round(steadyD*10) / 10,
 			Channel:      st.channel,
 			Band:         band,
+			WiFiGen:      st.wifiGen,
 			Confidence:   conf,
 		})
 	}
@@ -1315,13 +1340,20 @@ func (m *Mapper) updateVerticalGridsLocked() {
 				d2 := rfmath.Dist(mn.X, mn.Y, cx, cy)
 				sigNorm := rfmath.Clamp((mn.RSSI+92.0)/52.0, 0.12, 1.0)
 				energy := rfmath.Clamp(sigNorm*0.62+mn.MotionScore*0.72, 0, 1) * math.Exp(-(d2*d2)/6.5)
+				mnTx := defaultTx
+				switch mn.Band {
+				case "2.4GHz":
+					mnTx = defaultTx + 5.0
+				case "6GHz":
+					mnTx = defaultTx - 2.0
+				}
 
 				switch mn.Layer {
 				case "above":
 					if energy > aboveVal {
 						aboveVal = energy
 					}
-					bleed := rfmath.PredictRSSI(defaultTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 11.0)
+					bleed := rfmath.PredictRSSI(mnTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 11.0)
 					if bleed > roomBest {
 						roomBest = bleed
 					}
@@ -1329,7 +1361,7 @@ func (m *Mapper) updateVerticalGridsLocked() {
 					if energy > belowVal {
 						belowVal = energy
 					}
-					bleed := rfmath.PredictRSSI(defaultTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 12.0)
+					bleed := rfmath.PredictRSSI(mnTx, pathLoss, math.Hypot(d2, math.Abs(mn.Z-1.2)), 12.0)
 					if bleed > roomBest {
 						roomBest = bleed
 					}
@@ -1341,7 +1373,7 @@ func (m *Mapper) updateVerticalGridsLocked() {
 						belowVal = energy * 0.22
 					}
 					wLoss := rfmath.WallAttenuationAlongRay(mn.X, mn.Y, cx, cy, m.floorplan.Walls)
-					rssi := rfmath.PredictRSSI(defaultTx, pathLoss, d2, wLoss)
+					rssi := rfmath.PredictRSSI(mnTx, pathLoss, d2, wLoss)
 					if rssi > roomBest {
 						roomBest = rssi
 					}
@@ -1865,7 +1897,7 @@ func (m *Mapper) updateTargetsLocked(now time.Time, dt float64, links []model.Li
 		} else {
 			tg.missed++
 			tg.confidence *= 0.8
-			if tg.missed < 6 && now.Sub(tg.lastUpdate) < 1200*time.Millisecond {
+			if tg.missed < 7 && now.Sub(tg.lastUpdate) < 1400*time.Millisecond {
 				alive = append(alive, tg)
 			} else if len(tg.trail) >= 2 {
 				tz, tlayer := m.estimateTargetElevationLocked(tg.tracker.X, tg.tracker.Y)
@@ -1978,7 +2010,7 @@ func (m *Mapper) localizeByTrilaterationLocked(now time.Time) (float64, float64,
 		}
 		tx := ap.TxPower1m
 		if tx == 0 {
-			tx = defaultTx
+			tx = rfmath.BandTxPower1m(defaultTx, st.freqMHz, st.channel)
 		}
 		d := rfmath.EstimateDistanceM(st.filteredRSSI, tx, pathLoss)
 		w := 1.0 / (d*d + 0.5)
@@ -2090,17 +2122,17 @@ func (m *Mapper) classifyMotionLocked(level float64) string {
 	return "calm"
 }
 
-func (m *Mapper) computeGlobalMetricsLocked(now time.Time) (motionIndex, meanRSSI, maxCSI float64) {
+func (m *Mapper) computeGlobalMetricsLocked(now time.Time, links []model.LinkState) (motionIndex, meanRSSI, maxCSI float64) {
 	var rssiSum float64
 	var activeCount int
-	var topScores []float64
+	var sigScores []float64
 	for _, st := range m.signals {
 		if now.Sub(st.lastSeen) > 15*time.Second {
 			continue
 		}
 		rssiSum += st.filteredRSSI
 		activeCount++
-		topScores = append(topScores, st.motionScore)
+		sigScores = append(sigScores, st.motionScore)
 		if st.csiEnergy > maxCSI {
 			maxCSI = st.csiEnergy
 		}
@@ -2109,6 +2141,19 @@ func (m *Mapper) computeGlobalMetricsLocked(now time.Time) (motionIndex, meanRSS
 		return 0, -90, 0
 	}
 	meanRSSI = rssiSum / float64(activeCount)
+
+	// Prefer active sensing links (mapped Router / Mesh / pinned APs) when available
+	// so distant unmapped neighbor APs cannot trigger false ACTIVE state with 0 targets.
+	var linkScores []float64
+	for _, lk := range links {
+		if lk.Kind != "backhaul" {
+			linkScores = append(linkScores, lk.MotionScore)
+		}
+	}
+	topScores := sigScores
+	if len(linkScores) > 0 {
+		topScores = linkScores
+	}
 	sort.Slice(topScores, func(i, j int) bool { return topScores[i] > topScores[j] })
 	// Average up to top 3 disturbed links so one moving link is not diluted by idle neighbor APs.
 	var activeSum float64

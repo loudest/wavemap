@@ -120,7 +120,10 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 			continue
 		}
 		name := strings.TrimSpace(line)
-		if name != "" && !isMacRedacted(name) && !seen[name] {
+		if name == "" || isMacRedacted(name) || strings.HasPrefix(name, "AuthorizationCreate") || strings.HasPrefix(name, "Error:") {
+			continue
+		}
+		if !seen[name] {
 			seen[name] = true
 			names = append(names, name)
 		}
@@ -145,6 +148,7 @@ func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFram
 
 	s.setStatus(true, fmt.Sprintf("scanning macOS Wi-Fi on %s via system_profiler", s.iface))
 
+	matcher := NewRedactedAPMatcher()
 	runScan := func() {
 		cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -153,7 +157,7 @@ func (s *MacOSWifiSource) Start(ctx context.Context, out chan<- model.SignalFram
 			s.setStatus(false, fmt.Sprintf("system_profiler scan failed: %v", err))
 			return
 		}
-		ifaceName, samples := ParseSystemProfilerJSON(raw, s.iface, "local")
+		ifaceName, samples := parseSystemProfilerJSONWithMatcher(raw, s.iface, "local", matcher, time.Now())
 		if len(samples) == 0 {
 			s.setStatus(false, fmt.Sprintf("macOS Wi-Fi scan returned 0 APs on %s (ensure Wi-Fi is enabled)", s.iface))
 			return
@@ -236,12 +240,209 @@ type spNetwork struct {
 	Name        string `json:"_name"`
 	BSSID       string `json:"spairport_network_bssid"`
 	Channel     string `json:"spairport_network_channel"`
+	PHYMode     string `json:"spairport_network_phymode"`
 	Security    string `json:"spairport_security_mode"`
 	SignalNoise string `json:"spairport_signal_noise"`
 }
 
+// RawMacAP holds a nearby AP reading prior to persistent redacted-slot assignment.
+type RawMacAP struct {
+	Channel  int
+	Band     string
+	Width    string
+	WiFiGen  string
+	Security string
+	SSID     string
+	BSSID    string
+	RSSI     float64
+	Noise    float64
+}
+
+type redactedSlot struct {
+	idx      int
+	rssiEMA  float64
+	lastSeen time.Time
+}
+
+// RedactedAPMatcher assigns stable synthetic IDs to macOS redacted APs across scans via
+// nearest-RSSI matching per (channel, band, width, security) bucket and strips connected duplicates.
+type RedactedAPMatcher struct {
+	slots   map[string][]*redactedSlot
+	nextIdx map[string]int
+}
+
+func NewRedactedAPMatcher() *RedactedAPMatcher {
+	return &RedactedAPMatcher{
+		slots:   make(map[string][]*redactedSlot),
+		nextIdx: make(map[string]int),
+	}
+}
+
+func (m *RedactedAPMatcher) Assign(raw []RawMacAP, connHint *model.SignalSample, sourceNode string, now time.Time) []model.SignalSample {
+	if sourceNode == "" {
+		sourceNode = "local"
+	}
+	var out []model.SignalSample
+	var redacted []RawMacAP
+
+	connBSSID := ""
+	connRedacted := false
+	if connHint != nil {
+		connBSSID = strings.ToLower(strings.TrimSpace(connHint.BSSID))
+		connRedacted = strings.Contains(connBSSID, ":connected")
+	}
+
+	for _, ap := range raw {
+		bssid := strings.ToLower(strings.TrimSpace(ap.BSSID))
+		if !isMacRedacted(bssid) {
+			if connBSSID != "" && bssid == connBSSID {
+				continue
+			}
+			ssid := strings.TrimSpace(ap.SSID)
+			if isMacRedacted(ssid) {
+				ssid = fmt.Sprintf("AP Ch%d (%s %s)", ap.Channel, ap.Band, ap.Security)
+			}
+			out = append(out, model.SignalSample{
+				BSSID:       bssid,
+				SSID:        ssid,
+				Channel:     ap.Channel,
+				FreqMHz:     channelToFreqMHz(ap.Channel, ap.Band),
+				WiFiGen:     ap.WiFiGen,
+				RSSI:        ap.RSSI,
+				Noise:       ap.Noise,
+				LinkQuality: rfmath.RSSIToQuality(ap.RSSI),
+				SourceNode:  sourceNode,
+			})
+		} else {
+			redacted = append(redacted, ap)
+		}
+	}
+
+	if connRedacted && connHint != nil {
+		connBand := rfmath.BandFromFreqChannel(connHint.FreqMHz, connHint.Channel)
+		bestIdx := -1
+		bestDiff := 8.0
+		for i, ap := range redacted {
+			if connHint.Channel > 0 && ap.Channel != connHint.Channel {
+				continue
+			}
+			if ap.Band != "" && ap.Band != connBand {
+				continue
+			}
+			diff := ap.RSSI - connHint.RSSI
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= bestDiff {
+				bestDiff = diff
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			redacted = append(redacted[:bestIdx], redacted[bestIdx+1:]...)
+		}
+	}
+
+	for gkey, slots := range m.slots {
+		kept := slots[:0]
+		for _, sl := range slots {
+			if now.Sub(sl.lastSeen) <= 45*time.Second {
+				kept = append(kept, sl)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.slots, gkey)
+		} else {
+			m.slots[gkey] = kept
+		}
+	}
+
+	grouped := make(map[string][]RawMacAP)
+	var keys []string
+	for _, ap := range redacted {
+		gkey := strings.ToLower(fmt.Sprintf("ch%d-%s-%s-%s", ap.Channel, ap.Band, ap.Width, ap.Security))
+		if _, ok := grouped[gkey]; !ok {
+			keys = append(keys, gkey)
+		}
+		grouped[gkey] = append(grouped[gkey], ap)
+	}
+	sort.Strings(keys)
+
+	type pair struct {
+		oi   int
+		si   int
+		diff float64
+	}
+
+	for _, gkey := range keys {
+		obs := grouped[gkey]
+		sort.Slice(obs, func(i, j int) bool { return obs[i].RSSI > obs[j].RSSI })
+		slots := m.slots[gkey]
+
+		var pairs []pair
+		for oi, ap := range obs {
+			for si, sl := range slots {
+				d := ap.RSSI - sl.rssiEMA
+				if d < 0 {
+					d = -d
+				}
+				if d <= 12.0 {
+					pairs = append(pairs, pair{oi: oi, si: si, diff: d})
+				}
+			}
+		}
+		sort.Slice(pairs, func(i, j int) bool { return pairs[i].diff < pairs[j].diff })
+
+		obsIdx := make([]int, len(obs))
+		slotUsed := make([]bool, len(slots))
+		for _, pr := range pairs {
+			if obsIdx[pr.oi] == 0 && !slotUsed[pr.si] {
+				obsIdx[pr.oi] = slots[pr.si].idx
+				slotUsed[pr.si] = true
+				slots[pr.si].rssiEMA = 0.75*slots[pr.si].rssiEMA + 0.25*obs[pr.oi].RSSI
+				slots[pr.si].lastSeen = now
+			}
+		}
+
+		for oi, ap := range obs {
+			idx := obsIdx[oi]
+			if idx == 0 {
+				m.nextIdx[gkey]++
+				idx = m.nextIdx[gkey]
+				slots = append(slots, &redactedSlot{idx: idx, rssiEMA: ap.RSSI, lastSeen: now})
+			}
+			bssid := fmt.Sprintf("mac:%s:%d", gkey, idx)
+			ssid := strings.TrimSpace(ap.SSID)
+			if isMacRedacted(ssid) {
+				if idx > 1 {
+					ssid = fmt.Sprintf("AP Ch%d (%s %s) #%d", ap.Channel, ap.Band, ap.Security, idx)
+				} else {
+					ssid = fmt.Sprintf("AP Ch%d (%s %s)", ap.Channel, ap.Band, ap.Security)
+				}
+			}
+			out = append(out, model.SignalSample{
+				BSSID:       bssid,
+				SSID:        ssid,
+				Channel:     ap.Channel,
+				FreqMHz:     channelToFreqMHz(ap.Channel, ap.Band),
+				WiFiGen:     ap.WiFiGen,
+				RSSI:        ap.RSSI,
+				Noise:       ap.Noise,
+				LinkQuality: rfmath.RSSIToQuality(ap.RSSI),
+				SourceNode:  sourceNode,
+			})
+		}
+		m.slots[gkey] = slots
+	}
+	return out
+}
+
 // ParseSystemProfilerJSON parses `system_profiler SPAirPortDataType -json` into SignalSample slices.
 func ParseSystemProfilerJSON(raw []byte, filterIface string, sourceNode string) (string, []model.SignalSample) {
+	return parseSystemProfilerJSONWithMatcher(raw, filterIface, sourceNode, NewRedactedAPMatcher(), time.Now())
+}
+
+func parseSystemProfilerJSONWithMatcher(raw []byte, filterIface string, sourceNode string, matcher *RedactedAPMatcher, now time.Time) (string, []model.SignalSample) {
 	if sourceNode == "" {
 		sourceNode = "local"
 	}
@@ -263,13 +464,15 @@ func ParseSystemProfilerJSON(raw []byte, filterIface string, sourceNode string) 
 			}
 			chosenIface = iface.Name
 
+			var connSample *model.SignalSample
 			if iface.Current != nil {
 				if rssi, noise, ok := parseSignalNoise(iface.Current.SignalNoise); ok {
 					ch, band, _ := parseMacChannelSpec(iface.Current.Channel)
 					freq := channelToFreqMHz(ch, band)
+					wifiGen := parseMacPHYMode(iface.Current.PHYMode, band)
 					bssid := strings.ToLower(strings.TrimSpace(iface.Current.BSSID))
 					if isMacRedacted(bssid) {
-						bssid = fmt.Sprintf("mac:%s:connected:ch%d", iface.Name, ch)
+						bssid = fmt.Sprintf("mac:%s:connected:%s:ch%d", iface.Name, macBandTag(band), ch)
 					}
 					ssid := strings.TrimSpace(iface.Current.Name)
 					if isMacRedacted(ssid) {
@@ -277,86 +480,42 @@ func ParseSystemProfilerJSON(raw []byte, filterIface string, sourceNode string) 
 					} else {
 						ssid += " (connected)"
 					}
-					samples = append(samples, model.SignalSample{
+					cs := model.SignalSample{
 						BSSID:       bssid,
 						SSID:        ssid,
 						Channel:     ch,
 						FreqMHz:     freq,
+						WiFiGen:     wifiGen,
 						RSSI:        rssi,
 						Noise:       noise,
 						LinkQuality: rfmath.RSSIToQuality(rssi),
 						SourceNode:  sourceNode,
-					})
+					}
+					connSample = &cs
+					samples = append(samples, cs)
 				}
 			}
 
-			type parsedNet struct {
-				ch    int
-				band  string
-				width string
-				sec   string
-				name  string
-				bssid string
-				rssi  float64
-				noise float64
-			}
-			var others []parsedNet
+			var others []RawMacAP
 			for _, n := range iface.Others {
 				rssi, noise, ok := parseSignalNoise(n.SignalNoise)
 				if !ok {
 					continue
 				}
 				ch, band, width := parseMacChannelSpec(n.Channel)
-				others = append(others, parsedNet{
-					ch:    ch,
-					band:  band,
-					width: width,
-					sec:   shortMacSecurity(n.Security),
-					name:  strings.TrimSpace(n.Name),
-					bssid: strings.ToLower(strings.TrimSpace(n.BSSID)),
-					rssi:  rssi,
-					noise: noise,
+				others = append(others, RawMacAP{
+					Channel:  ch,
+					Band:     band,
+					Width:    width,
+					WiFiGen:  parseMacPHYMode(n.PHYMode, band),
+					Security: shortMacSecurity(n.Security),
+					SSID:     strings.TrimSpace(n.Name),
+					BSSID:    strings.ToLower(strings.TrimSpace(n.BSSID)),
+					RSSI:     rssi,
+					Noise:    noise,
 				})
 			}
-			sort.Slice(others, func(i, j int) bool {
-				if others[i].ch != others[j].ch {
-					return others[i].ch < others[j].ch
-				}
-				if others[i].sec != others[j].sec {
-					return others[i].sec < others[j].sec
-				}
-				return others[i].rssi > others[j].rssi
-			})
-
-			groups := make(map[string]int)
-			for _, n := range others {
-				gkey := fmt.Sprintf("ch%d-%s-%s-%s", n.ch, n.band, n.width, n.sec)
-				groups[gkey]++
-				idx := groups[gkey]
-
-				bssid := n.bssid
-				if isMacRedacted(bssid) {
-					bssid = strings.ToLower(fmt.Sprintf("mac:%s:%d", gkey, idx))
-				}
-				ssid := n.name
-				if isMacRedacted(ssid) {
-					if idx > 1 {
-						ssid = fmt.Sprintf("AP Ch%d (%s %s) #%d", n.ch, n.band, n.sec, idx)
-					} else {
-						ssid = fmt.Sprintf("AP Ch%d (%s %s)", n.ch, n.band, n.sec)
-					}
-				}
-				samples = append(samples, model.SignalSample{
-					BSSID:       bssid,
-					SSID:        ssid,
-					Channel:     n.ch,
-					FreqMHz:     channelToFreqMHz(n.ch, n.band),
-					RSSI:        n.rssi,
-					Noise:       n.noise,
-					LinkQuality: rfmath.RSSIToQuality(n.rssi),
-					SourceNode:  sourceNode,
-				})
-			}
+			samples = append(samples, matcher.Assign(others, connSample, sourceNode, now)...)
 
 			if len(samples) > 0 {
 				return chosenIface, samples
@@ -408,6 +567,8 @@ func parseMacChannelSpec(raw string) (int, string, string) {
 	}
 	width := "20MHz"
 	switch {
+	case strings.Contains(raw, "320MHz"):
+		width = "320MHz"
 	case strings.Contains(raw, "160MHz"):
 		width = "160MHz"
 	case strings.Contains(raw, "80MHz"):
@@ -418,11 +579,62 @@ func parseMacChannelSpec(raw string) (int, string, string) {
 	return ch, band, width
 }
 
+func macBandTag(band string) string {
+	switch {
+	case strings.Contains(band, "6GHz"):
+		return "6g"
+	case strings.Contains(band, "5GHz"):
+		return "5g"
+	default:
+		return "2g"
+	}
+}
+
+func parseMacPHYMode(raw, band string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" || low == "none" {
+		return ""
+	}
+	hasTok := func(tok string) bool {
+		parts := strings.FieldsFunc(low, func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+		})
+		for _, p := range parts {
+			if p == tok || strings.HasSuffix(p, "11"+tok) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case hasTok("be") || strings.Contains(low, "wi-fi 7") || strings.Contains(low, "wifi 7"):
+		return "Wi-Fi 7"
+	case hasTok("ax") || strings.Contains(low, "wi-fi 6") || strings.Contains(low, "wifi 6"):
+		if strings.Contains(band, "6GHz") {
+			return "Wi-Fi 6E"
+		}
+		return "Wi-Fi 6"
+	case hasTok("ac") || strings.Contains(low, "wi-fi 5") || strings.Contains(low, "wifi 5"):
+		// IEEE 802.11ac (Wi-Fi 5) is strictly 5 GHz; 2.4 GHz vendor VHT/TurboQAM APs are Wi-Fi 4.
+		if strings.Contains(band, "2.4") || strings.Contains(band, "2GHz") {
+			return "Wi-Fi 4"
+		}
+		return "Wi-Fi 5"
+	case hasTok("n") || strings.Contains(low, "wi-fi 4") || strings.Contains(low, "wifi 4"):
+		return "Wi-Fi 4"
+	default:
+		return ""
+	}
+}
+
 func channelToFreqMHz(ch int, band string) int {
 	if ch <= 0 {
 		return 0
 	}
 	if strings.Contains(band, "6GHz") {
+		if ch == 2 {
+			return 5935
+		}
 		return 5950 + ch*5
 	}
 	if strings.Contains(band, "5GHz") || ch > 14 {

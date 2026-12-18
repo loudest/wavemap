@@ -1,6 +1,6 @@
 # WaveMap 3D - Agent Engineering Guide
 
-WaveMap 3D is a single-binary Wi-Fi room mapping, 3D vertical RF topography, Mesh auto-mapping, and device-free movement tracking web application for Ubuntu Linux and macOS.
+WaveMap 3D is a single-binary Wi-Fi room mapping, 3D vertical RF topography, Mesh auto-mapping, and device-free movement tracking web application for **MacOS** and **Linux** supporting 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 4 through Wi-Fi 7 (802.11n / ac / ax / be).
 
 This repository is structured as an agentic codebase with an executable verification harness (`harness/`), workspace skills (`.agents/skills/`), and lifecycle hooks (`.agents/hooks.json`).
 
@@ -17,10 +17,10 @@ This repository is structured as an agentic codebase with an executable verifica
 
 1. **Rust Preferred Over Go, Zero Swift**:
    - Auto-detect Rust (`cargo` + `rustc`) and prefer building the Rust backend over Go.
-   - Keep full Go fallback parity (used when Rust is unavailable or for static Linux cross-compilation from macOS).
+   - Keep full Go fallback parity (used when Rust is unavailable or for static Linux cross-compilation from MacOS).
    - Never add Swift code or Swift compilation steps.
 2. **Zero External Dependencies**:
-   - `rust/Cargo.toml` must have an empty `[dependencies]` section (Rust stdlib + macOS CoreWLAN FFI only).
+   - `rust/Cargo.toml` must have an empty `[dependencies]` section (Rust stdlib + MacOS CoreWLAN FFI only).
    - `go.mod` must have zero external `require` entries (Go stdlib only).
    - `internal/server/web/` must require no Node/npm build pipeline.
 3. **Dual-Backend Parity**:
@@ -31,6 +31,7 @@ This repository is structured as an agentic codebase with an executable verifica
    - When Mesh Auto-Mapper is OFF (`auto_mesh: false`), retain the single primary connected router and identify its location prominently in the UI (`ROUTER LOCATION (FROM YOU)`, `ROUTER:` canvas badge, `[ROUTER]` sidebar card).
    - Distinct 3D vs 2D markers: 3D uses dark red Pyramid (`YOU`), shaded Cubes (Wi-Fi/Mesh), and multi-color Orbs (Targets); 2D (`Top 2D`) uses dark red Triangle (`YOU`), Squares (Wi-Fi/Mesh), and multi-color Circles (Targets).
    - Target movement trails use per-target colors with dotted lines and persist for 10 minutes (`600_000` ms) before disappearing.
+   - Dual-platform RF parity: both MacOS (`macos_wifi`) and Linux (`linux_iw` / `linux_proc`) must support 2.4 GHz, 5 GHz, and 6 GHz bands across Wi-Fi 4 through Wi-Fi 7 (including band-aware Friis distance calibration, band-tuned RSSI motion tracking, and Linux Wi-Fi 7 MLO).
    - Bump cache-bust query params (`?v=...`) in `internal/server/web/index.html` whenever changing `app.js` or `styles.css`.
 5. **Writing Style**:
    - Never use em dashes (U+2014) anywhere in code, comments, UI copy, or documentation.

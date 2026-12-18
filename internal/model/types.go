@@ -19,6 +19,7 @@ type SignalSample struct {
 	SSID        string    `json:"ssid"`
 	Channel     int       `json:"channel"`
 	FreqMHz     int       `json:"freq_mhz"`
+	WiFiGen     string    `json:"wifi_gen,omitempty"`
 	RSSI        float64   `json:"rssi"`                  // Signal strength in dBm (typically -95 to -20)
 	Noise       float64   `json:"noise"`                 // Noise floor in dBm (typically -95)
 	LinkQuality float64   `json:"link_quality"`          // Normalized 0..1 link quality
@@ -111,6 +112,7 @@ type TrackedSignal struct {
 	SSID         string    `json:"ssid"`
 	Channel      int       `json:"channel"`
 	FreqMHz      int       `json:"freq_mhz"`
+	WiFiGen      string    `json:"wifi_gen,omitempty"`
 	RawRSSI      float64   `json:"raw_rssi"`
 	FilteredRSSI float64   `json:"filtered_rssi"`
 	BaselineRSSI float64   `json:"baseline_rssi"`
@@ -156,6 +158,7 @@ type MeshNode struct {
 	EstDistanceM float64 `json:"est_distance_m"`
 	Channel      int     `json:"channel"`
 	Band         string  `json:"band"`
+	WiFiGen      string  `json:"wifi_gen,omitempty"`
 	Confidence   float64 `json:"confidence"`
 }
 

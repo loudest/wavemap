@@ -2,8 +2,8 @@
 name: build-wavemap
 description: >-
   Use this skill when detecting toolchains, compiling WaveMap 3D release binaries
-  (preferring Rust over Go), cross-compiling Ubuntu Linux binaries, or running
-  the dual-backend unit test suites and lint checks.
+  for MacOS and Linux (preferring Rust over Go), cross-compiling Linux binaries,
+  or running the dual-backend unit test suites and lint checks.
 ---
 
 # Build WaveMap 3D

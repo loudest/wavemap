@@ -1,6 +1,11 @@
 package capture
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"wavemap/internal/model"
+)
 
 func TestParseSystemProfilerJSON(t *testing.T) {
 	raw := `{
@@ -46,7 +51,94 @@ func TestParseSystemProfilerJSON(t *testing.T) {
 	if got[0].Channel != 161 || got[0].FreqMHz != 5805 || got[0].RSSI != -42 {
 		t.Fatalf("unexpected connected sample: %+v", got[0])
 	}
-	if got[2].BSSID != "aa:bb:cc:11:22:33" || got[2].SSID != "Studio5G" {
-		t.Fatalf("unexpected named AP sample: %+v", got[2])
+	foundNamed := false
+	for _, sm := range got {
+		if sm.BSSID == "aa:bb:cc:11:22:33" && sm.SSID == "Studio5G" {
+			foundNamed = true
+		}
+	}
+	if !foundNamed {
+		t.Fatalf("expected named AP Studio5G in %+v", got)
+	}
+}
+
+func TestRedactedAPMatcherNoRankShuffle(t *testing.T) {
+	matcher := NewRedactedAPMatcher()
+	now := time.Now()
+	conn := &model.SignalSample{
+		BSSID:   "mac:en0:connected:ch161",
+		SSID:    "loudest (connected)",
+		Channel: 161,
+		FreqMHz: 5805,
+		RSSI:    -35.0,
+	}
+
+	// Scan 1: connected duplicate (-33) + distant neighbor (-75).
+	s1 := matcher.Assign([]RawMacAP{
+		{Channel: 161, Band: "5GHz", Width: "80MHz", Security: "WPA3", RSSI: -33.0, Noise: -95.0},
+		{Channel: 161, Band: "5GHz", Width: "80MHz", Security: "WPA3", RSSI: -75.0, Noise: -95.0},
+	}, conn, "local", now)
+	if len(s1) != 1 || s1[0].BSSID != "mac:ch161-5ghz-80mhz-wpa3:1" || s1[0].RSSI != -75.0 {
+		t.Fatalf("expected connected dup stripped and neighbor on slot :1, got %+v", s1)
+	}
+
+	// Scan 2: new strong AP (-48) appears; distant neighbor (-74) must stay on slot :1.
+	s2 := matcher.Assign([]RawMacAP{
+		{Channel: 161, Band: "5GHz", Width: "80MHz", Security: "WPA3", RSSI: -35.0, Noise: -95.0},
+		{Channel: 161, Band: "5GHz", Width: "80MHz", Security: "WPA3", RSSI: -48.0, Noise: -95.0},
+		{Channel: 161, Band: "5GHz", Width: "80MHz", Security: "WPA3", RSSI: -74.0, Noise: -95.0},
+	}, conn, "local", now.Add(4*time.Second))
+	if len(s2) != 2 {
+		t.Fatalf("expected 2 non-connected APs, got %+v", s2)
+	}
+	byID := map[string]float64{}
+	for _, sm := range s2 {
+		byID[sm.BSSID] = sm.RSSI
+	}
+	if byID["mac:ch161-5ghz-80mhz-wpa3:1"] != -74.0 || byID["mac:ch161-5ghz-80mhz-wpa3:2"] != -48.0 {
+		t.Fatalf("expected persistent nearest-RSSI slot assignment, got %+v", byID)
+	}
+}
+
+func TestMacOSWiFi4To7AndBandIsolation(t *testing.T) {
+	if got := parseMacPHYMode("802.11n", "2.4GHz"); got != "Wi-Fi 4" {
+		t.Fatalf("expected Wi-Fi 4, got %q", got)
+	}
+	if got := parseMacPHYMode("802.11ac", "5GHz"); got != "Wi-Fi 5" {
+		t.Fatalf("expected Wi-Fi 5, got %q", got)
+	}
+	if got := parseMacPHYMode("802.11ax", "5GHz"); got != "Wi-Fi 6" {
+		t.Fatalf("expected Wi-Fi 6, got %q", got)
+	}
+	if got := parseMacPHYMode("802.11ax", "6GHz"); got != "Wi-Fi 6E" {
+		t.Fatalf("expected Wi-Fi 6E, got %q", got)
+	}
+	if got := parseMacPHYMode("802.11be", "6GHz"); got != "Wi-Fi 7" {
+		t.Fatalf("expected Wi-Fi 7, got %q", got)
+	}
+
+	ch2, band2, width2 := parseMacChannelSpec("2 (6GHz, 320MHz)")
+	freq2 := channelToFreqMHz(ch2, band2)
+	if ch2 != 2 || band2 != "6GHz" || width2 != "320MHz" || freq2 != 5935 {
+		t.Fatalf("expected 6GHz Ch2 320MHz @ 5935 MHz, got ch=%d band=%q width=%q freq=%d", ch2, band2, width2, freq2)
+	}
+
+	// Connected on 2.4 GHz Ch 1 must NOT strip a 6 GHz Ch 1 Wi-Fi 7 AP.
+	matcher := NewRedactedAPMatcher()
+	now := time.Now()
+	conn := &model.SignalSample{
+		BSSID:   "mac:en0:connected:2g:ch1",
+		SSID:    "Home24 (connected)",
+		Channel: 1,
+		FreqMHz: 2412,
+		WiFiGen: "Wi-Fi 4",
+		RSSI:    -42.0,
+	}
+	res := matcher.Assign([]RawMacAP{
+		{Channel: 1, Band: "2.4GHz", Width: "20MHz", Security: "WPA2", WiFiGen: "Wi-Fi 4", RSSI: -41.0, Noise: -92.0},
+		{Channel: 1, Band: "6GHz", Width: "320MHz", Security: "WPA3", WiFiGen: "Wi-Fi 7", RSSI: -44.0, Noise: -95.0},
+	}, conn, "local", now)
+	if len(res) != 1 || res[0].FreqMHz != 5955 || res[0].WiFiGen != "Wi-Fi 7" {
+		t.Fatalf("expected 6GHz Ch1 Wi-Fi 7 AP preserved when connected to 2.4GHz Ch1, got %+v", res)
 	}
 }

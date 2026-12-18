@@ -7,8 +7,9 @@ use crate::model::{
     TelemetrySnapshot, TrackedSignal, TrackedTarget, now_ms,
 };
 use crate::rfmath::{
-    clamp, dist, estimate_distance_m, find_room, fresnel_excess_path, point_in_room, predict_rssi,
-    round1, round2, round3, wall_attenuation_along_ray,
+    band_from_freq_channel, band_tx_power_1m, clamp, dist, estimate_distance_m, find_room,
+    fresnel_excess_path, is_24ghz_band, point_in_room, predict_rssi, round1, round2, round3,
+    wall_attenuation_along_ray,
 };
 
 struct Kalman1D {
@@ -88,6 +89,7 @@ struct SignalTracker {
     ssid: String,
     channel: i32,
     freq_mhz: i32,
+    wifi_gen: String,
     kf: Kalman1D,
     window: Vec<f64>,
     raw_rssi: f64,
@@ -517,6 +519,7 @@ impl Mapper {
         let calibrating = inner.calibrating;
         let mut best_csi_energy = 0.0;
         let mut best_csi_spectrum: Vec<f64> = Vec::new();
+        let mut seen_in_frame: HashSet<String> = HashSet::with_capacity(frame.samples.len());
 
         for sm in &frame.samples {
             let node = if sm.source_node.is_empty() {
@@ -526,6 +529,7 @@ impl Mapper {
             };
             let bssid = sm.bssid.to_lowercase();
             let key = format!("{node}|{bssid}");
+            seen_in_frame.insert(key.clone());
 
             let st = inner.signals.entry(key.clone()).or_insert_with(|| SignalTracker {
                 key: key.clone(),
@@ -534,6 +538,7 @@ impl Mapper {
                 ssid: String::new(),
                 channel: 0,
                 freq_mhz: 0,
+                wifi_gen: String::new(),
                 kf: Kalman1D::new(0.22, 1.1),
                 window: Vec::with_capacity(20),
                 raw_rssi: sm.rssi,
@@ -556,6 +561,9 @@ impl Mapper {
             }
             if sm.freq_mhz > 0 {
                 st.freq_mhz = sm.freq_mhz;
+            }
+            if !sm.wifi_gen.is_empty() {
+                st.wifi_gen = sm.wifi_gen.clone();
             }
             st.raw_rssi = sm.rssi;
             st.filtered_rssi = st.kf.update(sm.rssi);
@@ -605,11 +613,20 @@ impl Mapper {
 
             st.delta_db = (st.filtered_rssi - st.baseline_rssi).abs();
             let raw_motion = if sm.csi.is_empty() && st.csi_energy < 0.01 {
-                // RSSI-only capture (Linux iw/proc, macOS Wi-Fi): re-normalize weights across
-                // delta and variance so walking perturbations (2-6 dB) use the full 0..1 range
-                // while staying calm under idle +/- 1 dB quantization noise.
-                let delta_term = clamp((st.delta_db - 0.9) / 4.2, 0.0, 1.0);
-                let var_term = clamp((st.std_dev - 0.65) / 1.85, 0.0, 1.0);
+                // RSSI-only capture (Linux iw/proc, macOS Wi-Fi): band-aware scaling.
+                // 2.4 GHz (12.5 cm wavelength) diffracts around the human body more readily
+                // than 5/6 GHz, producing smaller (2-4 dB) dips while staying calm under idle jitter.
+                let (delta_term, var_term) = if is_24ghz_band(st.freq_mhz, st.channel) {
+                    (
+                        clamp((st.delta_db - 0.75) / 3.1, 0.0, 1.0),
+                        clamp((st.std_dev - 0.55) / 1.45, 0.0, 1.0),
+                    )
+                } else {
+                    (
+                        clamp((st.delta_db - 0.9) / 4.2, 0.0, 1.0),
+                        clamp((st.std_dev - 0.65) / 1.85, 0.0, 1.0),
+                    )
+                };
                 clamp(delta_term * 0.62 + var_term * 0.38, 0.0, 1.0)
             } else {
                 let delta_term = clamp((st.delta_db - 0.85) / 6.2, 0.0, 1.0);
@@ -650,13 +667,26 @@ impl Mapper {
             }
         }
 
+        // Gently decay motion_score for signals not refreshed in this frame once > 1.5s old
+        // so transient neighbor scan spikes settle back to calm instead of freezing for 15s.
+        let decay = (-dt / 2.2).exp();
+        for (key, st) in inner.signals.iter_mut() {
+            if !seen_in_frame.contains(key) && now - st.last_seen_ms > 1500 && st.motion_score > 0.0
+            {
+                st.motion_score *= decay;
+                if st.motion_score < 0.005 {
+                    st.motion_score = 0.0;
+                }
+            }
+        }
+
         if !best_csi_spectrum.is_empty() {
             inner.latest_csi = best_csi_spectrum;
         }
 
         inner.infer_mesh_nodes(now);
         let links = inner.build_links(now);
-        let (global_motion, mean_rssi, max_csi) = inner.compute_global_metrics(now);
+        let (global_motion, mean_rssi, max_csi) = inner.compute_global_metrics(now, &links);
         inner.update_motion_grid(&links, global_motion);
         inner.update_vertical_grids();
         inner.update_targets(now, dt, &links);
@@ -720,16 +750,17 @@ impl Mapper {
             .values()
             .filter(|st| now - st.last_seen_ms <= 25_000)
             .map(|st| {
+                let band_tx = band_tx_power_1m(default_tx, st.freq_mhz, st.channel);
                 let (anchor_id, tx) = match ap_map.get(&st.bssid) {
                     Some(ap) => (
                         ap.id.clone(),
                         if ap.tx_power_1m != 0.0 {
                             ap.tx_power_1m
                         } else {
-                            default_tx
+                            band_tx
                         },
                     ),
-                    None => (String::new(), default_tx),
+                    None => (String::new(), band_tx),
                 };
                 let mut display_ssid = st.ssid.clone();
                 if !base_override.is_empty()
@@ -745,6 +776,7 @@ impl Mapper {
                     ssid: display_ssid,
                     channel: st.channel,
                     freq_mhz: st.freq_mhz,
+                    wifi_gen: st.wifi_gen.clone(),
                     raw_rssi: round1(st.raw_rssi),
                     filtered_rssi: round1(st.filtered_rssi),
                     baseline_rssi: round1(st.baseline_rssi),
@@ -844,7 +876,7 @@ impl Mapper {
             })
             .collect();
 
-        let (global_motion, _, _) = inner.compute_global_metrics(now);
+        let (global_motion, _, _) = inner.compute_global_metrics(now, &links);
         let motion_state = inner.classify_motion(global_motion).to_string();
 
         TelemetrySnapshot {
@@ -1090,14 +1122,16 @@ impl MapperInner {
             && !primary_base_ssid.starts_with("AP Ch")
             && primary_base_ssid != "<hidden>";
         let primary_oui = mac_oui(&primary.bssid);
-        let primary_is_5g = primary.freq_mhz >= 5000 || primary.channel > 14;
+        let primary_band = band_from_freq_channel(primary.freq_mhz, primary.channel);
+        let primary_tx = band_tx_power_1m(default_tx, primary.freq_mhz, primary.channel);
+        let primary_path_loss = primary_tx - primary.baseline_rssi;
 
         // 2. Ensure Primary is locked at a static position.
         let max_rx = (self.floorplan.width_m * 0.44).max(1.8);
         let max_ry = (self.floorplan.height_m * 0.44).max(1.6);
 
         if !self.locked_mesh.contains_key(&primary_bssid) {
-            let d = estimate_distance_m(primary.baseline_rssi, default_tx, path_loss);
+            let d = estimate_distance_m(primary.baseline_rssi, primary_tx, path_loss);
             let layer = self
                 .mesh_layer_overrides
                 .get(&primary_bssid)
@@ -1153,9 +1187,9 @@ impl MapperInner {
                         score += 45.0;
                     }
                 }
-                let is_5g = st.freq_mhz >= 5000 || st.channel > 14;
-                if is_5g == primary_is_5g {
-                    score += 8.0;
+                let st_band = band_from_freq_channel(st.freq_mhz, st.channel);
+                if st_band == primary_band {
+                    score += 4.0;
                 }
                 if st.channel != primary.channel && st.channel > 0 {
                     score += 5.0;
@@ -1182,28 +1216,25 @@ impl MapperInner {
                     .filter(|v| v.layer == "below")
                     .count();
 
-                let band = if st.freq_mhz >= 5900 {
-                    "6GHz"
-                } else if st.freq_mhz >= 5000 || st.channel > 14 {
-                    "5GHz"
-                } else {
-                    "2.4GHz"
-                };
+                let band = band_from_freq_channel(st.freq_mhz, st.channel);
+                let st_tx = band_tx_power_1m(default_tx, st.freq_mhz, st.channel);
+                let st_path_loss = st_tx - st.baseline_rssi;
+                let norm_rssi = default_tx - st_path_loss;
 
                 let layer = if let Some(ov) = self.mesh_layer_overrides.get(&st.bssid) {
                     ov.clone()
                 } else {
-                    let rel_loss = primary.baseline_rssi - st.baseline_rssi;
+                    let rel_loss = st_path_loss - primary_path_loss;
                     let h = stable_hash(&st.bssid);
-                    if rel_loss <= 9.0 && st.baseline_rssi >= -52.0 && slot <= 2 {
+                    if rel_loss <= 9.0 && norm_rssi >= -52.0 && slot <= 2 {
                         "room".to_string()
                     } else if above_count == 0 && slot >= 1 {
                         "above".to_string()
                     } else if below_count == 0 && slot >= 2 {
                         "below".to_string()
-                    } else if rel_loss <= 14.0 && st.baseline_rssi >= -57.0 && slot % 3 == 0 {
+                    } else if rel_loss <= 14.0 && norm_rssi >= -57.0 && slot % 3 == 0 {
                         "room".to_string()
-                    } else if (band == "5GHz" && h % 3 != 0)
+                    } else if ((band == "5GHz" || band == "6GHz") && h % 3 != 0)
                         || (above_count <= below_count && h % 2 == 0)
                     {
                         "above".to_string()
@@ -1213,7 +1244,7 @@ impl MapperInner {
                 };
 
                 let z = layer_elevation_z(&layer, false, &st.bssid);
-                let d = estimate_distance_m(st.baseline_rssi, default_tx, path_loss);
+                let d = estimate_distance_m(st.baseline_rssi, st_tx, path_loss);
 
                 let (nx, ny) = if let Some(ap) = ap_anchors.get(&st.bssid) {
                     (ap.x, ap.y)
@@ -1281,15 +1312,14 @@ impl MapperInner {
             }
             let cur_lk = &self.locked_mesh[&lk.bssid];
 
-            let band = if st.freq_mhz >= 5900 {
-                "6GHz"
-            } else if st.freq_mhz >= 5000 || st.channel > 14 {
-                "5GHz"
-            } else {
-                "2.4GHz"
-            };
+            let band = band_from_freq_channel(st.freq_mhz, st.channel);
+            let node_tx = ap_anchors
+                .get(&st.bssid)
+                .filter(|ap| ap.tx_power_1m != 0.0)
+                .map(|ap| ap.tx_power_1m)
+                .unwrap_or_else(|| band_tx_power_1m(default_tx, st.freq_mhz, st.channel));
             // Use calm baseline RSSI for distance readout so displayed distance stays steady too.
-            let steady_d = estimate_distance_m(st.baseline_rssi, default_tx, path_loss);
+            let steady_d = estimate_distance_m(st.baseline_rssi, node_tx, path_loss);
 
             let raw_clean = strip_connected_suffix(&st.ssid);
             let is_generic = raw_clean.is_empty()
@@ -1330,6 +1360,7 @@ impl MapperInner {
                 est_distance_m: round1(steady_d),
                 channel: st.channel,
                 band: band.to_string(),
+                wifi_gen: st.wifi_gen.clone(),
                 confidence: if cur_lk.is_primary { 0.96 } else { 0.84 },
             });
         }
@@ -1400,18 +1431,23 @@ impl MapperInner {
                     let sig_norm = clamp((mn.rssi + 92.0) / 52.0, 0.12, 1.0);
                     let kernel = (-(d2 * d2) / 6.5).exp();
                     let energy = clamp(sig_norm * 0.62 + mn.motion_score * 0.72, 0.0, 1.0) * kernel;
+                    let mn_tx = match mn.band.as_str() {
+                        "2.4GHz" => default_tx + 5.0,
+                        "6GHz" => default_tx - 2.0,
+                        _ => default_tx,
+                    };
 
                     match mn.layer.as_str() {
                         "above" => {
                             above_val = above_val.max(energy);
                             let d3 = d2.hypot((mn.z - 1.2).abs());
-                            let bleed = predict_rssi(default_tx, path_loss, d3, 11.0);
+                            let bleed = predict_rssi(mn_tx, path_loss, d3, 11.0);
                             room_best_dbm = room_best_dbm.max(bleed);
                         }
                         "below" => {
                             below_val = below_val.max(energy);
                             let d3 = d2.hypot((mn.z - 1.2).abs());
-                            let bleed = predict_rssi(default_tx, path_loss, d3, 12.0);
+                            let bleed = predict_rssi(mn_tx, path_loss, d3, 12.0);
                             room_best_dbm = room_best_dbm.max(bleed);
                         }
                         _ => {
@@ -1419,7 +1455,7 @@ impl MapperInner {
                             above_val = above_val.max(energy * 0.24);
                             below_val = below_val.max(energy * 0.22);
                             let w_loss = wall_attenuation_along_ray(mn.x, mn.y, cx, cy, &self.floorplan.walls);
-                            let rssi = predict_rssi(default_tx, path_loss, d2, w_loss);
+                            let rssi = predict_rssi(mn_tx, path_loss, d2, w_loss);
                             room_best_dbm = room_best_dbm.max(rssi);
                         }
                     }
@@ -1883,7 +1919,7 @@ impl MapperInner {
             } else {
                 tg.missed += 1;
                 tg.confidence *= 0.8;
-                if tg.missed < 6 && now_ms - tg.last_update_ms < 1200 {
+                if tg.missed < 7 && now_ms - tg.last_update_ms < 1400 {
                     alive.push(tg);
                 } else if tg.trail.len() >= 2 {
                     // Archive departed target's trail for 10 minutes before disappearing.
@@ -1992,7 +2028,7 @@ impl MapperInner {
             let tx = if ap.tx_power_1m != 0.0 {
                 ap.tx_power_1m
             } else {
-                default_tx
+                band_tx_power_1m(default_tx, st.freq_mhz, st.channel)
             };
             let d = estimate_distance_m(st.filtered_rssi, tx, path_loss);
             let w = 1.0 / (d * d + 0.5);
@@ -2110,10 +2146,10 @@ impl MapperInner {
         }
     }
 
-    fn compute_global_metrics(&self, now_ms: i64) -> (f64, f64, f64) {
+    fn compute_global_metrics(&self, now_ms: i64, links: &[LinkState]) -> (f64, f64, f64) {
         let mut rssi_sum = 0.0;
         let mut active_count = 0usize;
-        let mut top_scores: Vec<f64> = Vec::new();
+        let mut sig_scores: Vec<f64> = Vec::new();
         let mut max_csi = 0.0_f64;
 
         for st in self.signals.values() {
@@ -2122,13 +2158,28 @@ impl MapperInner {
             }
             rssi_sum += st.filtered_rssi;
             active_count += 1;
-            top_scores.push(st.motion_score);
+            sig_scores.push(st.motion_score);
             max_csi = max_csi.max(st.csi_energy);
         }
         if active_count == 0 {
             return (0.0, -90.0, 0.0);
         }
-        top_scores.sort_by(|a, b| b.total_cmp(a));
+
+        // Prefer active sensing links (mapped Router / Mesh / pinned APs) when available
+        // so distant unmapped neighbor APs cannot trigger false ACTIVE state with 0 targets.
+        let mut link_scores: Vec<f64> = links
+            .iter()
+            .filter(|l| l.kind != "backhaul")
+            .map(|l| l.motion_score)
+            .collect();
+        let top_scores = if !link_scores.is_empty() {
+            link_scores.sort_by(|a, b| b.total_cmp(a));
+            link_scores
+        } else {
+            sig_scores.sort_by(|a, b| b.total_cmp(a));
+            sig_scores
+        };
+
         let active_scores: Vec<f64> = top_scores
             .iter()
             .copied()
@@ -2298,9 +2349,9 @@ mod tests {
                 source_mode: SourceMode::Simulator,
                 interface: "sim0".into(),
                 samples: vec![
-                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -54.0, noise: -95.0, link_quality: 0.7, csi: vec![20.0, 22.0, 21.0, 20.0] },
-                    SignalSample { source_node: "node-2".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -52.0, noise: -95.0, link_quality: 0.7, csi: vec![24.0, 25.0, 24.0, 23.0] },
-                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:02".into(), ssid: "AP-East".into(), channel: 44, freq_mhz: 5220, rssi: -55.0, noise: -95.0, link_quality: 0.7, csi: vec![19.0, 20.0, 20.0, 21.0] },
+                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -54.0, noise: -95.0, link_quality: 0.7, csi: vec![20.0, 22.0, 21.0, 20.0], ..Default::default() },
+                    SignalSample { source_node: "node-2".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -52.0, noise: -95.0, link_quality: 0.7, csi: vec![24.0, 25.0, 24.0, 23.0], ..Default::default() },
+                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:02".into(), ssid: "AP-East".into(), channel: 44, freq_mhz: 5220, rssi: -55.0, noise: -95.0, link_quality: 0.7, csi: vec![19.0, 20.0, 20.0, 21.0], ..Default::default() },
                 ],
             });
         }
@@ -2315,9 +2366,9 @@ mod tests {
                 source_mode: SourceMode::Simulator,
                 interface: "sim0".into(),
                 samples: vec![
-                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -54.0 + delta, noise: -95.0, link_quality: 0.6, csi: vec![11.0, 29.0, 13.0, 27.0] },
-                    SignalSample { source_node: "node-2".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -52.0 + delta, noise: -95.0, link_quality: 0.6, csi: vec![14.0, 32.0, 12.0, 31.0] },
-                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:02".into(), ssid: "AP-East".into(), channel: 44, freq_mhz: 5220, rssi: -55.0, noise: -95.0, link_quality: 0.7, csi: vec![19.0, 20.0, 20.0, 21.0] },
+                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -54.0 + delta, noise: -95.0, link_quality: 0.6, csi: vec![11.0, 29.0, 13.0, 27.0], ..Default::default() },
+                    SignalSample { source_node: "node-2".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP-West".into(), channel: 36, freq_mhz: 5180, rssi: -52.0 + delta, noise: -95.0, link_quality: 0.6, csi: vec![14.0, 32.0, 12.0, 31.0], ..Default::default() },
+                    SignalSample { source_node: "node-1".into(), bssid: "aa:bb:cc:00:00:02".into(), ssid: "AP-East".into(), channel: 44, freq_mhz: 5220, rssi: -55.0, noise: -95.0, link_quality: 0.7, csi: vec![19.0, 20.0, 20.0, 21.0], ..Default::default() },
                 ],
             });
         }
@@ -2347,8 +2398,8 @@ mod tests {
             source_mode: SourceMode::LinuxIW,
             interface: "wlan0".into(),
             samples: vec![
-                SignalSample { source_node: "local".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP1".into(), channel: 36, freq_mhz: 5180, rssi: -68.0, noise: -95.0, link_quality: 0.5, csi: Vec::new() },
-                SignalSample { source_node: "local".into(), bssid: "aa:bb:cc:00:00:02".into(), ssid: "AP2".into(), channel: 44, freq_mhz: 5220, rssi: -44.0, noise: -95.0, link_quality: 0.8, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "aa:bb:cc:00:00:01".into(), ssid: "AP1".into(), channel: 36, freq_mhz: 5180, rssi: -68.0, noise: -95.0, link_quality: 0.5, csi: Vec::new(), ..Default::default() },
+                SignalSample { source_node: "local".into(), bssid: "aa:bb:cc:00:00:02".into(), ssid: "AP2".into(), channel: 44, freq_mhz: 5220, rssi: -44.0, noise: -95.0, link_quality: 0.8, csi: Vec::new(), ..Default::default() },
             ],
         });
         let (cs, ss) = dummy_status();
@@ -2368,9 +2419,9 @@ mod tests {
             source_mode: SourceMode::MacOSWifi,
             interface: "en0".into(),
             samples: vec![
-                SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:ch161".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -40.0, noise: -85.0, link_quality: 0.9, csi: Vec::new() },
-                SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "AP Ch100".into(), channel: 100, freq_mhz: 5500, rssi: -54.0, noise: -85.0, link_quality: 0.7, csi: Vec::new() },
-                SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "AP Ch10".into(), channel: 10, freq_mhz: 2457, rssi: -56.0, noise: -85.0, link_quality: 0.65, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:ch161".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -40.0, noise: -85.0, link_quality: 0.9, csi: Vec::new(), ..Default::default() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "AP Ch100".into(), channel: 100, freq_mhz: 5500, rssi: -54.0, noise: -85.0, link_quality: 0.7, csi: Vec::new(), ..Default::default() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "AP Ch10".into(), channel: 10, freq_mhz: 2457, rssi: -56.0, noise: -85.0, link_quality: 0.65, csi: Vec::new(), ..Default::default() },
             ],
         });
         let (cs, ss) = dummy_status();
@@ -2385,9 +2436,9 @@ mod tests {
                 source_mode: SourceMode::MacOSWifi,
                 interface: "en0".into(),
                 samples: vec![
-                    SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:ch161".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -40.0 + jitter, noise: -85.0, link_quality: 0.8, csi: Vec::new() },
-                    SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "AP Ch100".into(), channel: 100, freq_mhz: 5500, rssi: -54.0 - jitter, noise: -85.0, link_quality: 0.6, csi: Vec::new() },
-                    SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "AP Ch10".into(), channel: 10, freq_mhz: 2457, rssi: -56.0 + jitter * 0.8, noise: -85.0, link_quality: 0.6, csi: Vec::new() },
+                    SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:ch161".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -40.0 + jitter, noise: -85.0, link_quality: 0.8, csi: Vec::new(), ..Default::default() },
+                    SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "AP Ch100".into(), channel: 100, freq_mhz: 5500, rssi: -54.0 - jitter, noise: -85.0, link_quality: 0.6, csi: Vec::new(), ..Default::default() },
+                    SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "AP Ch10".into(), channel: 10, freq_mhz: 2457, rssi: -56.0 + jitter * 0.8, noise: -85.0, link_quality: 0.6, csi: Vec::new(), ..Default::default() },
                 ],
             });
         }
@@ -2412,9 +2463,9 @@ mod tests {
             source_mode: SourceMode::MacOSWifi,
             interface: "en0".into(),
             samples: vec![
-                SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:ch161".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -41.0, noise: -85.0, link_quality: 0.9, csi: Vec::new() },
-                SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "AP Ch100".into(), channel: 100, freq_mhz: 5500, rssi: -55.0, noise: -85.0, link_quality: 0.7, csi: Vec::new() },
-                SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "AP Ch10".into(), channel: 10, freq_mhz: 2457, rssi: -58.0, noise: -85.0, link_quality: 0.65, csi: Vec::new() },
+                SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:ch161".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -41.0, noise: -85.0, link_quality: 0.9, csi: Vec::new(), ..Default::default() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "AP Ch100".into(), channel: 100, freq_mhz: 5500, rssi: -55.0, noise: -85.0, link_quality: 0.7, csi: Vec::new(), ..Default::default() },
+                SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "AP Ch10".into(), channel: 10, freq_mhz: 2457, rssi: -58.0, noise: -85.0, link_quality: 0.65, csi: Vec::new(), ..Default::default() },
             ],
         });
 
@@ -2475,9 +2526,9 @@ mod tests {
                 source_mode: SourceMode::LinuxIW,
                 interface: "wlp0s20f3".into(),
                 samples: vec![
-                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + jitter, noise: -95.0, link_quality: 0.9, csi: Vec::new() },
-                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:53:ff:4c".into(), ssid: "applicant".into(), channel: 2, freq_mhz: 2417, rssi: -41.0, noise: -95.0, link_quality: 0.9, csi: Vec::new() },
-                    SignalSample { source_node: "local".into(), bssid: "2a:64:1f:10:bb:2d".into(), ssid: "Soundbar".into(), channel: 161, freq_mhz: 5805, rssi: -55.0, noise: -95.0, link_quality: 0.7, csi: Vec::new() },
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + jitter, noise: -95.0, link_quality: 0.9, csi: Vec::new(), ..Default::default() },
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:53:ff:4c".into(), ssid: "applicant".into(), channel: 2, freq_mhz: 2417, rssi: -41.0, noise: -95.0, link_quality: 0.9, csi: Vec::new(), ..Default::default() },
+                    SignalSample { source_node: "local".into(), bssid: "2a:64:1f:10:bb:2d".into(), ssid: "Soundbar".into(), channel: 161, freq_mhz: 5805, rssi: -55.0, noise: -95.0, link_quality: 0.7, csi: Vec::new(), ..Default::default() },
                 ],
             });
         }
@@ -2493,7 +2544,7 @@ mod tests {
                 source_mode: SourceMode::LinuxIW,
                 interface: "wlp0s20f3".into(),
                 samples: vec![
-                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + drop, noise: -95.0, link_quality: 0.8, csi: Vec::new() },
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + drop, noise: -95.0, link_quality: 0.8, csi: Vec::new(), ..Default::default() },
                 ],
             });
         }
@@ -2513,7 +2564,7 @@ mod tests {
                 source_mode: SourceMode::LinuxIW,
                 interface: "wlp0s20f3".into(),
                 samples: vec![
-                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + drop, noise: -95.0, link_quality: 0.78, csi: Vec::new() },
+                    SignalSample { source_node: "local".into(), bssid: "5a:04:4f:23:ff:4d".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -44.0 + drop, noise: -95.0, link_quality: 0.78, csi: Vec::new(), ..Default::default() },
                 ],
             });
         }
@@ -2523,6 +2574,146 @@ mod tests {
         assert!(
             active_single.targets.iter().any(|t| t.active),
             "expected active target during RSSI-only walking with auto_mesh=false"
+        );
+    }
+
+    #[test]
+    fn test_unmapped_neighbor_spike_does_not_trigger_false_active_or_block_macos_tracking() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // Populate connected router + 6 mesh APs + 1 weak distant unmapped neighbor (#8).
+        let mut base_samples = vec![
+            SignalSample { source_node: "local".into(), bssid: "mac:en0:connected:ch161".into(), ssid: "loudest (connected)".into(), channel: 161, freq_mhz: 5805, rssi: -36.0, noise: -95.0, link_quality: 0.95, csi: Vec::new(), ..Default::default() },
+            SignalSample { source_node: "local".into(), bssid: "mac:ch10:1".into(), ssid: "AP Ch10".into(), channel: 10, freq_mhz: 2457, rssi: -45.0, noise: -95.0, link_quality: 0.85, csi: Vec::new(), ..Default::default() },
+            SignalSample { source_node: "local".into(), bssid: "mac:ch100:1".into(), ssid: "AP Ch100".into(), channel: 100, freq_mhz: 5500, rssi: -49.0, noise: -95.0, link_quality: 0.8, csi: Vec::new(), ..Default::default() },
+            SignalSample { source_node: "local".into(), bssid: "mac:ch7:1".into(), ssid: "AP Ch7".into(), channel: 7, freq_mhz: 2442, rssi: -52.0, noise: -95.0, link_quality: 0.76, csi: Vec::new(), ..Default::default() },
+            SignalSample { source_node: "local".into(), bssid: "mac:ch64:1".into(), ssid: "AP Ch64".into(), channel: 64, freq_mhz: 5320, rssi: -55.0, noise: -95.0, link_quality: 0.72, csi: Vec::new(), ..Default::default() },
+            SignalSample { source_node: "local".into(), bssid: "mac:ch153:1".into(), ssid: "AP Ch153".into(), channel: 153, freq_mhz: 5765, rssi: -58.0, noise: -95.0, link_quality: 0.68, csi: Vec::new(), ..Default::default() },
+            SignalSample { source_node: "local".into(), bssid: "mac:ch36:1".into(), ssid: "AP Ch36".into(), channel: 36, freq_mhz: 5180, rssi: -60.0, noise: -95.0, link_quality: 0.65, csi: Vec::new(), ..Default::default() },
+            SignalSample { source_node: "local".into(), bssid: "mac:distant:99".into(), ssid: "AP Ch1 #9".into(), channel: 1, freq_mhz: 2412, rssi: -84.0, noise: -95.0, link_quality: 0.25, csi: Vec::new(), ..Default::default() },
+        ];
+        for i in 0..6 {
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: base_samples.clone(),
+            });
+        }
+        // Spike ONLY the unmapped distant street AP (#8) by 20 dB; mapped room links stay calm.
+        base_samples[7].rssi = -62.0;
+        m.process_frame(SignalFrame {
+            timestamp_ms: t0 + 1750,
+            source_mode: SourceMode::MacOSWifi,
+            interface: "en0".into(),
+            samples: vec![base_samples[0].clone(), base_samples[7].clone()],
+        });
+        let calm_room = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(calm_room.motion_state, "calm", "unmapped distant AP must not cause false ACTIVE state");
+        assert!(calm_room.targets.is_empty());
+
+        // Now walk across the connected macOS link at 4 Hz -> active target must spawn!
+        for i in 0..8 {
+            let dip = if i % 2 == 0 { -4.0 } else { -6.0 };
+            let mut conn = base_samples[0].clone();
+            conn.rssi = -36.0 + dip;
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + 2000 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![conn],
+            });
+        }
+        let walking = m.snapshot(cs, ss);
+        assert_eq!(walking.motion_state, "active");
+        assert!(walking.targets.iter().any(|t| t.active), "expected tracked target during macOS 4 Hz walking");
+    }
+
+    #[test]
+    fn test_24ghz_wifi4_and_wifi7_mlo_tracking_and_distance() {
+        let m = Mapper::new(crate::store::preset_floorplan("room"));
+        let (cs, ss) = dummy_status();
+        let t0 = now_ms();
+
+        // Calm 2.4 GHz Wi-Fi 4 link with +/- 0.5 dB idle jitter must stay calm.
+        for i in 0..8 {
+            let jitter = if i % 2 == 0 { 0.0 } else { -0.5 };
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![
+                    SignalSample {
+                        source_node: "local".into(),
+                        bssid: "mac:en0:connected:2g:ch6".into(),
+                        ssid: "Home24 (connected)".into(),
+                        channel: 6,
+                        freq_mhz: 2437,
+                        wifi_gen: "Wi-Fi 4".into(),
+                        rssi: -39.0 + jitter,
+                        noise: -92.0,
+                        link_quality: 0.9,
+                        csi: Vec::new(),
+                    },
+                    SignalSample {
+                        source_node: "local".into(),
+                        bssid: "24:a4:3c:10:22:02".into(),
+                        ssid: "Home24".into(),
+                        channel: 36,
+                        freq_mhz: 5180,
+                        wifi_gen: "Wi-Fi 7".into(),
+                        rssi: -44.0,
+                        noise: -92.0,
+                        link_quality: 0.85,
+                        csi: Vec::new(),
+                    },
+                ],
+            });
+        }
+        let calm = m.snapshot(cs.clone(), ss.clone());
+        assert_eq!(calm.motion_state, "calm");
+        assert!(calm.targets.is_empty());
+        assert_eq!(calm.mesh_nodes.len(), 2);
+        assert_eq!(calm.mesh_nodes[0].band, "2.4GHz");
+        assert_eq!(calm.mesh_nodes[0].wifi_gen, "Wi-Fi 4");
+        assert_eq!(calm.mesh_nodes[1].band, "5GHz");
+        assert_eq!(calm.mesh_nodes[1].wifi_gen, "Wi-Fi 7");
+        // Band-aware Friis calibration: -39 dBm on 2.4 GHz (tx=-33) matches -44 dBm on 5 GHz (tx=-38).
+        assert!(
+            (calm.mesh_nodes[0].est_distance_m - calm.mesh_nodes[1].est_distance_m).abs() <= 0.2,
+            "2.4GHz and 5GHz Friis-calibrated distances should match: {} vs {}",
+            calm.mesh_nodes[0].est_distance_m,
+            calm.mesh_nodes[1].est_distance_m
+        );
+
+        // Moderate 2.4 GHz walking dip (-2.5 to -3.5 dB) should still trigger active target tracking.
+        for i in 8..16 {
+            let dip = if i % 2 == 0 { -2.5 } else { -3.5 };
+            m.process_frame(SignalFrame {
+                timestamp_ms: t0 + i * 250,
+                source_mode: SourceMode::MacOSWifi,
+                interface: "en0".into(),
+                samples: vec![SignalSample {
+                    source_node: "local".into(),
+                    bssid: "mac:en0:connected:2g:ch6".into(),
+                    ssid: "Home24 (connected)".into(),
+                    channel: 6,
+                    freq_mhz: 2437,
+                    wifi_gen: "Wi-Fi 4".into(),
+                    rssi: -39.0 + dip,
+                    noise: -92.0,
+                    link_quality: 0.85,
+                    csi: Vec::new(),
+                }],
+            });
+        }
+        let walk24 = m.snapshot(cs, ss);
+        assert_eq!(walk24.motion_state, "active");
+        assert!(
+            walk24.targets.iter().any(|t| t.active),
+            "expected active target on 2.4 GHz Wi-Fi 4 walking dip"
         );
     }
 }

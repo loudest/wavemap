@@ -2,22 +2,22 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::capture::SourceHealth;
 use crate::json;
 use crate::model::{SignalFrame, SignalSample, SourceMode, now_ms};
 use crate::rfmath::rssi_to_quality;
 
-/// Converts Wi-Fi channel number and band hint ("2GHz", "5GHz", "6GHz") to MHz.
+/// Converts Wi-Fi channel number and band hint ("2.4GHz", "5GHz", "6GHz") to MHz.
 pub fn channel_to_freq_mhz(ch: i32, band_hint: &str) -> i32 {
     if ch <= 0 {
         return 0;
     }
     if band_hint.contains("6GHz") || band_hint == "6g" {
-        return 5950 + ch * 5;
+        return if ch == 2 { 5935 } else { 5950 + ch * 5 };
     }
     if band_hint.contains("5GHz") || band_hint == "5g" || ch > 14 {
         return 5000 + ch * 5;
@@ -26,6 +26,48 @@ pub fn channel_to_freq_mhz(ch: i32, band_hint: &str) -> i32 {
         2484
     } else {
         2407 + ch * 5
+    }
+}
+
+fn band_short_tag(band: &str) -> &'static str {
+    if band.contains("6GHz") {
+        "6g"
+    } else if band.contains("5GHz") {
+        "5g"
+    } else {
+        "2g"
+    }
+}
+
+pub fn parse_phy_mode_str(raw: &str, band: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if low.is_empty() || low == "none" {
+        return String::new();
+    }
+    // Check token boundaries or slash-delimited IEEE 802.11 PHY lists (e.g. "802.11a/n/ac/ax/be").
+    let has_tok = |tok: &str| {
+        low.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == tok || part.ends_with(&format!("11{tok}")))
+    };
+    if has_tok("be") || low.contains("wi-fi 7") || low.contains("wifi 7") {
+        "Wi-Fi 7".to_string()
+    } else if has_tok("ax") || low.contains("wi-fi 6") || low.contains("wifi 6") {
+        if band.contains("6GHz") {
+            "Wi-Fi 6E".to_string()
+        } else {
+            "Wi-Fi 6".to_string()
+        }
+    } else if has_tok("ac") || low.contains("wi-fi 5") || low.contains("wifi 5") {
+        // IEEE 802.11ac (Wi-Fi 5) is strictly 5 GHz; 2.4 GHz vendor VHT/TurboQAM APs are Wi-Fi 4.
+        if band.contains("2.4") || band.contains("2GHz") {
+            "Wi-Fi 4".to_string()
+        } else {
+            "Wi-Fi 5".to_string()
+        }
+    } else if has_tok("n") || low.contains("wi-fi 4") || low.contains("wifi 4") {
+        "Wi-Fi 4".to_string()
+    } else {
+        String::new()
     }
 }
 
@@ -212,12 +254,17 @@ pub fn parse_system_profiler_json(
                     let ch_str = cur.get_str("spairport_network_channel").unwrap_or("");
                     let (ch, band, width) = parse_channel_spec(ch_str);
                     let freq = channel_to_freq_mhz(ch, &band);
+                    let wifi_gen = parse_phy_mode_str(
+                        cur.get_str("spairport_network_phymode").unwrap_or(""),
+                        &band,
+                    );
                     let raw_name = cur.get_str("_name").unwrap_or("");
+                    let btag = band_short_tag(&band);
                     let bssid = cur
                         .get_str("spairport_network_bssid")
                         .filter(|s| !s.is_empty() && !is_redacted(s))
                         .map(|s| s.to_lowercase())
-                        .unwrap_or_else(|| format!("mac:{iface_name}:connected:ch{ch}"));
+                        .unwrap_or_else(|| format!("mac:{iface_name}:connected:{btag}:ch{ch}"));
                     let ssid = if raw_name.is_empty() || is_redacted(raw_name) {
                         format!("Connected AP (Ch{ch} {band})")
                     } else {
@@ -229,6 +276,7 @@ pub fn parse_system_profiler_json(
                         ssid,
                         channel: ch,
                         freq_mhz: freq,
+                        wifi_gen,
                         rssi,
                         noise,
                         link_quality: rssi_to_quality(rssi),
@@ -243,7 +291,7 @@ pub fn parse_system_profiler_json(
                 .get("spairport_airport_other_local_wireless_networks")
                 .and_then(|v| v.as_arr())
             {
-                let mut parsed_others: Vec<(i32, String, String, String, String, String, f64, f64)> =
+                let mut parsed_others: Vec<(i32, String, String, String, String, String, String, f64, f64)> =
                     Vec::new();
                 for net in others {
                     let Some((rssi, noise)) =
@@ -253,21 +301,25 @@ pub fn parse_system_profiler_json(
                     };
                     let ch_str = net.get_str("spairport_network_channel").unwrap_or("");
                     let (ch, band, width) = parse_channel_spec(ch_str);
+                    let wifi_gen = parse_phy_mode_str(
+                        net.get_str("spairport_network_phymode").unwrap_or(""),
+                        &band,
+                    );
                     let raw_name = net.get_str("_name").unwrap_or("").to_string();
                     let raw_bssid = net.get_str("spairport_network_bssid").unwrap_or("").to_lowercase();
                     let sec = short_security(net.get_str("spairport_security_mode").unwrap_or(""));
-                    parsed_others.push((ch, band, width, sec, raw_name, raw_bssid, rssi, noise));
+                    parsed_others.push((ch, band, width, sec, wifi_gen, raw_name, raw_bssid, rssi, noise));
                 }
 
                 // Sort deterministically by (channel, security, strongest RSSI) so synthetic ranks remain stable.
                 parsed_others.sort_by(|a, b| {
                     a.0.cmp(&b.0)
                         .then_with(|| a.3.cmp(&b.3))
-                        .then_with(|| b.6.total_cmp(&a.6))
+                        .then_with(|| b.7.total_cmp(&a.7))
                 });
 
                 let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
-                for (ch, band, width, sec, raw_name, raw_bssid, rssi, noise) in parsed_others {
+                for (ch, band, width, sec, wifi_gen, raw_name, raw_bssid, rssi, noise) in parsed_others {
                     let freq = channel_to_freq_mhz(ch, &band);
                     let sig_group = format!("ch{ch}-{band}-{width}-{sec}");
                     let rank = group_counts.entry(sig_group.clone()).or_insert(0);
@@ -291,6 +343,7 @@ pub fn parse_system_profiler_json(
                         ssid,
                         channel: ch,
                         freq_mhz: freq,
+                        wifi_gen,
                         rssi,
                         noise,
                         link_quality: rssi_to_quality(rssi),
@@ -343,7 +396,9 @@ fn parse_channel_spec(raw: &str) -> (i32, String, String) {
     } else {
         "2.4GHz"
     };
-    let width = if raw.contains("160MHz") {
+    let width = if raw.contains("320MHz") {
+        "320MHz"
+    } else if raw.contains("160MHz") {
         "160MHz"
     } else if raw.contains("80MHz") {
         "80MHz"
@@ -370,7 +425,207 @@ fn short_security(raw: &str) -> String {
     }
 }
 
+/// Raw nearby AP observation before persistent redacted-slot assignment.
+#[derive(Debug, Clone)]
+pub struct RawMacAp {
+    pub channel: i32,
+    pub band: String,
+    pub width: String,
+    pub wifi_gen: String,
+    pub beacon_interval: isize,
+    pub raw_ssid: String,
+    pub raw_bssid: String,
+    pub rssi: f64,
+    pub noise: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RedactedSlot {
+    idx: usize,
+    rssi_ema: f64,
+    last_seen_ms: i64,
+}
+
+/// Assigns stable synthetic BSSIDs to macOS privacy-redacted APs across scans using
+/// nearest-RSSI matching within each (channel, band, width, beacon) bucket instead of
+/// volatile sort-rank indices. Also strips the duplicate scan row for the connected AP.
+#[derive(Debug, Default)]
+pub struct RedactedApMatcher {
+    slots: BTreeMap<String, Vec<RedactedSlot>>,
+    next_idx: BTreeMap<String, usize>,
+}
+
+impl RedactedApMatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn assign(
+        &mut self,
+        raw: Vec<RawMacAp>,
+        conn_hint: Option<&SignalSample>,
+        now_ms: i64,
+    ) -> Vec<SignalSample> {
+        let mut samples = Vec::with_capacity(raw.len());
+        let mut redacted: Vec<RawMacAp> = Vec::new();
+
+        let conn_bssid_low = conn_hint
+            .map(|c| c.bssid.to_lowercase())
+            .unwrap_or_default();
+        let conn_is_redacted = conn_bssid_low.contains(":connected");
+
+        // 1. Emit unredacted APs directly (skipping exact duplicate of connected BSSID).
+        for ap in raw {
+            let bssid_low = ap.raw_bssid.trim().to_lowercase();
+            if !bssid_low.is_empty() && !is_redacted(&bssid_low) {
+                if !conn_bssid_low.is_empty() && bssid_low == conn_bssid_low {
+                    continue;
+                }
+                let freq = channel_to_freq_mhz(ap.channel, &ap.band);
+                let ssid = if !ap.raw_ssid.trim().is_empty() && !is_redacted(&ap.raw_ssid) {
+                    ap.raw_ssid.trim().to_string()
+                } else {
+                    format!("AP Ch{} ({} {})", ap.channel, ap.band, ap.width)
+                };
+                samples.push(SignalSample {
+                    bssid: bssid_low,
+                    ssid,
+                    channel: ap.channel,
+                    freq_mhz: freq,
+                    wifi_gen: ap.wifi_gen,
+                    rssi: ap.rssi,
+                    noise: ap.noise,
+                    link_quality: rssi_to_quality(ap.rssi),
+                    csi: Vec::new(),
+                    source_node: "local".to_string(),
+                });
+            } else {
+                redacted.push(ap);
+            }
+        }
+
+        // 2. When connected BSSID is redacted, strip the single closest same-channel and same-band
+        // scan entry within <= 8 dB of the live connected link so the router is not duplicated
+        // (matching band prevents 2.4 GHz Ch 1 from ever stripping a 6 GHz Ch 1 AP).
+        if conn_is_redacted {
+            if let Some(conn) = conn_hint {
+                let conn_band = crate::rfmath::band_from_freq_channel(conn.freq_mhz, conn.channel);
+                let mut best_idx: Option<usize> = None;
+                let mut best_diff = 8.0_f64;
+                for (i, ap) in redacted.iter().enumerate() {
+                    if conn.channel > 0 && ap.channel != conn.channel {
+                        continue;
+                    }
+                    if !ap.band.is_empty() && ap.band != conn_band {
+                        continue;
+                    }
+                    let diff = (ap.rssi - conn.rssi).abs();
+                    if diff <= best_diff {
+                        best_diff = diff;
+                        best_idx = Some(i);
+                    }
+                }
+                if let Some(rm_idx) = best_idx {
+                    redacted.remove(rm_idx);
+                }
+            }
+        }
+
+        // 3. Prune long-absent redacted slots (> 45s unseen).
+        for slots in self.slots.values_mut() {
+            slots.retain(|s| now_ms - s.last_seen_ms <= 45_000);
+        }
+        self.slots.retain(|_, v| !v.is_empty());
+
+        // 4. Bucket remaining redacted APs by (channel, band, width, wifi_gen, beacon_interval).
+        let mut grouped: BTreeMap<String, Vec<RawMacAp>> = BTreeMap::new();
+        for ap in redacted {
+            let gen_slug = if ap.wifi_gen.is_empty() {
+                "std".to_string()
+            } else {
+                ap.wifi_gen.to_ascii_lowercase().replace([' ', '-'], "")
+            };
+            let gkey = format!(
+                "ch{}-{}-{}-{}-b{}",
+                ap.channel, ap.band, ap.width, gen_slug, ap.beacon_interval
+            )
+            .to_lowercase();
+            grouped.entry(gkey).or_default().push(ap);
+        }
+
+        // 5. Match observations to existing slots by minimum |RSSI diff| (<= 12 dB gate).
+        for (gkey, mut obs) in grouped {
+            obs.sort_by(|a, b| b.rssi.total_cmp(&a.rssi));
+            let slots = self.slots.entry(gkey.clone()).or_default();
+            let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+            for (oi, ap) in obs.iter().enumerate() {
+                for (si, sl) in slots.iter().enumerate() {
+                    let diff = (ap.rssi - sl.rssi_ema).abs();
+                    if diff <= 12.0 {
+                        pairs.push((oi, si, diff));
+                    }
+                }
+            }
+            pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+            let mut obs_assigned: Vec<Option<usize>> = vec![None; obs.len()];
+            let mut slot_used = vec![false; slots.len()];
+            for (oi, si, _diff) in pairs {
+                if obs_assigned[oi].is_none() && !slot_used[si] {
+                    obs_assigned[oi] = Some(slots[si].idx);
+                    slot_used[si] = true;
+                    slots[si].rssi_ema = 0.75 * slots[si].rssi_ema + 0.25 * obs[oi].rssi;
+                    slots[si].last_seen_ms = now_ms;
+                }
+            }
+
+            let next_counter = self.next_idx.entry(gkey.clone()).or_insert(0);
+            for (oi, ap) in obs.into_iter().enumerate() {
+                let idx = if let Some(existing) = obs_assigned[oi] {
+                    existing
+                } else {
+                    *next_counter += 1;
+                    let fresh = *next_counter;
+                    slots.push(RedactedSlot {
+                        idx: fresh,
+                        rssi_ema: ap.rssi,
+                        last_seen_ms: now_ms,
+                    });
+                    fresh
+                };
+
+                let freq = channel_to_freq_mhz(ap.channel, &ap.band);
+                let bssid = format!("mac:{gkey}:{idx}");
+                let ssid = if !ap.raw_ssid.trim().is_empty() && !is_redacted(&ap.raw_ssid) {
+                    ap.raw_ssid.trim().to_string()
+                } else if idx > 1 {
+                    format!("AP Ch{} ({} {}) #{}", ap.channel, ap.band, ap.width, idx)
+                } else {
+                    format!("AP Ch{} ({} {})", ap.channel, ap.band, ap.width)
+                };
+
+                samples.push(SignalSample {
+                    bssid,
+                    ssid,
+                    channel: ap.channel,
+                    freq_mhz: freq,
+                    wifi_gen: ap.wifi_gen,
+                    rssi: ap.rssi,
+                    noise: ap.noise,
+                    link_quality: rssi_to_quality(ap.rssi),
+                    csi: Vec::new(),
+                    source_node: "local".to_string(),
+                });
+            }
+        }
+
+        samples
+    }
+}
+
 /// Runs the macOS CoreWLAN + system_profiler Wi-Fi capture loop until `stop` becomes true.
+/// Keeps 4 Hz connected-link polling non-blocking while nearby AP scans run asynchronously
+/// in a background thread and only emit neighbor samples when a fresh scan completes.
 pub fn run_macos_wifi_loop(
     iface_in: String,
     stop: Arc<AtomicBool>,
@@ -405,9 +660,11 @@ pub fn run_macos_wifi_loop(
 
     #[cfg(target_os = "macos")]
     {
-        let mut cached_scan: Vec<SignalSample> = Vec::new();
-        let mut last_scan = Instant::now() - Duration::from_secs(30);
-        let mut scan_source_label = "CoreWLAN";
+        struct BgMacScanState {
+            seq: u64,
+            samples: Vec<SignalSample>,
+            source_label: &'static str,
+        }
 
         let known_ssids = list_macos_preferred_ssids(&iface);
         let mut detected_active_ssid = detect_macos_active_ssid(&iface);
@@ -420,47 +677,86 @@ pub fn run_macos_wifi_loop(
             }
         }
 
-        while !stop.load(Ordering::Relaxed) {
-            // 1. Periodic full nearby AP discovery (~4.5s interval) via native CoreWLAN,
-            // falling back to `system_profiler SPAirPortDataType -json`.
-            if last_scan.elapsed() >= Duration::from_millis(4500) || cached_scan.is_empty() {
-                if detected_active_ssid.is_none() {
-                    detected_active_ssid = detect_macos_active_ssid(&iface);
-                }
-                let mut found = corewlan::scan_nearby_aps(&iface);
-                scan_source_label = "CoreWLAN";
+        // Seed initial connected-link hint so the very first background scan strips its duplicate.
+        let initial_conn = corewlan::poll_connected_link(&iface);
+        let latest_conn = Arc::new(Mutex::new(initial_conn));
+        let scan_state = Arc::new(Mutex::new(BgMacScanState {
+            seq: 0,
+            samples: Vec::new(),
+            source_label: "CoreWLAN",
+        }));
 
-                if found.is_empty() {
+        // Background async nearby AP scanner thread so 4 Hz live link polling never stalls.
+        let bg_stop = stop.clone();
+        let bg_state = scan_state.clone();
+        let bg_conn = latest_conn.clone();
+        let bg_iface = iface.clone();
+        thread::spawn(move || {
+            let mut matcher = RedactedApMatcher::new();
+            while !bg_stop.load(Ordering::Relaxed) {
+                let raw = corewlan::scan_nearby_aps_raw(&bg_iface);
+                let conn_hint = bg_conn.lock().ok().and_then(|g| g.clone());
+                let (matched, label) = if !raw.is_empty() {
+                    (matcher.assign(raw, conn_hint.as_ref(), now_ms()), "CoreWLAN")
+                } else {
+                    let mut sp_samples = Vec::new();
                     if let Ok(out) = Command::new("/usr/sbin/system_profiler")
                         .args(["SPAirPortDataType", "-json"])
                         .output()
                     {
                         if out.status.success() {
                             let text = String::from_utf8_lossy(&out.stdout);
-                            let (_, parsed) = parse_system_profiler_json(&text, &iface, "local");
-                            if !parsed.is_empty() {
-                                found = parsed;
-                                scan_source_label = "system_profiler";
-                            }
+                            let (_, parsed) = parse_system_profiler_json(&text, &bg_iface, "local");
+                            sp_samples = parsed
+                                .into_iter()
+                                .filter(|s| !s.bssid.contains(":connected"))
+                                .collect();
                         }
+                    }
+                    (sp_samples, "system_profiler")
+                };
+
+                if !matched.is_empty() {
+                    if let Ok(mut st) = bg_state.lock() {
+                        st.samples = matched;
+                        st.seq = st.seq.wrapping_add(1);
+                        st.source_label = label;
                     }
                 }
 
-                if !found.is_empty() {
-                    cached_scan = found;
-                    last_scan = Instant::now();
-                } else {
-                    last_scan = Instant::now();
+                // Wait ~4.0s between active rescans in 200ms slices for fast stop response.
+                for _ in 0..20 {
+                    if bg_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+
+        let mut last_emitted_seq: u64 = 0;
+        let mut known_ap_count: usize = 0;
+        let mut scan_source_label: &'static str = "CoreWLAN";
+
+        while !stop.load(Ordering::Relaxed) {
+            // 1. Collect fresh nearby APs ONLY when a new background scan completes.
+            let mut frame_samples: Vec<SignalSample> = Vec::new();
+            if let Ok(st) = scan_state.lock() {
+                known_ap_count = st.samples.len();
+                scan_source_label = st.source_label;
+                if st.seq != last_emitted_seq && !st.samples.is_empty() {
+                    frame_samples = st.samples.clone();
+                    last_emitted_seq = st.seq;
                 }
             }
 
-            // 2. High-rate (~4 Hz) live connected AP RSSI & noise poll via CoreWLAN FFI (<1ms).
-            let mut merged = cached_scan.clone();
+            // 2. High-rate (~4 Hz) non-blocking live connected AP RSSI & noise poll (<1ms).
             let live_conn = corewlan::poll_connected_link(&iface);
             let mut active_ssid_redacted = false;
             if let Some(mut conn) = live_conn {
-                // If CoreWLAN redacted the active SSID, use real CLI SSID if available,
-                // otherwise fall back to the top saved preferred network name from macOS.
+                if let Ok(mut c) = latest_conn.lock() {
+                    *c = Some(conn.clone());
+                }
                 if conn.ssid.starts_with("Connected AP") {
                     active_ssid_redacted = true;
                     if let Some(ref real) = detected_active_ssid {
@@ -476,30 +772,17 @@ pub fn run_macos_wifi_loop(
                     }
                 }
 
-                let mut replaced = false;
-                for s in &mut merged {
-                    if s.bssid.eq_ignore_ascii_case(&conn.bssid)
-                        || (s.bssid.contains(":connected") && conn.bssid.contains(":connected"))
-                    {
-                        s.ssid = conn.ssid.clone();
-                        s.rssi = conn.rssi;
-                        s.noise = conn.noise;
-                        s.link_quality = conn.link_quality;
-                        if conn.channel > 0 {
-                            s.channel = conn.channel;
-                            s.freq_mhz = conn.freq_mhz;
-                        }
-                        replaced = true;
-                        break;
-                    }
-                }
-                if !replaced {
-                    merged.insert(0, conn);
-                }
+                // Deduplicate against fresh scan samples and prepend the live reading.
+                frame_samples.retain(|s| {
+                    !s.bssid.eq_ignore_ascii_case(&conn.bssid)
+                        && !(s.bssid.contains(":connected") && conn.bssid.contains(":connected"))
+                });
+                frame_samples.insert(0, conn);
             }
 
             let any_redacted = active_ssid_redacted
-                || merged
+                || known_ap_count > 0
+                || frame_samples
                     .iter()
                     .any(|s| s.ssid.starts_with("AP Ch") || s.ssid.starts_with("Connected AP"));
             let display_conn_ssid = detected_active_ssid
@@ -507,7 +790,7 @@ pub fn run_macos_wifi_loop(
                 .or_else(|| known_ssids.first().cloned())
                 .unwrap_or_default();
 
-            if merged.is_empty() {
+            if frame_samples.is_empty() && known_ap_count == 0 {
                 set_health(
                     &health,
                     false,
@@ -516,7 +799,8 @@ pub fn run_macos_wifi_loop(
                         "macOS CoreWLAN returned 0 APs on {iface} (ensure Wi-Fi is on and app is not sandboxed)"
                     ),
                 );
-            } else {
+            } else if !frame_samples.is_empty() {
+                let total_aps = (known_ap_count + 1).max(frame_samples.len());
                 let base_note = if !display_conn_ssid.is_empty() {
                     format!(" | Wi-Fi: {display_conn_ssid}")
                 } else {
@@ -528,15 +812,14 @@ pub fn run_macos_wifi_loop(
                     h.connected_ssid = display_conn_ssid;
                     h.ssid_redacted = any_redacted;
                     h.message = format!(
-                        "macOS {scan_source_label}: {} APs on {iface}{base_note}",
-                        merged.len()
+                        "macOS {scan_source_label}: {total_aps} APs on {iface}{base_note}"
                     );
                 }
                 let _ = tx.try_send(SignalFrame {
                     timestamp_ms: now_ms(),
                     source_mode: SourceMode::MacOSWifi,
                     interface: iface.clone(),
-                    samples: merged,
+                    samples: frame_samples,
                 });
             }
 
@@ -556,11 +839,10 @@ fn set_health(health: &Arc<RwLock<SourceHealth>>, healthy: bool, iface: &str, ms
 /// Pure-Rust Objective-C runtime bridge to macOS CoreWLAN.framework (zero Swift, zero external crates).
 #[cfg(target_os = "macos")]
 mod corewlan {
-    use std::collections::BTreeMap;
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::mem::transmute;
 
-    use super::{channel_to_freq_mhz, is_redacted};
+    use super::{RawMacAp, channel_to_freq_mhz, is_redacted};
     use crate::model::SignalSample;
     use crate::rfmath::rssi_to_quality;
 
@@ -643,6 +925,15 @@ mod corewlan {
         unsafe { f(obj, sel(selector), idx) }
     }
 
+    unsafe fn msg1_isize_bool(obj: *mut c_void, selector: &str, arg: isize) -> bool {
+        if obj.is_null() {
+            return false;
+        }
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
+            unsafe { transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel(selector), arg) != 0 }
+    }
+
     unsafe fn nsstring_from_str(s: &str) -> *mut c_void {
         let ns_cls = unsafe { cls("NSString") };
         if ns_cls.is_null() {
@@ -702,8 +993,40 @@ mod corewlan {
             2 => "40MHz",
             3 => "80MHz",
             4 => "160MHz",
+            5 => "320MHz",
             _ => "20MHz",
         }
+    }
+
+    fn phy_mode_to_wifi_gen(phy: isize, band: &str) -> &'static str {
+        match phy {
+            7 => "Wi-Fi 7",
+            6 => {
+                if band == "6GHz" {
+                    "Wi-Fi 6E"
+                } else {
+                    "Wi-Fi 6"
+                }
+            }
+            5 => {
+                if band == "2.4GHz" {
+                    "Wi-Fi 4"
+                } else {
+                    "Wi-Fi 5"
+                }
+            }
+            4 => "Wi-Fi 4",
+            _ => "",
+        }
+    }
+
+    unsafe fn detect_network_wifi_gen(net: *mut c_void, band: &str) -> &'static str {
+        for phy in [7_isize, 6, 5, 4] {
+            if unsafe { msg1_isize_bool(net, "supportsPHYMode:", phy) } {
+                return phy_mode_to_wifi_gen(phy, band);
+            }
+        }
+        ""
     }
 
     pub fn list_interfaces() -> Vec<String> {
@@ -753,16 +1076,19 @@ mod corewlan {
                 let band_num = msg0_isize(chan_obj, "channelBand");
                 let band = channel_band_label(band_num, ch);
                 let freq = channel_to_freq_mhz(ch, band);
+                let phy_num = msg0_isize(iface, "activePHYMode");
+                let wifi_gen = phy_mode_to_wifi_gen(phy_num, band).to_string();
 
                 let raw_ssid = nsstring_to_string(msg0_ptr(iface, "ssid")).unwrap_or_default();
                 let raw_bssid = nsstring_to_string(msg0_ptr(iface, "bssid"))
                     .unwrap_or_default()
                     .to_lowercase();
 
+                let btag = super::band_short_tag(band);
                 let bssid = if !raw_bssid.is_empty() && !is_redacted(&raw_bssid) {
                     raw_bssid
                 } else {
-                    format!("mac:{real_iface}:connected:ch{ch}")
+                    format!("mac:{real_iface}:connected:{btag}:ch{ch}")
                 };
                 let ssid = if !raw_ssid.is_empty() && !is_redacted(&raw_ssid) {
                     format!("{raw_ssid} (connected)")
@@ -775,6 +1101,7 @@ mod corewlan {
                     ssid,
                     channel: ch,
                     freq_mhz: freq,
+                    wifi_gen,
                     rssi,
                     noise,
                     link_quality: rssi_to_quality(rssi),
@@ -787,30 +1114,48 @@ mod corewlan {
         }
     }
 
-    pub fn scan_nearby_aps(iface_name: &str) -> Vec<SignalSample> {
+    pub fn scan_nearby_aps_raw(iface_name: &str) -> Vec<RawMacAp> {
         unsafe {
             let pool = objc_autoreleasePoolPush();
-            let mut samples = Vec::new();
+            let mut raw_list: Vec<RawMacAp> = Vec::new();
             let iface = get_cw_interface(iface_name);
             if !iface.is_null() && msg0_bool(iface, "powerOn") {
                 let mut err_ptr: *mut c_void = std::ptr::null_mut();
-                let scan_fn: unsafe extern "C" fn(
+                // Prefer includeHidden:YES (macOS 10.13+) so hidden Mesh backhauls across
+                // 2.4 GHz, 5 GHz, and 6 GHz are discovered, falling back to basic scan.
+                let scan_hidden_fn: unsafe extern "C" fn(
                     *mut c_void,
                     *mut c_void,
                     *mut c_void,
+                    i8,
                     *mut *mut c_void,
                 ) -> *mut c_void = transmute(objc_msgSend as *const ());
-                let set = scan_fn(
+                let mut set = scan_hidden_fn(
                     iface,
-                    sel("scanForNetworksWithName:error:"),
+                    sel("scanForNetworksWithName:includeHidden:error:"),
                     std::ptr::null_mut(),
+                    1,
                     &mut err_ptr,
                 );
+                if set.is_null() {
+                    err_ptr = std::ptr::null_mut();
+                    let scan_fn: unsafe extern "C" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        *mut c_void,
+                        *mut *mut c_void,
+                    ) -> *mut c_void = transmute(objc_msgSend as *const ());
+                    set = scan_fn(
+                        iface,
+                        sel("scanForNetworksWithName:error:"),
+                        std::ptr::null_mut(),
+                        &mut err_ptr,
+                    );
+                }
                 if !set.is_null() {
                     let arr = msg0_ptr(set, "allObjects");
                     let count = msg0_usize(arr, "count");
-                    let mut raw_list: Vec<(i32, &str, &str, isize, String, String, f64, f64)> =
-                        Vec::with_capacity(count);
+                    raw_list.reserve(count);
 
                     for i in 0..count {
                         let net = msg1_usize_ptr(arr, "objectAtIndex:", i);
@@ -829,59 +1174,30 @@ mod corewlan {
                         let ch = msg0_isize(chan_obj, "channelNumber") as i32;
                         let band = channel_band_label(msg0_isize(chan_obj, "channelBand"), ch);
                         let width = channel_width_label(msg0_isize(chan_obj, "channelWidth"));
+                        let wifi_gen = detect_network_wifi_gen(net, band);
                         let beacon = msg0_isize(net, "beaconInterval");
                         let raw_ssid = nsstring_to_string(msg0_ptr(net, "ssid")).unwrap_or_default();
                         let raw_bssid = nsstring_to_string(msg0_ptr(net, "bssid"))
                             .unwrap_or_default()
                             .to_lowercase();
-                        raw_list.push((ch, band, width, beacon, raw_ssid, raw_bssid, rssi, noise));
-                    }
-
-                    // Sort deterministically by channel, width, beacon interval, strongest RSSI.
-                    raw_list.sort_by(|a, b| {
-                        a.0.cmp(&b.0)
-                            .then_with(|| a.2.cmp(b.2))
-                            .then_with(|| a.3.cmp(&b.3))
-                            .then_with(|| b.6.total_cmp(&a.6))
-                    });
-
-                    let mut groups: BTreeMap<String, usize> = BTreeMap::new();
-                    for (ch, band, width, beacon, raw_ssid, raw_bssid, rssi, noise) in raw_list {
-                        let freq = channel_to_freq_mhz(ch, band);
-                        let gkey = format!("ch{ch}-{band}-{width}-b{beacon}");
-                        let rank = groups.entry(gkey.clone()).or_insert(0);
-                        *rank += 1;
-                        let idx = *rank;
-
-                        let bssid = if !raw_bssid.is_empty() && !is_redacted(&raw_bssid) {
-                            raw_bssid
-                        } else {
-                            format!("mac:{gkey}:{idx}").to_lowercase()
-                        };
-                        let ssid = if !raw_ssid.is_empty() && !is_redacted(&raw_ssid) {
-                            raw_ssid
-                        } else if idx > 1 {
-                            format!("AP Ch{ch} ({band} {width}) #{idx}")
-                        } else {
-                            format!("AP Ch{ch} ({band} {width})")
-                        };
-
-                        samples.push(SignalSample {
-                            bssid,
-                            ssid,
+                        raw_list.push(RawMacAp {
                             channel: ch,
-                            freq_mhz: freq,
+                            band: band.to_string(),
+                            width: width.to_string(),
+                            wifi_gen: wifi_gen.to_string(),
+                            beacon_interval: beacon,
+                            raw_ssid,
+                            raw_bssid,
                             rssi,
                             noise,
-                            link_quality: rssi_to_quality(rssi),
-                            csi: Vec::new(),
-                            source_node: "local".to_string(),
                         });
                     }
+
+                    raw_list.sort_by(|a, b| a.channel.cmp(&b.channel));
                 }
             }
             objc_autoreleasePoolPop(pool);
-            samples
+            raw_list
         }
     }
 }
@@ -943,5 +1259,83 @@ mod tests {
         let raw = "Preferred networks on en0:\n\tloudest\n\tThe Shop\n\t<redacted>\n\tloudest\n";
         let got = parse_preferred_ssids(raw);
         assert_eq!(got, vec!["loudest".to_string(), "The Shop".to_string()]);
+    }
+
+    #[test]
+    fn test_redacted_ap_matcher_prevents_rank_shuffle_and_strips_connected_dup() {
+        let mut matcher = RedactedApMatcher::new();
+        let conn = SignalSample {
+            bssid: "mac:en0:connected:5g:ch161".into(),
+            ssid: "loudest (connected)".into(),
+            channel: 161,
+            freq_mhz: 5805,
+            wifi_gen: "Wi-Fi 6".into(),
+            rssi: -35.0,
+            noise: -95.0,
+            link_quality: 1.0,
+            csi: Vec::new(),
+            source_node: "local".into(),
+        };
+
+        // Scan 1: hears connected AP (-33) + distant neighbor (-75) on ch161.
+        let s1 = matcher.assign(
+            vec![
+                RawMacAp { channel: 161, band: "5GHz".into(), width: "80MHz".into(), wifi_gen: "Wi-Fi 6".into(), beacon_interval: 100, raw_ssid: String::new(), raw_bssid: String::new(), rssi: -33.0, noise: -95.0 },
+                RawMacAp { channel: 161, band: "5GHz".into(), width: "80MHz".into(), wifi_gen: "Wi-Fi 6".into(), beacon_interval: 100, raw_ssid: String::new(), raw_bssid: String::new(), rssi: -75.0, noise: -95.0 },
+            ],
+            Some(&conn),
+            10_000,
+        );
+        // Connected duplicate (-33) is stripped; only the distant neighbor (-75) remains as slot :1.
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].bssid, "mac:ch161-5ghz-80mhz-wifi6-b100:1");
+        assert_eq!(s1[0].rssi, -75.0);
+
+        // Scan 2: a strong new AP (-48) appears alongside connected (-35) and neighbor (-74).
+        // Distant neighbor (-74) MUST stay on slot :1 instead of shifting to :2 (no 37 dB jump).
+        let s2 = matcher.assign(
+            vec![
+                RawMacAp { channel: 161, band: "5GHz".into(), width: "80MHz".into(), wifi_gen: "Wi-Fi 6".into(), beacon_interval: 100, raw_ssid: String::new(), raw_bssid: String::new(), rssi: -35.0, noise: -95.0 },
+                RawMacAp { channel: 161, band: "5GHz".into(), width: "80MHz".into(), wifi_gen: "Wi-Fi 6".into(), beacon_interval: 100, raw_ssid: String::new(), raw_bssid: String::new(), rssi: -48.0, noise: -95.0 },
+                RawMacAp { channel: 161, band: "5GHz".into(), width: "80MHz".into(), wifi_gen: "Wi-Fi 6".into(), beacon_interval: 100, raw_ssid: String::new(), raw_bssid: String::new(), rssi: -74.0, noise: -95.0 },
+            ],
+            Some(&conn),
+            14_000,
+        );
+        assert_eq!(s2.len(), 2);
+        let slot1 = s2.iter().find(|s| s.bssid == "mac:ch161-5ghz-80mhz-wifi6-b100:1").expect("slot 1 preserved");
+        let slot2 = s2.iter().find(|s| s.bssid == "mac:ch161-5ghz-80mhz-wifi6-b100:2").expect("new AP gets slot 2");
+        assert_eq!(slot1.rssi, -74.0);
+        assert_eq!(slot2.rssi, -48.0);
+
+        // Band isolation: connected on 2.4 GHz Ch 1 must NOT strip a 6 GHz Ch 1 Wi-Fi 7 AP.
+        let conn_24 = SignalSample {
+            bssid: "mac:en0:connected:2g:ch1".into(),
+            ssid: "Home24 (connected)".into(),
+            channel: 1,
+            freq_mhz: 2412,
+            wifi_gen: "Wi-Fi 4".into(),
+            rssi: -42.0,
+            noise: -95.0,
+            link_quality: 0.9,
+            csi: Vec::new(),
+            source_node: "local".into(),
+        };
+        let s3 = matcher.assign(
+            vec![
+                RawMacAp { channel: 1, band: "2.4GHz".into(), width: "20MHz".into(), wifi_gen: "Wi-Fi 4".into(), beacon_interval: 100, raw_ssid: String::new(), raw_bssid: String::new(), rssi: -41.0, noise: -95.0 },
+                RawMacAp { channel: 1, band: "6GHz".into(), width: "320MHz".into(), wifi_gen: "Wi-Fi 7".into(), beacon_interval: 100, raw_ssid: String::new(), raw_bssid: String::new(), rssi: -43.0, noise: -95.0 },
+            ],
+            Some(&conn_24),
+            18_000,
+        );
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].freq_mhz, 5955);
+        assert_eq!(s3[0].wifi_gen, "Wi-Fi 7");
+        assert_eq!(parse_phy_mode_str("802.11a/n/ac/ax/be", "5GHz"), "Wi-Fi 7");
+        assert_eq!(parse_phy_mode_str("802.11b/g/n", "2.4GHz"), "Wi-Fi 4");
+        assert_eq!(parse_phy_mode_str("802.11a/n/ac", "5GHz"), "Wi-Fi 5");
+        assert_eq!(parse_phy_mode_str("802.11ax", "6GHz"), "Wi-Fi 6E");
+        assert_eq!(channel_to_freq_mhz(2, "6GHz"), 5935);
     }
 }

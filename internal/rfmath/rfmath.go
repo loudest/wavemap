@@ -102,18 +102,55 @@ func RSSIToQuality(rssi float64) float64 {
 	return Clamp((rssi+95.0)/60.0, 0.0, 1.0)
 }
 
-// FreqMHzToChannel converts a 2.4 GHz or 5 GHz Wi-Fi frequency in MHz to its channel number.
+// FreqMHzToChannel converts a 2.4 GHz, 5 GHz, or 6 GHz Wi-Fi frequency in MHz to its channel number.
 func FreqMHzToChannel(freq int) int {
 	switch {
 	case freq == 2484:
 		return 14
 	case freq >= 2412 && freq <= 2472:
 		return (freq - 2407) / 5
-	case freq >= 5160 && freq <= 5885:
+	case freq >= 5005 && freq <= 5895:
 		return (freq - 5000) / 5
+	case freq == 5935:
+		return 2
 	case freq >= 5955 && freq <= 7115:
 		return (freq - 5950) / 5
 	default:
 		return 0
 	}
+}
+
+// BandFromFreqChannel returns "2.4GHz", "5GHz", or "6GHz".
+func BandFromFreqChannel(freqMHz, channel int) string {
+	switch {
+	case freqMHz >= 5925:
+		return "6GHz"
+	case freqMHz >= 5000:
+		return "5GHz"
+	case freqMHz >= 2400 && freqMHz < 3000:
+		return "2.4GHz"
+	case channel > 14:
+		return "5GHz"
+	case channel > 0:
+		return "2.4GHz"
+	default:
+		return "5GHz"
+	}
+}
+
+// Is24GHzBand reports whether the given frequency/channel is explicitly in the 2.4 GHz band.
+func Is24GHzBand(freqMHz, channel int) bool {
+	return (freqMHz >= 2400 && freqMHz < 3000) || (freqMHz == 0 && channel >= 1 && channel <= 14)
+}
+
+// BandTxPower1m applies a Friis 1m reference offset so 2.4 GHz, 5 GHz, and 6 GHz
+// distance estimates stay calibrated across Wi-Fi 4 through Wi-Fi 7.
+func BandTxPower1m(defaultTx float64, freqMHz, channel int) float64 {
+	if freqMHz >= 5925 {
+		return defaultTx - 2.0
+	}
+	if Is24GHzBand(freqMHz, channel) {
+		return defaultTx + 5.0
+	}
+	return defaultTx
 }

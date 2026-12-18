@@ -277,3 +277,112 @@ func TestRSSIOnlySingleLinkAndMeshMovementCreatesTarget(t *testing.T) {
 		t.Fatalf("expected active target with auto_mesh=false (1 link), got links=%d state=%q targets=%+v", len(activeSingle.Links), activeSingle.MotionState, activeSingle.Targets)
 	}
 }
+
+func TestUnmappedNeighborSpikeDoesNotTriggerFalseActiveOrBlockMacOSTracking(t *testing.T) {
+	m := NewMapper(sampleFloorplan())
+	t0 := time.Now()
+
+	base := []model.SignalSample{
+		{SourceNode: "local", BSSID: "mac:en0:connected:ch161", SSID: "loudest (connected)", Channel: 161, FreqMHz: 5805, RSSI: -36},
+		{SourceNode: "local", BSSID: "mac:ch10:1", SSID: "AP Ch10", Channel: 10, FreqMHz: 2457, RSSI: -45},
+		{SourceNode: "local", BSSID: "mac:ch100:1", SSID: "AP Ch100", Channel: 100, FreqMHz: 5500, RSSI: -49},
+		{SourceNode: "local", BSSID: "mac:ch7:1", SSID: "AP Ch7", Channel: 7, FreqMHz: 2442, RSSI: -52},
+		{SourceNode: "local", BSSID: "mac:ch64:1", SSID: "AP Ch64", Channel: 64, FreqMHz: 5320, RSSI: -55},
+		{SourceNode: "local", BSSID: "mac:ch153:1", SSID: "AP Ch153", Channel: 153, FreqMHz: 5765, RSSI: -58},
+		{SourceNode: "local", BSSID: "mac:ch36:1", SSID: "AP Ch36", Channel: 36, FreqMHz: 5180, RSSI: -60},
+		{SourceNode: "local", BSSID: "mac:distant:99", SSID: "AP Ch1 #9", Channel: 1, FreqMHz: 2412, RSSI: -84},
+	}
+	for i := 0; i < 6; i++ {
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples:    append([]model.SignalSample(nil), base...),
+		})
+	}
+
+	// Spike only the unmapped distant street AP (#8) by 22 dB; room must stay calm.
+	spiked := base[7]
+	spiked.RSSI = -62
+	m.ProcessFrame(model.SignalFrame{
+		Timestamp:  t0.Add(1750 * time.Millisecond),
+		SourceMode: model.SourceMacOSWifi,
+		Interface:  "en0",
+		Samples:    []model.SignalSample{base[0], spiked},
+	})
+	calm := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if calm.MotionState != "calm" || len(calm.Targets) != 0 {
+		t.Fatalf("unmapped distant AP should not trigger active state, got state=%q targets=%+v", calm.MotionState, calm.Targets)
+	}
+
+	// Walk across the connected macOS link at 4 Hz -> active target must spawn.
+	for i := 0; i < 8; i++ {
+		dip := -4.0
+		if i%2 == 1 {
+			dip = -6.0
+		}
+		conn := base[0]
+		conn.RSSI = -36 + dip
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(2000+i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples:    []model.SignalSample{conn},
+		})
+	}
+	walking := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if walking.MotionState != "active" || len(walking.Targets) == 0 {
+		t.Fatalf("expected active tracked target during macOS 4 Hz walking, got state=%q targets=%+v", walking.MotionState, walking.Targets)
+	}
+}
+
+func Test24GHzWiFi4AndWiFi7MLOTrackingAndDistance(t *testing.T) {
+	m := NewMapper(sampleFloorplan())
+	t0 := time.Now()
+
+	for i := 0; i < 8; i++ {
+		jitter := 0.0
+		if i%2 == 1 {
+			jitter = -0.5
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "mac:en0:connected:2g:ch6", SSID: "Home24 (connected)", Channel: 6, FreqMHz: 2437, WiFiGen: "Wi-Fi 4", RSSI: -39.0 + jitter},
+				{SourceNode: "local", BSSID: "24:a4:3c:10:22:02", SSID: "Home24", Channel: 36, FreqMHz: 5180, WiFiGen: "Wi-Fi 7", RSSI: -44.0},
+			},
+		})
+	}
+	calm := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if calm.MotionState != "calm" || len(calm.Targets) != 0 {
+		t.Fatalf("expected calm with 0 targets on 2.4GHz idle jitter, got state=%q targets=%+v", calm.MotionState, calm.Targets)
+	}
+	if len(calm.MeshNodes) != 2 || calm.MeshNodes[0].Band != "2.4GHz" || calm.MeshNodes[0].WiFiGen != "Wi-Fi 4" || calm.MeshNodes[1].WiFiGen != "Wi-Fi 7" {
+		t.Fatalf("unexpected dual-band Wi-Fi 4/7 mesh nodes: %+v", calm.MeshNodes)
+	}
+	diff := calm.MeshNodes[0].EstDistanceM - calm.MeshNodes[1].EstDistanceM
+	if diff < -0.2 || diff > 0.2 {
+		t.Fatalf("expected Friis-calibrated 2.4GHz and 5GHz distances to match: %.1f vs %.1f", calm.MeshNodes[0].EstDistanceM, calm.MeshNodes[1].EstDistanceM)
+	}
+
+	for i := 8; i < 16; i++ {
+		dip := -2.5
+		if i%2 == 1 {
+			dip = -3.5
+		}
+		m.ProcessFrame(model.SignalFrame{
+			Timestamp:  t0.Add(time.Duration(i*250) * time.Millisecond),
+			SourceMode: model.SourceMacOSWifi,
+			Interface:  "en0",
+			Samples: []model.SignalSample{
+				{SourceNode: "local", BSSID: "mac:en0:connected:2g:ch6", SSID: "Home24 (connected)", Channel: 6, FreqMHz: 2437, WiFiGen: "Wi-Fi 4", RSSI: -39.0 + dip},
+			},
+		})
+	}
+	walk := m.Snapshot(model.CaptureStatus{}, model.SimulatorState{})
+	if walk.MotionState != "active" || len(walk.Targets) == 0 {
+		t.Fatalf("expected active target on 2.4 GHz Wi-Fi 4 walking dip, got state=%q targets=%+v", walk.MotionState, walk.Targets)
+	}
+}

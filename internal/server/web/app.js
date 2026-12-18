@@ -1464,11 +1464,12 @@
     const primary = nodes.find((n) => n.is_primary) || nodes[0];
     if (primary) {
       const pLoc = describeMeshLocation(primary, youAnchor);
+      const genTag = primary.wifi_gen ? ` | ${primary.wifi_gen}` : "";
       el.proxWifi.textContent = state.autoMesh
         ? (primary.ssid || "Connected Wi-Fi")
         : `Router: ${primary.ssid || "Connected Wi-Fi"}`;
       el.proxDist.textContent = `~${primary.est_distance_m.toFixed(1)}m ${pLoc.dir}`;
-      el.proxRssi.textContent = `${primary.rssi.toFixed(1)} dBm | ${pLoc.floorLong} | Ch${primary.channel || "-"} ${primary.band}`;
+      el.proxRssi.textContent = `${primary.rssi.toFixed(1)} dBm | ${pLoc.floorLong} | Ch${primary.channel || "-"} ${primary.band}${genTag}`;
     } else {
       el.proxWifi.textContent = snap.capture.connected_ssid || "Scanning Wi-Fi...";
       el.proxDist.textContent = "-- m";
@@ -1483,6 +1484,7 @@
       if (primary) {
         const pLoc = describeMeshLocation(primary, youAnchor);
         const zStr = `${primary.z >= 0 ? "+" : ""}${primary.z.toFixed(1)}m`;
+        const genTag = primary.wifi_gen ? ` | ${primary.wifi_gen}` : "";
         el.meshHudRows.innerHTML = `
           <div class="mesh-hud-row">
             <span class="mesh-hud-name"><i class="mesh-hud-sq" style="background:#0ea5e9;"></i>Router (${escapeHTML(primary.ssid || "Wi-Fi")})</span>
@@ -1494,7 +1496,7 @@
           </div>
           <div class="mesh-hud-row">
             <span class="mesh-hud-name" style="color:#94a3b8;">Signal</span>
-            <span class="mesh-hud-loc">${primary.rssi.toFixed(0)} dBm | Ch${primary.channel || "-"} ${escapeHTML(primary.band)}</span>
+            <span class="mesh-hud-loc">${primary.rssi.toFixed(0)} dBm | Ch${primary.channel || "-"} ${escapeHTML(primary.band)}${escapeHTML(genTag)}</span>
           </div>
           <div class="mesh-hud-row">
             <span class="mesh-hud-name" style="color:#94a3b8;">Elevation</span>
@@ -1564,6 +1566,7 @@
           const loc = describeMeshLocation(mn, youAnchor);
           const sqCol = mn.is_primary ? "#0ea5e9" : mn.layer === "above" ? "#a855f7" : mn.layer === "below" ? "#f59e0b" : "#06b6d4";
           const rolePrefix = mn.is_primary ? (state.autoMesh ? "[MAIN] " : "[ROUTER] ") : "";
+          const genTag = mn.wifi_gen ? ` | ${mn.wifi_gen}` : "";
           return `
           <div class="mesh-card ${mn.is_primary ? "primary" : ""}">
             <div class="mesh-head">
@@ -1572,7 +1575,7 @@
             </div>
             <div class="mesh-loc mono" title="${escapeHTML(loc.fullTag)}">Loc: ${escapeHTML(loc.fullTag)}</div>
             <div class="mesh-sub mono">
-              <span>${mn.band} ch${mn.channel || "-"}</span>
+              <span>${mn.band} ch${mn.channel || "-"}${escapeHTML(genTag)}</span>
               <span class="layer-pills">
                 <button class="layer-pill ${mn.layer === "above" ? "active-above" : ""}" data-ov-bssid="${escapeHTML(mn.bssid)}" data-ov-layer="above">Up</button>
                 <button class="layer-pill ${mn.layer === "room" ? "active-room" : ""}" data-ov-bssid="${escapeHTML(mn.bssid)}" data-ov-layer="room">Rm</button>
@@ -1597,10 +1600,11 @@
       const mPct = Math.min(100, Math.round((sg.motion_score || 0) * 100));
       const mCol = sg.motion_score > 0.35 ? "#f43f5e" : sg.motion_score > 0.16 ? "#f59e0b" : "#10b981";
       const isRealMac = sg.bssid && !sg.bssid.startsWith("mac:") && !sg.bssid.startsWith("proc:");
-      const band = sg.freq_mhz >= 5900 ? "6G" : (sg.freq_mhz >= 5000 || sg.channel > 14) ? "5G" : "2.4G";
+      const band = sg.freq_mhz >= 5925 ? "6G" : (sg.freq_mhz >= 5000 || sg.channel > 14) ? "5G" : "2.4G";
+      const genPart = sg.wifi_gen ? ` ${sg.wifi_gen}` : "";
       const subText = isRealMac
-        ? `${sg.bssid.slice(0, 11)}.. | ~${sg.est_distance_m.toFixed(0)}m`
-        : `ch${sg.channel || "-"} ${band} | ~${sg.est_distance_m.toFixed(0)}m`;
+        ? `${sg.bssid.slice(0, 11)}.. | ${band}${genPart} | ~${sg.est_distance_m.toFixed(0)}m`
+        : `ch${sg.channel || "-"} ${band}${genPart} | ~${sg.est_distance_m.toFixed(0)}m`;
       const isConn = sg.bssid.includes(":connected") || (sg.ssid || "").toLowerCase().includes("(connected)");
       const nameStyle = isConn ? 'style="color:#38bdf8;"' : "";
       return `

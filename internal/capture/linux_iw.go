@@ -23,7 +23,9 @@ var (
 	iwSignalRe    = regexp.MustCompile(`^\s*signal:\s+(-?\d+(?:\.\d+)?)\s*dBm`)
 	iwSSIDRe      = regexp.MustCompile(`^\s*SSID:\s*(.*)$`)
 	iwDSChanRe    = regexp.MustCompile(`^\s*DS Parameter set:\s*channel\s+(\d+)`)
+	iwPrimChanRe  = regexp.MustCompile(`^\s*\*\s*primary channel:\s*(\d+)`)
 	iwLinkConnRe  = regexp.MustCompile(`Connected to\s+([0-9a-fA-F:]{17})`)
+	iwLinkMLORe   = regexp.MustCompile(`^\s*Link\s+\d+.*BSSID[:\s]+([0-9a-fA-F:]{17})`)
 )
 
 // LinuxIWSource collects Wi-Fi AP RSSI measurements on Ubuntu/Linux using `iw` (with `nmcli` fallback).
@@ -143,11 +145,26 @@ func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame)
 			return nil
 		case now := <-ticker.C:
 			var (
-				freshScan []model.SignalSample
-				scanErr   error
+				freshScan   []model.SignalSample
+				scanErr     error
+				cachedSSIDs map[string]string
+				cachedGens  map[string]string
 			)
 			bg.mu.Lock()
 			knownAPCount = len(bg.samples)
+			if len(bg.samples) > 0 {
+				cachedSSIDs = make(map[string]string, len(bg.samples))
+				cachedGens = make(map[string]string, len(bg.samples))
+				for _, sm := range bg.samples {
+					k := strings.ToLower(sm.BSSID)
+					if !isPlaceholderSSID(sm.SSID) {
+						cachedSSIDs[k] = sm.SSID
+					}
+					if sm.WiFiGen != "" {
+						cachedGens[k] = sm.WiFiGen
+					}
+				}
+			}
 			if bg.seq != lastEmittedSeq && len(bg.samples) > 0 {
 				freshScan = make([]model.SignalSample, len(bg.samples))
 				copy(freshScan, bg.samples)
@@ -162,31 +179,36 @@ func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame)
 			hasLiveLink := false
 
 			if iwErr == nil {
-				if linkSample, err := s.pollIWLink(ctx, iwPath); err == nil {
+				if linkSamples, err := s.pollIWLinkSamples(ctx, iwPath); err == nil && len(linkSamples) > 0 {
 					hasLiveLink = true
-					cleanSSID := ""
-					if !isPlaceholderSSID(linkSample.SSID) {
-						cleanSSID = linkSample.SSID
-					} else {
-						for _, existing := range frameSamples {
-							if strings.EqualFold(existing.BSSID, linkSample.BSSID) && !isPlaceholderSSID(existing.SSID) {
-								cleanSSID = existing.SSID
-								break
+					liveBSSIDs := make(map[string]bool, len(linkSamples))
+					for i := range linkSamples {
+						k := strings.ToLower(linkSamples[i].BSSID)
+						liveBSSIDs[k] = true
+						cleanSSID := ""
+						if !isPlaceholderSSID(linkSamples[i].SSID) {
+							cleanSSID = linkSamples[i].SSID
+						} else if cached, ok := cachedSSIDs[k]; ok {
+							cleanSSID = cached
+						}
+						if linkSamples[i].WiFiGen == "" {
+							if gen, ok := cachedGens[k]; ok {
+								linkSamples[i].WiFiGen = gen
+							}
+						}
+						if cleanSSID != "" {
+							if !strings.Contains(strings.ToLower(cleanSSID), "(connected)") {
+								linkSamples[i].SSID = cleanSSID + " (connected)"
+							} else {
+								linkSamples[i].SSID = cleanSSID
 							}
 						}
 					}
-					if cleanSSID != "" {
-						if !strings.Contains(strings.ToLower(cleanSSID), "(connected)") {
-							linkSample.SSID = cleanSSID + " (connected)"
-						} else {
-							linkSample.SSID = cleanSSID
-						}
-					}
 
-					filtered := make([]model.SignalSample, 0, len(frameSamples)+1)
-					filtered = append(filtered, linkSample)
+					filtered := make([]model.SignalSample, 0, len(frameSamples)+len(linkSamples))
+					filtered = append(filtered, linkSamples...)
 					for _, existing := range frameSamples {
-						if !strings.EqualFold(existing.BSSID, linkSample.BSSID) {
+						if !liveBSSIDs[strings.ToLower(existing.BSSID)] {
 							filtered = append(filtered, existing)
 						}
 					}
@@ -196,7 +218,11 @@ func (s *LinuxIWSource) Start(ctx context.Context, out chan<- model.SignalFrame)
 					if len(frameSamples) > totalAPs {
 						totalAPs = len(frameSamples)
 					}
-					s.setStatus(true, fmt.Sprintf("live link + %d APs on %s", totalAPs, s.iface))
+					if len(linkSamples) > 1 {
+						s.setStatus(true, fmt.Sprintf("live MLO (%d links) + %d APs on %s", len(linkSamples), totalAPs, s.iface))
+					} else {
+						s.setStatus(true, fmt.Sprintf("live link + %d APs on %s", totalAPs, s.iface))
+					}
 				}
 			}
 
@@ -307,14 +333,14 @@ func (s *LinuxIWSource) scanIWDump(ctx context.Context, iwPath string) ([]model.
 	return ParseIWScan(string(out), "local"), nil
 }
 
-func (s *LinuxIWSource) pollIWLink(ctx context.Context, iwPath string) (model.SignalSample, error) {
+func (s *LinuxIWSource) pollIWLinkSamples(ctx context.Context, iwPath string) ([]model.SignalSample, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(cmdCtx, iwPath, "dev", s.iface, "link").CombinedOutput()
 	if err != nil {
-		return model.SignalSample{}, err
+		return nil, err
 	}
-	return ParseIWLink(string(out), "local")
+	return ParseIWLinkSamples(string(out), "local")
 }
 
 func (s *LinuxIWSource) scanWithNMCLI(ctx context.Context, nmcliPath string, rescan bool) ([]model.SignalSample, error) {
@@ -333,16 +359,105 @@ func (s *LinuxIWSource) scanWithNMCLI(ctx context.Context, nmcliPath string, res
 	return ParseNMCLI(string(out), "local"), nil
 }
 
-// ParseIWScan parses output from `iw dev <iface> scan` or `iw dev <iface> scan dump`.
+func wifiGenFromRank(rank, freqMHz int) string {
+	switch rank {
+	case 7:
+		return "Wi-Fi 7"
+	case 6:
+		if freqMHz >= 5925 {
+			return "Wi-Fi 6E"
+		}
+		return "Wi-Fi 6"
+	case 5:
+		if freqMHz >= 2400 && freqMHz < 3000 {
+			return "Wi-Fi 4"
+		}
+		return "Wi-Fi 5"
+	case 4:
+		return "Wi-Fi 4"
+	default:
+		return ""
+	}
+}
+
+func wifiGenRank(gen string) int {
+	switch gen {
+	case "Wi-Fi 7":
+		return 70
+	case "Wi-Fi 6E":
+		return 65
+	case "Wi-Fi 6":
+		return 60
+	case "Wi-Fi 5":
+		return 50
+	case "Wi-Fi 4":
+		return 40
+	default:
+		return 0
+	}
+}
+
+func detectIWScanGenRank(trimmed string) int {
+	low := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(low, "eht capabilities"),
+		strings.HasPrefix(low, "eht operation"),
+		strings.HasPrefix(low, "eht mac capabilities"),
+		strings.HasPrefix(low, "eht phy capabilities"),
+		strings.HasPrefix(low, "multi-link:"):
+		return 7
+	case strings.HasPrefix(low, "he capabilities"),
+		strings.HasPrefix(low, "he operation"),
+		strings.HasPrefix(low, "he mac capabilities"),
+		strings.HasPrefix(low, "he phy capabilities"):
+		return 6
+	case strings.HasPrefix(low, "vht capabilities"),
+		strings.HasPrefix(low, "vht operation"):
+		return 5
+	case strings.HasPrefix(low, "ht capabilities"),
+		strings.HasPrefix(low, "ht operation"):
+		return 4
+	default:
+		return 0
+	}
+}
+
+func detectIWBitrateGenRank(line string) int {
+	best := 0
+	for _, tok := range strings.Fields(line) {
+		u := strings.ToUpper(tok)
+		if strings.HasPrefix(u, "EHT-MCS") || strings.HasPrefix(u, "EHT-NSS") || u == "320MHZ" {
+			return 7
+		}
+		if strings.HasPrefix(u, "HE-MCS") || strings.HasPrefix(u, "HE-NSS") {
+			if best < 6 {
+				best = 6
+			}
+		} else if strings.HasPrefix(u, "VHT-MCS") || strings.HasPrefix(u, "VHT-NSS") {
+			if best < 5 {
+				best = 5
+			}
+		} else if u == "MCS" {
+			if best < 4 {
+				best = 4
+			}
+		}
+	}
+	return best
+}
+
+// ParseIWScan parses output from `iw dev <iface> scan` or `iw dev <iface> scan dump`
+// across 2.4 GHz, 5 GHz, and 6 GHz (Wi-Fi 4 through Wi-Fi 7).
 func ParseIWScan(raw string, sourceNode string) []model.SignalSample {
 	if sourceNode == "" {
 		sourceNode = "local"
 	}
 	lines := strings.Split(raw, "\n")
 	var (
-		samples []model.SignalSample
-		cur     *model.SignalSample
-		hasRSSI bool
+		samples    []model.SignalSample
+		cur        *model.SignalSample
+		hasRSSI    bool
+		curGenRank int
 	)
 
 	flush := func() {
@@ -353,10 +468,14 @@ func ParseIWScan(raw string, sourceNode string) []model.SignalSample {
 			if cur.SSID == "" {
 				cur.SSID = "<hidden>"
 			}
+			if curGenRank > 0 {
+				cur.WiFiGen = wifiGenFromRank(curGenRank, cur.FreqMHz)
+			}
 			cur.Noise = -95
 			cur.LinkQuality = rfmath.RSSIToQuality(cur.RSSI)
 			samples = append(samples, *cur)
 		}
+		curGenRank = 0
 	}
 
 	for _, line := range lines {
@@ -387,51 +506,139 @@ func ParseIWScan(raw string, sourceNode string) []model.SignalSample {
 			if v, err := strconv.Atoi(m[1]); err == nil {
 				cur.Channel = v
 			}
+		} else if m := iwPrimChanRe.FindStringSubmatch(line); m != nil && cur.Channel == 0 {
+			if v, err := strconv.Atoi(m[1]); err == nil {
+				cur.Channel = v
+			}
+		} else if r := detectIWScanGenRank(strings.TrimSpace(line)); r > curGenRank {
+			curGenRank = r
 		}
 	}
 	flush()
 	return dedupSamples(samples)
 }
 
-// ParseIWLink parses output from `iw dev <iface> link`.
-func ParseIWLink(raw string, sourceNode string) (model.SignalSample, error) {
+// ParseIWLinkSamples parses output from `iw dev <iface> link`, supporting both single-link
+// (Wi-Fi 4/5/6/6E) and Wi-Fi 7 (802.11be) MLO multi-link associations across 2.4/5/6 GHz.
+func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, error) {
 	if sourceNode == "" {
 		sourceNode = "local"
 	}
 	if strings.Contains(raw, "Not connected.") {
-		return model.SignalSample{}, errors.New("interface not connected to an AP")
+		return nil, errors.New("interface not connected to an AP")
 	}
-	var sample model.SignalSample
-	sample.SourceNode = sourceNode
-	sample.Noise = -95
-	hasRSSI := false
+
+	type linkAccum struct {
+		bssid   string
+		freqMHz int
+		rssi    float64
+		hasRSSI bool
+		genRank int
+	}
+
+	var (
+		rootBSSID string
+		rootSSID  string
+		isMLD     bool
+		single    linkAccum
+		mloLinks  []linkAccum
+		curMLO    *linkAccum
+	)
 
 	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
 		if m := iwLinkConnRe.FindStringSubmatch(line); m != nil {
-			sample.BSSID = strings.ToLower(m[1])
+			rootBSSID = strings.ToLower(m[1])
+		} else if strings.HasPrefix(trimmed, "MLD addr:") {
+			isMLD = true
 		} else if m := iwSSIDRe.FindStringSubmatch(line); m != nil {
-			sample.SSID = strings.TrimSpace(m[1])
-		} else if m := iwFreqRe.FindStringSubmatch(line); m != nil {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
-				freqInt := int(math.Round(v))
-				sample.FreqMHz = freqInt
-				sample.Channel = rfmath.FreqMHzToChannel(freqInt)
+			rootSSID = strings.TrimSpace(m[1])
+		} else if m := iwLinkMLORe.FindStringSubmatch(line); m != nil {
+			if curMLO != nil {
+				mloLinks = append(mloLinks, *curMLO)
 			}
-		} else if m := iwSignalRe.FindStringSubmatch(line); m != nil {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
-				sample.RSSI = v
-				hasRSSI = true
+			curMLO = &linkAccum{bssid: strings.ToLower(m[1])}
+		} else {
+			target := &single
+			if curMLO != nil {
+				target = curMLO
+			}
+			if m := iwFreqRe.FindStringSubmatch(line); m != nil {
+				if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+					target.freqMHz = int(math.Round(v))
+				}
+			} else if m := iwSignalRe.FindStringSubmatch(line); m != nil {
+				if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+					target.rssi = v
+					target.hasRSSI = true
+				}
+			} else if strings.HasPrefix(trimmed, "tx bitrate:") || strings.HasPrefix(trimmed, "rx bitrate:") {
+				if r := detectIWBitrateGenRank(trimmed); r > target.genRank {
+					target.genRank = r
+				}
 			}
 		}
 	}
-	if sample.BSSID == "" || !hasRSSI {
-		return model.SignalSample{}, errors.New("incomplete iw link output")
+	if curMLO != nil {
+		mloLinks = append(mloLinks, *curMLO)
 	}
-	if sample.SSID == "" {
-		sample.SSID = "<connected>"
+
+	ssid := rootSSID
+	if ssid == "" {
+		ssid = "<connected>"
 	}
-	sample.LinkQuality = rfmath.RSSIToQuality(sample.RSSI)
-	return sample, nil
+
+	var out []model.SignalSample
+	for _, lk := range mloLinks {
+		if lk.bssid != "" && lk.hasRSSI {
+			rank := lk.genRank
+			if isMLD && rank < 7 {
+				rank = 7
+			}
+			out = append(out, model.SignalSample{
+				BSSID:       lk.bssid,
+				SSID:        ssid,
+				Channel:     rfmath.FreqMHzToChannel(lk.freqMHz),
+				FreqMHz:     lk.freqMHz,
+				WiFiGen:     wifiGenFromRank(rank, lk.freqMHz),
+				RSSI:        lk.rssi,
+				Noise:       -95,
+				LinkQuality: rfmath.RSSIToQuality(lk.rssi),
+				SourceNode:  sourceNode,
+			})
+		}
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+
+	if rootBSSID == "" || !single.hasRSSI {
+		return nil, errors.New("incomplete iw link output")
+	}
+	rank := single.genRank
+	if isMLD && rank < 7 {
+		rank = 7
+	}
+	return []model.SignalSample{{
+		BSSID:       rootBSSID,
+		SSID:        ssid,
+		Channel:     rfmath.FreqMHzToChannel(single.freqMHz),
+		FreqMHz:     single.freqMHz,
+		WiFiGen:     wifiGenFromRank(rank, single.freqMHz),
+		RSSI:        single.rssi,
+		Noise:       -95,
+		LinkQuality: rfmath.RSSIToQuality(single.rssi),
+		SourceNode:  sourceNode,
+	}}, nil
+}
+
+// ParseIWLink parses output from `iw dev <iface> link`, returning the primary connected link.
+func ParseIWLink(raw string, sourceNode string) (model.SignalSample, error) {
+	samples, err := ParseIWLinkSamples(raw, sourceNode)
+	if err != nil {
+		return model.SignalSample{}, err
+	}
+	return samples[0], nil
 }
 
 // ParseNMCLI parses output from `nmcli -t -e no -f BSSID,SSID,CHAN,FREQ,SIGNAL dev wifi list`.
@@ -516,6 +723,9 @@ func dedupSamples(samples []model.SignalSample) []model.SignalSample {
 			}
 			if cur.Channel == 0 && sm.Channel > 0 {
 				cur.Channel = sm.Channel
+			}
+			if wifiGenRank(sm.WiFiGen) > wifiGenRank(cur.WiFiGen) {
+				cur.WiFiGen = sm.WiFiGen
 			}
 			if (!newPH || curPH) && sm.RSSI > cur.RSSI {
 				cur.RSSI = sm.RSSI

@@ -22,7 +22,7 @@ Run deterministic backend, API/SSE, and UI verification before finishing any cha
    ```
 2. Review every section of [eval_rubric.md](../../../harness/eval_rubric.md).
 3. When UI files (`internal/server/web/*`) or capture drivers changed, perform live browser verification:
-   - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on macOS, live CoreWLAN scanning on `en0` requires running outside restrictive Mach IPC sandboxes).
+   - Launch `./dist/wavemap --listen 127.0.0.1:8090 --mode auto` (on MacOS, live CoreWLAN scanning on `en0` requires running outside restrictive Mach IPC sandboxes; on Linux, `iw` scanning uses `CAP_NET_ADMIN` / `CAP_NET_RAW`).
    - Open `http://127.0.0.1:8090` at `1440x900` and verify zero console, page, or HTTP errors.
    - Verify `Side Z-Slice` is active by default, `YOU` is a dark red 3D Pyramid, Wi-Fi/Mesh nodes are 3D Cubes, and `Top 2D` switches to Triangle/Squares/Circles with matching bottom legend.
    - Toggle `AUTO: OFF` and verify the single primary Router stays mapped with `ROUTER LOCATION (FROM YOU)` (4 clean rows, zero overlap), `ROUTER:` map tag, and `[ROUTER]` sidebar card.

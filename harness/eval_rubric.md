@@ -7,6 +7,7 @@ Every agent change should satisfy all applicable gates below before committing.
 - [ ] Zero external Rust crates (`rust/Cargo.toml` `[dependencies]` empty) and zero external Go modules (`go.mod` has no `require`).
 - [ ] Zero Swift source files exist in the repository.
 - [ ] Any API, SSE, RF math, Mesh locking, or trail retention change is implemented identically in both Rust and Go.
+- [ ] Both MacOS and Linux capture drivers and RF engines support 2.4 GHz, 5 GHz, and 6 GHz across Wi-Fi 4 through Wi-Fi 7 (including band-aware distance calibration, 2.4/5/6 GHz tracking, and Linux Wi-Fi 7 MLO).
 - [ ] Zero em dashes (U+2014) in code, comments, UI copy, or documentation.
 
 ## 2. Automated Verification Gates (`./harness/run.sh all`)

@@ -66,12 +66,13 @@ impl SourceMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SignalSample {
     pub bssid: String,
     pub ssid: String,
     pub channel: i32,
     pub freq_mhz: i32,
+    pub wifi_gen: String,
     pub rssi: f64,
     pub noise: f64,
     pub link_quality: f64,
@@ -86,6 +87,9 @@ impl SignalSample {
         m.insert("ssid".into(), Json::Str(self.ssid.clone()));
         m.insert("channel".into(), Json::Num(self.channel as f64));
         m.insert("freq_mhz".into(), Json::Num(self.freq_mhz as f64));
+        if !self.wifi_gen.is_empty() {
+            m.insert("wifi_gen".into(), Json::Str(self.wifi_gen.clone()));
+        }
         m.insert("rssi".into(), Json::Num(self.rssi));
         m.insert("noise".into(), Json::Num(self.noise));
         m.insert("link_quality".into(), Json::Num(self.link_quality));
@@ -112,6 +116,7 @@ impl SignalSample {
             ssid: j.get_str("ssid").unwrap_or("").to_string(),
             channel: j.get_i64("channel").unwrap_or(0) as i32,
             freq_mhz: j.get_i64("freq_mhz").unwrap_or(0) as i32,
+            wifi_gen: j.get_str("wifi_gen").unwrap_or("").to_string(),
             rssi,
             noise: j.get_f64("noise").unwrap_or(-95.0),
             link_quality: j.get_f64("link_quality").unwrap_or(0.0),
@@ -474,6 +479,7 @@ pub struct TrackedSignal {
     pub ssid: String,
     pub channel: i32,
     pub freq_mhz: i32,
+    pub wifi_gen: String,
     pub raw_rssi: f64,
     pub filtered_rssi: f64,
     pub baseline_rssi: f64,
@@ -495,6 +501,9 @@ impl TrackedSignal {
         m.insert("ssid".into(), Json::Str(self.ssid.clone()));
         m.insert("channel".into(), Json::Num(self.channel as f64));
         m.insert("freq_mhz".into(), Json::Num(self.freq_mhz as f64));
+        if !self.wifi_gen.is_empty() {
+            m.insert("wifi_gen".into(), Json::Str(self.wifi_gen.clone()));
+        }
         m.insert("raw_rssi".into(), Json::Num(self.raw_rssi));
         m.insert("filtered_rssi".into(), Json::Num(self.filtered_rssi));
         m.insert("baseline_rssi".into(), Json::Num(self.baseline_rssi));
@@ -564,6 +573,7 @@ pub struct MeshNode {
     pub est_distance_m: f64,
     pub channel: i32,
     pub band: String,
+    pub wifi_gen: String,
     pub confidence: f64,
 }
 
@@ -584,6 +594,9 @@ impl MeshNode {
         m.insert("est_distance_m".into(), Json::Num(self.est_distance_m));
         m.insert("channel".into(), Json::Num(self.channel as f64));
         m.insert("band".into(), Json::Str(self.band.clone()));
+        if !self.wifi_gen.is_empty() {
+            m.insert("wifi_gen".into(), Json::Str(self.wifi_gen.clone()));
+        }
         m.insert("confidence".into(), Json::Num(self.confidence));
         Json::Obj(m)
     }

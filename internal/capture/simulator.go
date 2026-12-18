@@ -319,6 +319,7 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 
 	channels := []int{36, 44, 149, 6, 11, 1}
 	freqs := []int{5180, 5220, 5745, 2437, 2462, 2412}
+	gens := []string{"Wi-Fi 7", "Wi-Fi 6", "Wi-Fi 5", "Wi-Fi 6", "Wi-Fi 4", "Wi-Fi 4"}
 
 	samples := make([]model.SignalSample, 0, len(aps)*len(sensors))
 	for ai, ap := range aps {
@@ -335,6 +336,7 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 		}
 		ch := channels[ai%len(channels)]
 		freq := freqs[ai%len(freqs)]
+		gen := gens[ai%len(gens)]
 
 		for si, sensor := range sensors {
 			nodeID := sensor.NodeID
@@ -392,6 +394,7 @@ func (s *SimulatorSource) stepAndSynthesize(now time.Time, dt float64, fp model.
 				SSID:        ap.Label,
 				Channel:     ch,
 				FreqMHz:     freq,
+				WiFiGen:     gen,
 				RSSI:        math.Round(rssi*10) / 10,
 				Noise:       -95,
 				LinkQuality: rfmath.RSSIToQuality(rssi),
