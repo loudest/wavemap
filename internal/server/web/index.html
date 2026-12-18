@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveMap 3D - Wi-Fi Mesh Topography &amp; Volumetric Movement Scanner</title>
-  <link rel="stylesheet" href="/styles.css?v=3d8" />
+  <link rel="stylesheet" href="/styles.css?v=3d9" />
 </head>
 <body>
   <div class="app-shell">
@@ -86,7 +86,7 @@
                 <option value="macos_wifi">macOS CoreWLAN / AirPort Scanner</option>
                 <option value="linux_iw">Linux iw / nmcli Scanner</option>
                 <option value="linux_proc">Linux /proc/net/wireless</option>
-                <option value="udp_csi">UDP CSI / Multi-Node Ingest</option>
+                <option value="udp_csi" disabled hidden>UDP CSI / Multi-Node Ingest</option>
                 <option value="simulator">Live RF Simulator (3D Mesh Demo)</option>
               </select>
             </label>
@@ -97,9 +97,9 @@
                 <input id="source-iface" type="text" placeholder="en0 (auto)" list="iface-list" />
                 <datalist id="iface-list"></datalist>
               </label>
-              <label class="field">
+              <label id="udp-addr-field" class="field hidden">
                 <span>UDP Addr</span>
-                <input id="source-udp" type="text" value=":5500" />
+                <input id="source-udp" type="text" value=":5500" disabled />
               </label>
             </div>
 
@@ -360,7 +360,7 @@
           <canvas id="waveform-canvas" class="mini-canvas" height="122"></canvas>
         </section>
 
-        <section class="panel">
+        <section id="csi-panel" class="panel hidden">
           <div class="panel-header">
             <h2>CSI Subcarrier Spectrum</h2>
             <span id="csi-bins-tag" class="tag mono">RSSI only</span>
@@ -399,6 +399,6 @@
     </main>
   </div>
 
-  <script src="/app.js?v=3d8"></script>
+  <script src="/app.js?v=3d9"></script>
 </body>
 </html>

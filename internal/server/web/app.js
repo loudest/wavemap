@@ -2,6 +2,7 @@
   "use strict";
 
   const TRAIL_TTL_MS = 10 * 60 * 1000; // Keep target trails for 10 minutes until they disappear
+  const UDP_CSI_UI_ENABLED = false; // Toggle to true to re-enable UDP CSI controls & spectrum in UI
 
   const state = {
     floorplan: null,
@@ -57,6 +58,8 @@
     sourceIface: document.getElementById("source-iface"),
     ifaceList: document.getElementById("iface-list"),
     sourceUdp: document.getElementById("source-udp"),
+    udpAddrField: document.getElementById("udp-addr-field"),
+    csiPanel: document.getElementById("csi-panel"),
     sourceHealth: document.getElementById("source-health"),
     sliderThreshold: document.getElementById("slider-threshold"),
     valThreshold: document.getElementById("val-threshold"),
@@ -1332,6 +1335,7 @@
   }
 
   function renderCSISpectrum() {
+    if (!UDP_CSI_UI_ENABLED) return;
     const bins = state.telemetry?.csi_spectrum || [];
     const dpr = window.devicePixelRatio || 1;
     const rect = csiCanvas.getBoundingClientRect();
@@ -1961,11 +1965,18 @@
 
   document.getElementById("btn-apply-source").addEventListener("click", async () => {
     try {
-      await api("POST", "/api/source", {
+      if (!UDP_CSI_UI_ENABLED && el.sourceMode.value === "udp_csi") {
+        showToast("UDP CSI is disabled in the UI");
+        return;
+      }
+      const payload = {
         mode: el.sourceMode.value,
         interface: el.sourceIface.value.trim(),
-        udp_addr: el.sourceUdp.value.trim(),
-      });
+      };
+      if (UDP_CSI_UI_ENABLED && el.sourceUdp) {
+        payload.udp_addr = el.sourceUdp.value.trim();
+      }
+      await api("POST", "/api/source", payload);
       showToast(`Switched capture source to ${el.sourceMode.value}`);
     } catch (err) {
       showToast(err.message);
@@ -2121,14 +2132,32 @@
     };
   }
 
+  function applyUdpCsiUiState() {
+    const udpOpt = el.sourceMode?.querySelector('option[value="udp_csi"]');
+    if (udpOpt) {
+      udpOpt.disabled = !UDP_CSI_UI_ENABLED;
+      udpOpt.hidden = !UDP_CSI_UI_ENABLED;
+    }
+    if (el.udpAddrField) {
+      el.udpAddrField.classList.toggle("hidden", !UDP_CSI_UI_ENABLED);
+    }
+    if (el.sourceUdp) {
+      el.sourceUdp.disabled = !UDP_CSI_UI_ENABLED;
+    }
+    if (el.csiPanel) {
+      el.csiPanel.classList.toggle("hidden", !UDP_CSI_UI_ENABLED);
+    }
+  }
+
   async function init() {
+    applyUdpCsiUiState();
     try {
       const data = await api("GET", "/api/state");
       state.floorplan = data.floorplan;
       state.telemetry = data.telemetry;
       populateRecordings(data.recordings);
 
-      if (state.telemetry?.capture?.mode) {
+      if (state.telemetry?.capture?.mode && (UDP_CSI_UI_ENABLED || state.telemetry.capture.mode !== "udp_csi")) {
         el.sourceMode.value = state.telemetry.capture.mode;
       }
       if (state.floorplan?.calibration) {
