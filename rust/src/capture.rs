@@ -10,6 +10,8 @@ use std::time::Duration;
 
 const MAX_SAMPLES_PER_FRAME: usize = 256;
 const MAX_SCAN_SAMPLES: usize = 512;
+const MAX_MLO_LINKS: usize = 16;
+const MAX_PROC_IFACES: usize = 64;
 const MAX_CSI_SUBCARRIERS: usize = 512;
 const MAX_UDP_PACKET_BYTES: usize = 65_535;
 
@@ -66,7 +68,8 @@ pub fn is_valid_udp_addr(addr: &str) -> bool {
 }
 
 /// Checks that a candidate binary is an absolute path to a regular, executable file
-/// that is not group-writable or world-writable (prevents privileged PATH/binary hijacking).
+/// inside a non-group/world-writable directory and is not group- or world-writable itself
+/// (prevents privileged PATH/binary hijacking).
 pub fn is_trusted_executable_path(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
@@ -83,6 +86,14 @@ pub fn is_trusted_executable_path(path: &Path) -> bool {
         let mode = meta.permissions().mode();
         if (mode & 0o111) == 0 || (mode & 0o022) != 0 {
             return false;
+        }
+        if let Some(parent) = path.parent() {
+            let Ok(pmeta) = fs::metadata(parent) else {
+                return false;
+            };
+            if (pmeta.permissions().mode() & 0o022) != 0 {
+                return false;
+            }
         }
     }
     true
@@ -661,12 +672,16 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
             root_ssid = sanitize_untrusted_text(v, 64);
         } else if let Some(mac) = extract_link_bssid(trimmed) {
             if let Some(prev) = cur_mlo.take() {
-                mlo_links.push(prev);
+                if mlo_links.len() < MAX_MLO_LINKS {
+                    mlo_links.push(prev);
+                }
             }
-            cur_mlo = Some(LinkAccum {
-                bssid: mac,
-                ..Default::default()
-            });
+            if mlo_links.len() < MAX_MLO_LINKS {
+                cur_mlo = Some(LinkAccum {
+                    bssid: mac,
+                    ..Default::default()
+                });
+            }
         } else {
             let target = cur_mlo.as_mut().unwrap_or(&mut single);
             if let Some(v) = trimmed.strip_prefix("freq:") {
@@ -691,7 +706,9 @@ pub fn parse_iw_link_samples(raw: &str, source_node: &str) -> Result<Vec<SignalS
         }
     }
     if let Some(prev) = cur_mlo.take() {
-        mlo_links.push(prev);
+        if mlo_links.len() < MAX_MLO_LINKS {
+            mlo_links.push(prev);
+        }
     }
 
     let ssid = if root_ssid.is_empty() {
@@ -863,13 +880,16 @@ pub fn parse_proc_wireless(raw: &str, filter_iface: &str, source_node: &str) -> 
     };
     let mut samples = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
+        if samples.len() >= MAX_PROC_IFACES {
+            break;
+        }
         if idx < 2 {
             continue;
         }
         let Some((lhs, rhs)) = line.split_once(':') else {
             continue;
         };
-        let iface = lhs.trim();
+        let iface = sanitize_untrusted_text(lhs, 32);
         if iface.is_empty() {
             continue;
         }
@@ -2242,6 +2262,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wavemap-bin-sec-{}", now_ms()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         let good = dir.join("good-tool");
         fs::write(&good, "#!/bin/sh\nexit 0\n").unwrap();
@@ -2255,9 +2276,17 @@ mod tests {
         fs::write(&bad_noexec, "plain").unwrap();
         fs::set_permissions(&bad_noexec, fs::Permissions::from_mode(0o644)).unwrap();
 
+        let ww_dir = dir.join("writable-parent");
+        fs::create_dir_all(&ww_dir).unwrap();
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let bad_parent_bin = ww_dir.join("tool");
+        fs::write(&bad_parent_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bad_parent_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
         assert!(is_trusted_executable_path(&good));
         assert!(!is_trusted_executable_path(&bad_ww));
         assert!(!is_trusted_executable_path(&bad_noexec));
+        assert!(!is_trusted_executable_path(&bad_parent_bin));
         assert!(!is_trusted_executable_path(Path::new("relative/iw")));
 
         let good_str = good.to_string_lossy().to_string();

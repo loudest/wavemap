@@ -1080,6 +1080,10 @@ impl Mapper {
         inner.frame_timestamps_ms.push(now);
         let cutoff = now - 5000;
         inner.frame_timestamps_ms.retain(|&t| t >= cutoff);
+        if inner.frame_timestamps_ms.len() > 2048 {
+            let drop_n = inner.frame_timestamps_ms.len() - 2048;
+            inner.frame_timestamps_ms.drain(0..drop_n);
+        }
 
         if inner.calibrating && now >= inner.cal_end_ms {
             let cal_sums = std::mem::take(&mut inner.cal_sums);
@@ -1308,10 +1312,16 @@ impl Mapper {
                 }
             }
 
-            if calibrating {
+            if calibrating
+                && (inner.cal_sums.contains_key(&key)
+                    || inner.cal_sums.len() < MAX_TRACKED_SIGNALS)
+            {
                 *inner.cal_sums.entry(key.clone()).or_insert(0.0) += sm.rssi;
                 *inner.cal_counts.entry(key.clone()).or_insert(0) += 1;
-                if !sm.csi.is_empty() {
+                if !sm.csi.is_empty()
+                    && (inner.cal_csi_sums.contains_key(&key)
+                        || inner.cal_csi_sums.len() < MAX_TRACKED_SIGNALS)
+                {
                     let entry = inner
                         .cal_csi_sums
                         .entry(key.clone())

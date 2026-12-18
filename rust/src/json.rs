@@ -312,6 +312,9 @@ impl<'a> Parser<'a> {
                             .bytes
                             .get(self.pos..self.pos + 4)
                             .ok_or_else(|| "short unicode escape".to_string())?;
+                        if !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+                            return Err("invalid unicode escape".to_string());
+                        }
                         let hex_str = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
                         let code = u32::from_str_radix(hex_str, 16)
                             .map_err(|_| "invalid unicode escape".to_string())?;
@@ -322,12 +325,15 @@ impl<'a> Parser<'a> {
                     }
                     _ => return Err(format!("invalid escape '\\{}'", esc as char)),
                 }
+            } else if b < 0x20 {
+                return Err(format!("unescaped control byte 0x{b:02x} in string"));
             } else {
-                // Consume valid UTF-8 chunk up to next quote or backslash.
+                // Consume valid UTF-8 chunk up to next quote, backslash, or raw control byte.
                 let start = self.pos;
                 while self.pos < self.bytes.len()
                     && self.bytes[self.pos] != b'"'
                     && self.bytes[self.pos] != b'\\'
+                    && self.bytes[self.pos] >= 0x20
                 {
                     self.pos += 1;
                 }
@@ -458,5 +464,11 @@ mod tests {
         let huge_arr = format!("[{}]", vec!["0"; MAX_JSON_VALUES + 10].join(","));
         let err = parse(&huge_arr).expect_err("excessive JSON value count must be rejected");
         assert!(err.contains("value count"), "unexpected error: {err}");
+
+        // RFC 8259: raw ASCII control characters (< 0x20) inside strings and signed \u+XXX must fail.
+        assert!(parse("\"hello\nworld\"").is_err(), "unescaped newline must be rejected");
+        assert!(parse("\"hello\x00world\"").is_err(), "unescaped NUL must be rejected");
+        assert!(parse("\"\\u+041\"").is_err(), "signed unicode escape must be rejected");
+        assert_eq!(parse("\"\\u0041\"").unwrap(), Json::Str("A".into()));
     }
 }

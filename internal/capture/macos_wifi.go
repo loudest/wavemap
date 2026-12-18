@@ -175,7 +175,9 @@ func listMacOSHardwarePorts() []MacHardwarePort {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	out, err := exec.Command("/usr/sbin/networksetup", "-listallhardwareports").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/networksetup", "-listallhardwareports").CombinedOutput()
 	if err != nil {
 		return nil
 	}
@@ -225,7 +227,9 @@ func ListMacOSPreferredSSIDs(iface string) []string {
 	} else if !IsValidInterfaceName(iface) {
 		return nil
 	}
-	out, err := exec.Command("/usr/sbin/networksetup", "-listpreferredwirelessnetworks", iface).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/networksetup", "-listpreferredwirelessnetworks", iface).Output()
 	if err != nil {
 		return nil
 	}
@@ -626,6 +630,9 @@ func parseSystemProfilerJSONWithMatcher(raw []byte, filterIface string, sourceNo
 
 			var others []RawMacAP
 			for _, n := range iface.Others {
+				if len(others) >= 512 {
+					break
+				}
 				rssi, noise, ok := parseSignalNoise(n.SignalNoise)
 				if !ok {
 					continue

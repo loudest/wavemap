@@ -1178,11 +1178,14 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 	m.lastFrameAt = now
 	m.framesReceived++
 
-	// Maintain 5-second rolling frame rate timestamps.
+	// Maintain 5-second rolling frame rate timestamps (bounded to 2048 samples).
 	m.frameTimestamps = append(m.frameTimestamps, now)
 	cutoff := now.Add(-5 * time.Second)
 	for len(m.frameTimestamps) > 0 && m.frameTimestamps[0].Before(cutoff) {
 		m.frameTimestamps = m.frameTimestamps[1:]
+	}
+	if len(m.frameTimestamps) > 2048 {
+		m.frameTimestamps = m.frameTimestamps[len(m.frameTimestamps)-2048:]
 	}
 
 	// Check calibration completion.
@@ -1204,6 +1207,10 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 			}
 		}
 		m.calibrating = false
+		m.calSums = make(map[string]float64)
+		m.calCounts = make(map[string]int)
+		m.calCSISums = make(map[string][]float64)
+		m.calCSICounts = make(map[string]int)
 		m.lockedMesh = make(map[string]*lockedMeshPlacement)
 		m.nextMeshSlot = 0
 		m.pushEventLocked("info", "System", "Calm room baseline calibrated (Mesh anchors re-locked)", 0)
@@ -1327,13 +1334,15 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 			st.csiEnergy = 0.55*st.csiEnergy + 0.45*csiEnergy
 
 			if m.calibrating {
-				if len(m.calCSISums[key]) != len(sm.CSI) {
-					m.calCSISums[key] = make([]float64, len(sm.CSI))
+				if _, exists := m.calCSISums[key]; exists || len(m.calCSISums) < maxTrackedSignals {
+					if len(m.calCSISums[key]) != len(sm.CSI) {
+						m.calCSISums[key] = make([]float64, len(sm.CSI))
+					}
+					for i, amp := range sm.CSI {
+						m.calCSISums[key][i] += amp
+					}
+					m.calCSICounts[key]++
 				}
-				for i, amp := range sm.CSI {
-					m.calCSISums[key][i] += amp
-				}
-				m.calCSICounts[key]++
 			} else if st.motionScore < 0.16 {
 				for i, amp := range sm.CSI {
 					st.baselineCSI[i] = (1.0-alpha)*st.baselineCSI[i] + alpha*amp
@@ -1348,10 +1357,12 @@ func (m *Mapper) ProcessFrame(frame model.SignalFrame) {
 			st.csiEnergy *= 0.85
 		}
 
-		// Accumulate calibration samples if calibrating.
+		// Accumulate calibration samples if calibrating (bounded to maxTrackedSignals).
 		if m.calibrating {
-			m.calSums[key] += sm.RSSI
-			m.calCounts[key]++
+			if _, exists := m.calSums[key]; exists || len(m.calSums) < maxTrackedSignals {
+				m.calSums[key] += sm.RSSI
+				m.calCounts[key]++
+			}
 		}
 
 		st.deltaDB = math.Abs(st.filteredRSSI - st.baselineRSSI)

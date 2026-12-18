@@ -47,5 +47,5 @@ Run deterministic backend, API/SSE/security, and live browser UI verification be
 ## Validation
 
 - `./harness/run.sh all` exits `0` with all stages marked `PASS`.
-- Live security smoke probes verify CSP, nosniff, X-Frame-Options, Referrer-Policy, CORP, COOP, strict default `/llm-worker.js` CSP, DNS rebinding `403` on `/api/state` and `/api/stream`, cross-site read/CSRF `403` (including `/api/walls/config` and `/api/walls/context`), SSRF `400` on non-loopback/path-injected LLM endpoints, invalid `browser_model` `400`, malformed LLM JSON `400`, interface traversal `400`, trail bounds `400`, deep JSON `400`, and `1 MiB` body cap `413`.
+- Live security smoke probes verify CSP, nosniff, X-Frame-Options, Referrer-Policy, CORP, COOP, Permissions-Policy (including on `/llm-worker.js`), strict default `/llm-worker.js` CSP, DNS rebinding `403` on `/api/state` and `/api/stream`, cross-site read/CSRF `403` (including `/api/walls/config` and `/api/walls/context`), SSRF `400` on non-loopback/path-injected LLM endpoints, invalid `browser_model` `400`, malformed JSON & trailing JSON smuggling `400`, duplicate `Transfer-Encoding` `400`, interface traversal `400`, trail bounds `400`, deep JSON `400`, and `1 MiB` body cap `413`.
 - Live browser session reports `0` console errors, `0` page errors, and `0` HTTP 4xx/5xx responses.

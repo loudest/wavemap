@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,7 @@ const (
 	maxFloorplanBytes     = 2 * 1024 * 1024
 	maxRecordingBytes     = 50 * 1024 * 1024
 	maxReplayFrames       = 20000
+	maxListRecordings     = 256
 	maxRecordingPrefixLen = 48
 )
 
@@ -80,21 +82,26 @@ func (s *Store) floorplanPath() string {
 // LoadFloorplan loads the saved floorplan or returns the default single-room 3D preset.
 func (s *Store) LoadFloorplan() (model.Floorplan, error) {
 	path := s.floorplanPath()
-	info, err := os.Lstat(path)
+	f, err := openRegularFileNoFollow(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fp := PresetFloorplan("room")
 			_ = s.SaveFloorplan(fp)
 			return fp, nil
 		}
-		return model.Floorplan{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxFloorplanBytes {
 		return model.Floorplan{}, fmt.Errorf("invalid floorplan file")
 	}
-	raw, err := os.ReadFile(path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxFloorplanBytes {
+		return model.Floorplan{}, fmt.Errorf("invalid floorplan file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxFloorplanBytes+1))
 	if err != nil {
 		return model.Floorplan{}, err
+	}
+	if int64(len(raw)) > maxFloorplanBytes {
+		return model.Floorplan{}, fmt.Errorf("invalid floorplan file")
 	}
 	var fp model.Floorplan
 	if err := json.Unmarshal(raw, &fp); err != nil {
@@ -243,11 +250,14 @@ func (s *Store) ListRecordings() ([]RecordingInfo, error) {
 	}
 	var out []RecordingInfo
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+		if len(out) >= maxListRecordings {
+			break
+		}
+		if e.IsDir() || !isSafeRecordingFilename(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxRecordingBytes {
 			continue
 		}
 		out = append(out, RecordingInfo{
@@ -266,21 +276,18 @@ func (s *Store) LoadRecording(name string) ([]model.SignalFrame, error) {
 		return nil, fmt.Errorf("invalid recording name")
 	}
 	fullPath := filepath.Join(s.recordDir, name)
-	info, err := os.Lstat(fullPath)
-	if err != nil {
-		return nil, fmt.Errorf("recording not found")
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxRecordingBytes {
-		return nil, fmt.Errorf("invalid recording file")
-	}
-	f, err := os.Open(fullPath)
+	f, err := openRegularFileNoFollow(fullPath)
 	if err != nil {
 		return nil, fmt.Errorf("recording not found")
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxRecordingBytes {
+		return nil, fmt.Errorf("invalid recording file")
+	}
 
 	var frames []model.SignalFrame
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(io.LimitReader(f, maxRecordingBytes))
 	scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
 	for scanner.Scan() {
 		if len(frames) >= maxReplayFrames {
@@ -306,6 +313,7 @@ func PresetFloorplan(name string) model.Floorplan {
 		BaselineAlpha:     0.008,
 		GridResolutionM:   0.4,
 		TrailRetentionMin: 10,
+		WallInference:     model.DefaultWallInferenceConfig(),
 	}
 
 	switch name {

@@ -327,7 +327,30 @@ func TestServerSecurityHardening(t *testing.T) {
 		t.Fatalf("expected 400 for unsupported browser_model, got %d", rr.Code)
 	}
 
-	// Malformed JSON and oversized (>1 MiB) bodies on /api/walls/llm/test and /api/walls/llm/refine rejected with 400 / 413.
+	// Malformed JSON, trailing JSON smuggling, and oversized (>1 MiB) bodies rejected with 400 / 413.
+	if IsLoopbackListenAddr("192.168.1.50:8080") || !IsLoopbackListenAddr("127.0.0.1:8080") || !IsLoopbackListenAddr("[::1]:8080") {
+		t.Fatalf("IsLoopbackListenAddr classification error")
+	}
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/source", strings.NewReader(`{"mode":"simulator"}{"evil":1}`))
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing JSON object smuggling, got %d", rr.Code)
+	}
+	for _, optPath := range []string{"/api/calibration/baseline", "/api/recordings/start"} {
+		req = httptest.NewRequest("POST", "http://127.0.0.1:8080"+optPath, strings.NewReader(`{bad json`))
+		rr = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed JSON on %s, got %d", optPath, rr.Code)
+		}
+	}
+	req = httptest.NewRequest("POST", "http://127.0.0.1:8080/api/calibration/baseline", nil)
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 for empty body on /api/calibration/baseline, got %d", rr.Code)
+	}
 	for _, path := range []string{"/api/walls/llm/test", "/api/walls/llm/refine"} {
 		req = httptest.NewRequest("POST", "http://127.0.0.1:8080"+path, strings.NewReader(`{bad json`))
 		rr = httptest.NewRecorder()

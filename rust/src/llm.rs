@@ -1,11 +1,12 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::json::{self, Json};
 use crate::model::ProposedWall;
 
 const MAX_LLM_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_LLM_CHUNKS: usize = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const INFER_READ_TIMEOUT: Duration = Duration::from_secs(45);
@@ -267,7 +268,11 @@ fn loopback_http_request(
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let max_wire = MAX_LLM_RESPONSE_BYTES + 16 * 1024;
+    let deadline = Instant::now() + read_timeout;
     loop {
+        if Instant::now() > deadline {
+            return Err("local LLM server timed out".into());
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -312,14 +317,23 @@ fn loopback_http_request(
     }
 
     let mut is_chunked = false;
+    let mut has_content_length = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                if is_chunked || !val.eq_ignore_ascii_case("chunked") {
+                    return Err("unsupported Transfer-Encoding from local LLM server".into());
+                }
                 is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                has_content_length = true;
             }
         }
+    }
+    if is_chunked && has_content_length {
+        return Err("ambiguous response framing from local LLM server".into());
     }
 
     let body_bytes = &raw[hdr_end + 4..];
@@ -342,6 +356,7 @@ fn find_crlf_crlf(data: &[u8]) -> Option<usize> {
 fn decode_chunked_body(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut chunk_count = 0usize;
     while pos < input.len() {
         let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
             break;
@@ -359,6 +374,10 @@ fn decode_chunked_body(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String
         pos += rel_end + 2;
         if sz == 0 {
             break;
+        }
+        chunk_count += 1;
+        if chunk_count > MAX_LLM_CHUNKS {
+            return Err("chunked response from local LLM server exceeded chunk limit".into());
         }
         if out.len().saturating_add(sz) > max_bytes {
             return Err("chunked response from local LLM server exceeded cap".into());

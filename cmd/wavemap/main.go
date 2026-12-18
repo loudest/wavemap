@@ -36,6 +36,15 @@ func main() {
 	flag.Parse()
 
 	mode := resolveMode(*modeStr)
+	broadcastHz := *hz
+	if broadcastHz < 1 {
+		broadcastHz = 1
+	} else if broadcastHz > 60 {
+		broadcastHz = 60
+	}
+	if !capture.IsValidUDPAddr(*udpAddr) {
+		log.Fatalf("invalid --udp-addr %q: expected host:port or :port", *udpAddr)
+	}
 	if trimmed := strings.TrimSpace(*iface); trimmed != "" && !strings.EqualFold(trimmed, "auto") {
 		if _, err := capture.ValidateSourceWiFiInterface(mode, trimmed); err != nil {
 			log.Printf("WARNING: %v", err)
@@ -48,7 +57,7 @@ func main() {
 		InitialMode: mode,
 		Interface:   *iface,
 		UDPAddr:     *udpAddr,
-		BroadcastHz: *hz,
+		BroadcastHz: broadcastHz,
 	})
 	if err != nil {
 		log.Fatalf("failed to initialize WaveMap server: %v", err)
@@ -67,8 +76,11 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 	}
 
-	if strings.HasPrefix(*listenAddr, ":") || strings.HasPrefix(*listenAddr, "0.0.0.0:") || strings.HasPrefix(*listenAddr, "[::]:") {
+	if !server.IsLoopbackListenAddr(*listenAddr) {
 		log.Printf("SECURITY WARNING: binding unauthenticated HTTP API to %s; prefer 127.0.0.1:8080 or protect with a firewall/reverse proxy.", *listenAddr)
+	}
+	if mode == model.SourceUDPCSI && !server.IsLoopbackListenAddr(*udpAddr) {
+		log.Printf("SECURITY WARNING: binding unauthenticated UDP CSI ingest to non-loopback address %s; restrict with a firewall or bind to 127.0.0.1:5500.", *udpAddr)
 	}
 
 	go func() {

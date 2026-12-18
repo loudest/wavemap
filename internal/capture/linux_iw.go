@@ -25,7 +25,7 @@ var (
 )
 
 // IsTrustedExecutablePath verifies that path is an absolute path to a regular,
-// executable file that is not group- or world-writable.
+// executable file inside a non-group/world-writable directory and is not group- or world-writable itself.
 func IsTrustedExecutablePath(path string) bool {
 	if !filepath.IsAbs(path) {
 		return false
@@ -36,6 +36,10 @@ func IsTrustedExecutablePath(path string) bool {
 	}
 	perm := info.Mode().Perm()
 	if (perm&0o111) == 0 || (perm&0o022) != 0 {
+		return false
+	}
+	parent := filepath.Dir(path)
+	if pinfo, err := os.Stat(parent); err != nil || (pinfo.Mode().Perm()&0o022) != 0 {
 		return false
 	}
 	return true
@@ -735,10 +739,14 @@ func ParseIWLinkSamples(raw string, sourceNode string) ([]model.SignalSample, er
 		} else if m := iwSSIDRe.FindStringSubmatch(line); m != nil {
 			rootSSID = SanitizeUntrustedText(m[1], 64)
 		} else if m := iwLinkMLORe.FindStringSubmatch(line); m != nil {
-			if curMLO != nil {
+			if curMLO != nil && len(mloLinks) < 16 {
 				mloLinks = append(mloLinks, *curMLO)
 			}
-			curMLO = &linkAccum{bssid: strings.ToLower(m[1])}
+			if len(mloLinks) < 16 {
+				curMLO = &linkAccum{bssid: strings.ToLower(m[1])}
+			} else {
+				curMLO = nil
+			}
 		} else {
 			target := &single
 			if curMLO != nil {

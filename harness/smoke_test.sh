@@ -245,6 +245,20 @@ try:
     expect_status("POST", "/api/source", b'{"trail_retention_min":0}', {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", ("[" * 120 + "]" * 120).encode("utf-8"), {"Content-Type": "application/json"}, 400)
     expect_status("POST", "/api/ingest", b'{"a":"' + (b"x" * (1024 * 1024 + 1024)) + b'"}', {"Content-Type": "application/json"}, 413)
+    expect_status("POST", "/api/source", b'{"mode":"simulator"}{"evil":1}', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/calibration/baseline", b'{bad json', {"Content-Type": "application/json"}, 400)
+    expect_status("POST", "/api/recordings/start", b'{bad json', {"Content-Type": "application/json"}, 400)
+
+    # Raw socket check: duplicate Transfer-Encoding must be rejected (400 in Rust, 501 in Go net/http).
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw_sock:
+        raw_sock.sendall(
+            f"POST /api/source HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".encode("ascii")
+        )
+        raw_head = raw_sock.recv(1024).decode("ascii", errors="replace")
+        status_line = raw_head.splitlines()[0] if raw_head else ""
+        assert (" 400 " in status_line or " 501 " in status_line), (
+            f"expected HTTP 400 or 501 on duplicate Transfer-Encoding, got {raw_head!r}"
+        )
 
     # 7b. Wall inference mode default, scoped worker CSP, SSRF guard, model allowlist, and guardrails
     wcfg = req_json("GET", "/api/walls/config")
@@ -263,6 +277,7 @@ try:
         whdrs2 = {k.lower(): v for k, v in wresp2.headers.items()}
         assert "huggingface.co" in whdrs2.get("content-security-policy", ""), f"browser_llm missing scoped worker CSP: {whdrs2}"
         assert whdrs2.get("x-frame-options", "").upper() == "DENY", f"worker missing X-Frame-Options DENY: {whdrs2}"
+        assert "camera=()" in whdrs2.get("permissions-policy", ""), f"worker missing Permissions-Policy: {whdrs2}"
     with urllib.request.urlopen(base_url + "/", timeout=5.0) as main_resp:
         mh = {k.lower(): v for k, v in main_resp.headers.items()}
         assert "huggingface" not in mh.get("content-security-policy", ""), f"main page CSP must stay strict: {mh}"

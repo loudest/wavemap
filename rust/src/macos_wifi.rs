@@ -463,7 +463,7 @@ pub fn parse_system_profiler_json(
             {
                 let mut parsed_others: Vec<(i32, String, String, String, String, String, String, f64, f64)> =
                     Vec::new();
-                for net in others {
+                for net in others.iter().take(512) {
                     let Some((rssi, noise)) =
                         parse_signal_noise(net.get_str("spairport_signal_noise").unwrap_or(""))
                     else {

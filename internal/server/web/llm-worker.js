@@ -7,9 +7,13 @@ const ALLOWED_MODELS = new Set([
   "Qwen2.5-1.5B-Instruct-q4f16_1-MLC",
 ]);
 
+const MAX_PROMPT_CHARS = 32 * 1024;
+const MAX_OUTPUT_CHARS = 128 * 1024;
+
 let webllmMod = null;
 let engine = null;
 let loadedKey = "";
+let refining = false;
 
 function stripThinkBlocks(text) {
   let out = String(text || "");
@@ -40,7 +44,8 @@ function extractCodeFence(text) {
 }
 
 function parseWallsFromLLMText(raw) {
-  const cleaned = stripThinkBlocks(raw);
+  const bounded = String(raw || "").slice(0, MAX_OUTPUT_CHARS);
+  const cleaned = stripThinkBlocks(bounded);
   const candidate = extractCodeFence(cleaned) || cleaned.trim();
   const tries = [candidate];
   const objA = candidate.indexOf("{");
@@ -192,9 +197,19 @@ self.addEventListener("message", async (ev) => {
   }
 
   if (msg.type === "refine") {
+    if (refining) {
+      self.postMessage({
+        type: "error",
+        error: "Browser LLM refinement already in progress.",
+      });
+      return;
+    }
+    refining = true;
     const t0 = performance.now();
     try {
       const modelId = String(msg.modelId || "Qwen2.5-3B-Instruct-q4f16_1-MLC");
+      const systemPrompt = String(msg.systemPrompt || "").slice(0, MAX_PROMPT_CHARS);
+      const userPrompt = String(msg.userPrompt || "").slice(0, MAX_PROMPT_CHARS);
       const eng = await ensureEngine(modelId);
 
       self.postMessage({
@@ -205,8 +220,8 @@ self.addEventListener("message", async (ev) => {
 
       const reply = await eng.chat.completions.create({
         messages: [
-          { role: "system", content: String(msg.systemPrompt || "") },
-          { role: "user", content: String(msg.userPrompt || "") },
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
         ],
         temperature: 0.1,
         max_tokens: 768,
@@ -226,6 +241,8 @@ self.addEventListener("message", async (ev) => {
         type: "error",
         error: err && err.message ? err.message : String(err),
       });
+    } finally {
+      refining = false;
     }
   }
 });

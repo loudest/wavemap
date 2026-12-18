@@ -5,6 +5,11 @@ set -euo pipefail
 # Automatically detects Rust and prefers building/installing the Rust backend over Go.
 # Usage: sudo ./scripts/install-ubuntu.sh [optional-path-to-wavemap-binary]
 
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+  echo "This installer must be run as root (e.g. sudo ./scripts/install-ubuntu.sh)." >&2
+  exit 1
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCH="$(uname -m)"
 LINUX_ARCH="amd64"
@@ -42,8 +47,8 @@ if [[ -z "$BIN_PATH" ]]; then
   fi
 fi
 
-if [[ ! -f "$BIN_PATH" ]]; then
-  echo "Binary not found at $BIN_PATH" >&2
+if [[ -L "$BIN_PATH" || ! -f "$BIN_PATH" ]]; then
+  echo "Binary must be a regular non-symlink file: $BIN_PATH" >&2
   exit 1
 fi
 
@@ -51,25 +56,26 @@ echo "Installing wireless utility packages (iw, libcap2-bin)..."
 apt-get update -qq
 apt-get install -y -qq iw libcap2-bin
 
-echo "Installing WaveMap binary ($BIN_PATH) to /usr/local/bin/wavemap..."
-install -m 0755 "$BIN_PATH" /usr/local/bin/wavemap
-
-echo "Granting CAP_NET_ADMIN and CAP_NET_RAW so iw scans work without root..."
-setcap cap_net_admin,cap_net_raw+eip /usr/local/bin/wavemap
-
 if ! id -u wavemap >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin wavemap
 fi
-mkdir -p /var/lib/wavemap
-chown -R wavemap:wavemap /var/lib/wavemap
+
+echo "Installing WaveMap binary ($BIN_PATH) to /usr/local/bin/wavemap (root:wavemap 0750)..."
+install -o root -g wavemap -m 0750 "$BIN_PATH" /usr/local/bin/wavemap
+
+echo "Granting CAP_NET_ADMIN and CAP_NET_RAW (restricted to root and wavemap group)..."
+setcap cap_net_admin,cap_net_raw+eip /usr/local/bin/wavemap
+
+install -d -m 0700 -o wavemap -g wavemap /var/lib/wavemap
+chown -hR wavemap:wavemap /var/lib/wavemap
 chmod 0700 /var/lib/wavemap
 
 if [[ -f "$ROOT_DIR/deploy/wavemap.service" ]]; then
   echo "Installing systemd unit..."
-  install -m 0644 "$ROOT_DIR/deploy/wavemap.service" /etc/systemd/system/wavemap.service
+  install -o root -g root -m 0644 "$ROOT_DIR/deploy/wavemap.service" /etc/systemd/system/wavemap.service
   systemctl daemon-reload
   systemctl enable --now wavemap.service
   echo "WaveMap service started on http://127.0.0.1:8080 (for remote access, tunnel via: ssh -L 8080:127.0.0.1:8080 user@host)"
 else
-  echo "Installed /usr/local/bin/wavemap. Run with: wavemap --listen 127.0.0.1:8080"
+  echo "Installed /usr/local/bin/wavemap. Run with: sudo -u wavemap /usr/local/bin/wavemap --listen 127.0.0.1:8080"
 fi

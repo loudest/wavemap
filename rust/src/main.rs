@@ -13,7 +13,9 @@ use std::net::{TcpListener, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::capture::{detect_wireless_interfaces, validate_source_wifi_interface};
+use crate::capture::{
+    detect_wireless_interfaces, is_valid_udp_addr, validate_source_wifi_interface,
+};
 use crate::json::Json;
 use crate::model::SourceMode;
 use crate::rfmath::round2;
@@ -82,6 +84,11 @@ fn main() {
     }
 
     let mode = resolve_mode(&mode_str);
+    hz = hz.clamp(1, 60);
+    if !is_valid_udp_addr(&udp_addr) {
+        eprintln!("invalid --udp-addr '{udp_addr}': expected host:port or :port");
+        std::process::exit(1);
+    }
     if !iface.trim().is_empty() && !iface.trim().eq_ignore_ascii_case("auto") {
         if let Err(msg) = validate_source_wifi_interface(mode, &iface) {
             eprintln!("WARNING: {msg}");
@@ -92,9 +99,15 @@ fn main() {
     } else {
         listen_addr.clone()
     };
-    if bind_addr.starts_with("0.0.0.0:") || bind_addr.starts_with("[::]:") {
+    let loopback_only = is_loopback_listen_addr(&bind_addr);
+    if !loopback_only {
         eprintln!(
             "SECURITY WARNING: binding unauthenticated HTTP API to {bind_addr}; prefer 127.0.0.1:8080 or protect with a firewall/reverse proxy."
+        );
+    }
+    if mode == SourceMode::UdpCsi && !is_loopback_listen_addr(&udp_addr) {
+        eprintln!(
+            "SECURITY WARNING: binding unauthenticated UDP CSI ingest to non-loopback address {udp_addr}; restrict with a firewall or bind to 127.0.0.1:5500."
         );
     }
     let display_url = if listen_addr.starts_with(':') {
@@ -103,7 +116,6 @@ fn main() {
         format!("http://{listen_addr}")
     };
 
-    let loopback_only = is_loopback_listen_addr(&bind_addr);
     let srv = match AppServer::new(ServerConfig {
         data_dir,
         initial_mode: mode,
@@ -195,7 +207,7 @@ fn run_udp_emitter(args: &[String]) {
             "--duration" | "-duration" => {
                 if let Some(v) = args.get(i + 1) {
                     let clean = v.trim_end_matches('s');
-                    duration_secs = clean.parse::<u64>().unwrap_or(20);
+                    duration_secs = clean.parse::<u64>().unwrap_or(20).clamp(1, 3600);
                     i += 1;
                 }
             }

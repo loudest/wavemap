@@ -81,6 +81,8 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.BroadcastHz <= 0 {
 		cfg.BroadcastHz = 8
+	} else if cfg.BroadcastHz > 60 {
+		cfg.BroadcastHz = 60
 	}
 	if cfg.InitialMode == "" {
 		cfg.InitialMode = model.SourceSimulator
@@ -100,7 +102,7 @@ func New(cfg Config) (*Server, error) {
 
 	s := &Server{
 		cfg:          cfg,
-		loopbackOnly: isLoopbackListenAddr(cfg.ListenAddr),
+		loopbackOnly: IsLoopbackListenAddr(cfg.ListenAddr),
 		store:        st,
 		mapper:       mapper,
 		sim:          sim,
@@ -144,7 +146,8 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
-func isLoopbackListenAddr(addr string) bool {
+// IsLoopbackListenAddr reports whether addr targets only loopback interfaces.
+func IsLoopbackListenAddr(addr string) bool {
 	a := strings.TrimSpace(addr)
 	if a == "" || strings.HasPrefix(a, ":") {
 		return false
@@ -258,7 +261,8 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
@@ -267,7 +271,21 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		}
 		return false
 	}
-	return true
+	var extra any
+	if err := dec.Decode(&extra); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		}
+		return false
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	return false
 }
 
 func isValidSourceMode(m model.SourceMode) bool {
@@ -739,12 +757,8 @@ func (s *Server) handleCalibrateBaseline(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		DurationSec float64 `json:"duration_sec"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
-			return
-		}
+	if !decodeOptionalJSONBody(w, r, &req) {
+		return
 	}
 	if math.IsNaN(req.DurationSec) || math.IsInf(req.DurationSec, 0) || req.DurationSec <= 0 || req.DurationSec > 15 {
 		req.DurationSec = 3.0
@@ -803,12 +817,8 @@ func (s *Server) handleStartRecording(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Label string `json:"label"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
-			return
-		}
+	if !decodeOptionalJSONBody(w, r, &req) {
+		return
 	}
 	name, err := s.store.StartRecording(req.Label)
 	if err != nil {
@@ -978,16 +988,34 @@ func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) boo
 	if r.Body == nil {
 		return true
 	}
-	err := json.NewDecoder(r.Body).Decode(dst)
-	if err == nil || errors.Is(err, io.EOF) {
+	dec := json.NewDecoder(r.Body)
+	err := dec.Decode(dst)
+	if errors.Is(err, io.EOF) {
 		return true
 	}
-	var maxErr *http.MaxBytesError
-	if errors.As(err, &maxErr) {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
-	} else {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		}
+		return false
 	}
+	var extra any
+	if err := dec.Decode(&extra); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		}
+		return false
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 	return false
 }
 

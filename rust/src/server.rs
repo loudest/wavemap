@@ -28,6 +28,8 @@ const MAX_HEADER_LINE_BYTES: usize = 8192;
 const MAX_HEADERS: usize = 64;
 const MAX_QUERY_PARAMS: usize = 64;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CHUNKS: usize = 4096;
+const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_CONNS: usize = 128;
 const MAX_SSE_SUBSCRIBERS: usize = 32;
 
@@ -46,7 +48,8 @@ X-Content-Type-Options: nosniff\r\n\
 X-Frame-Options: DENY\r\n\
 Referrer-Policy: no-referrer\r\n\
 Cross-Origin-Resource-Policy: same-origin\r\n\
-Cross-Origin-Opener-Policy: same-origin\r\n";
+Cross-Origin-Opener-Policy: same-origin\r\n\
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -179,8 +182,8 @@ impl AppServer {
 
         // Background SSE broadcaster thread.
         let bcast_srv = srv.clone();
-        let hz = srv.cfg.broadcast_hz.max(1);
-        let interval = Duration::from_millis((1000 / hz).max(40));
+        let hz = srv.cfg.broadcast_hz.clamp(1, 60);
+        let interval = Duration::from_millis((1000 / hz).max(16));
         thread::spawn(move || {
             while !bcast_srv.shutdown.load(Ordering::Relaxed) {
                 thread::sleep(interval);
@@ -399,6 +402,7 @@ impl AppServer {
                 let (code, ct, body) = match err {
                     HttpReadError::PayloadTooLarge => json_err(413, "request body too large"),
                     HttpReadError::HeaderTooLarge => json_err(431, "request headers too large"),
+                    HttpReadError::RequestTimeout => json_err(408, "request timeout"),
                     HttpReadError::BadRequest | HttpReadError::Closed => {
                         json_err(400, "malformed HTTP request")
                     }
@@ -681,10 +685,17 @@ impl AppServer {
             }
 
             ("POST", "/api/calibration/baseline") => {
-                let dur_sec = json::parse(&req.body)
-                    .ok()
+                let parsed = if req.body.trim().is_empty() {
+                    None
+                } else {
+                    match json::parse(&req.body) {
+                        Ok(j) => Some(j),
+                        Err(_) => return json_err(400, "invalid JSON"),
+                    }
+                };
+                let dur_sec = parsed
                     .and_then(|j| j.get_f64("duration_sec"))
-                    .filter(|&d| d > 0.0 && d <= 15.0)
+                    .filter(|&d| d.is_finite() && d > 0.0 && d <= 15.0)
                     .unwrap_or(3.0);
                 self.mapper.start_calibration((dur_sec * 1000.0) as i64);
                 let mut m = Json::obj();
@@ -760,8 +771,15 @@ impl AppServer {
             }
 
             ("POST", "/api/recordings/start") => {
-                let label = json::parse(&req.body)
-                    .ok()
+                let parsed = if req.body.trim().is_empty() {
+                    None
+                } else {
+                    match json::parse(&req.body) {
+                        Ok(j) => Some(j),
+                        Err(_) => return json_err(400, "invalid JSON"),
+                    }
+                };
+                let label = parsed
                     .and_then(|j| j.get_str("label").map(str::to_string))
                     .unwrap_or_default();
                 match self.store.start_recording(&label) {
@@ -1044,6 +1062,7 @@ enum HttpReadError {
     BadRequest,
     PayloadTooLarge,
     HeaderTooLarge,
+    RequestTimeout,
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1188,10 +1207,14 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Optio
 }
 
 fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
+    let deadline = Instant::now() + REQUEST_READ_DEADLINE;
     let mut reader = BufReader::new(stream);
     let Some(req_line) = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? else {
         return Err(HttpReadError::Closed);
     };
+    if Instant::now() > deadline {
+        return Err(HttpReadError::RequestTimeout);
+    }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() != 3 {
         return Err(HttpReadError::BadRequest);
@@ -1215,6 +1238,9 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
     let mut is_chunked = false;
     let mut header_count = 0;
     loop {
+        if Instant::now() > deadline {
+            return Err(HttpReadError::RequestTimeout);
+        }
         let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? else {
             break;
         };
@@ -1245,11 +1271,10 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
             }
             content_length = Some(parsed);
         } else if key == "transfer-encoding" {
-            if val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            } else {
+            if is_chunked || !val.eq_ignore_ascii_case("chunked") {
                 return Err(HttpReadError::BadRequest);
             }
+            is_chunked = true;
         } else if matches!(key.as_str(), "host" | "origin" | "sec-fetch-site" | "content-type") {
             if key != "content-type" && headers.contains_key(&key) {
                 return Err(HttpReadError::BadRequest);
@@ -1265,7 +1290,11 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
 
     let body = if is_chunked {
         let mut buf = Vec::new();
+        let mut chunk_count = 0usize;
         loop {
+            if Instant::now() > deadline {
+                return Err(HttpReadError::RequestTimeout);
+            }
             let Some(size_line) = read_bounded_line(&mut reader, 128)? else {
                 return Err(HttpReadError::BadRequest);
             };
@@ -1279,6 +1308,10 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
             let size = usize::from_str_radix(size_hex, 16).map_err(|_| HttpReadError::BadRequest)?;
             if size == 0 {
                 break;
+            }
+            chunk_count += 1;
+            if chunk_count > MAX_CHUNKS {
+                return Err(HttpReadError::PayloadTooLarge);
             }
             if size > MAX_BODY_BYTES || buf.len().saturating_add(size) > MAX_BODY_BYTES {
                 return Err(HttpReadError::PayloadTooLarge);
@@ -1295,13 +1328,16 @@ fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, HttpReadError> {
                 return Err(HttpReadError::BadRequest);
             }
         }
-        String::from_utf8_lossy(&buf).to_string()
+        String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)?
     } else if let Some(cl) = content_length.filter(|&n| n > 0) {
         let mut buf = vec![0u8; cl];
         reader
             .read_exact(&mut buf)
             .map_err(|_| HttpReadError::BadRequest)?;
-        String::from_utf8_lossy(&buf).to_string()
+        if Instant::now() > deadline {
+            return Err(HttpReadError::RequestTimeout);
+        }
+        String::from_utf8(buf).map_err(|_| HttpReadError::BadRequest)?
     } else {
         String::new()
     };
@@ -1686,6 +1722,26 @@ mod tests {
         assert!(srv.worker_security_headers().contains("https://huggingface.co"));
         assert!(srv.worker_security_headers().contains("X-Frame-Options: DENY"));
         assert!(srv.worker_security_headers().contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(srv.worker_security_headers().contains("Permissions-Policy:"));
+
+        // Pass-5 HTTP smuggling & strict optional JSON checks.
+        let dup_te = b"POST /api/source HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(read_http_request(&dup_te[..]).is_err(), "duplicate Transfer-Encoding must fail");
+        let stacked_te = b"POST /api/source HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+        assert!(read_http_request(&stacked_te[..]).is_err(), "stacked Transfer-Encoding must fail");
+        let bad_utf8 = b"POST /api/source HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\n\r\n\xff\xfe";
+        assert!(read_http_request(&bad_utf8[..]).is_err(), "non-UTF-8 request body must fail");
+
+        assert!(!is_loopback_listen_addr("192.168.1.50:8080"));
+        assert!(is_loopback_listen_addr("127.0.0.1:8080"));
+        assert!(is_loopback_listen_addr("[::1]:8080"));
+
+        let (code, _, _) = srv.route_request(&mk_req("POST", "/api/calibration/baseline", "{bad"), "127.0.0.1");
+        assert_eq!(code, 400, "malformed JSON on /api/calibration/baseline must return 400");
+        let (code, _, _) = srv.route_request(&mk_req("POST", "/api/calibration/baseline", ""), "127.0.0.1");
+        assert_eq!(code, 200, "empty body on /api/calibration/baseline must use defaults");
+        let (code, _, _) = srv.route_request(&mk_req("POST", "/api/recordings/start", "{bad"), "127.0.0.1");
+        assert_eq!(code, 400, "malformed JSON on /api/recordings/start must return 400");
 
         // Unsupported browser_model rejected with 400.
         let (code, _, _) = srv.route_request(

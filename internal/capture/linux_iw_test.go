@@ -242,6 +242,9 @@ func TestLinuxWiFiOnlyRejectsEthernet(t *testing.T) {
 
 func TestResolveTrustedBinaryRejectsWorldWritable(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	good := filepath.Join(dir, "good-tool")
 	if err := os.WriteFile(good, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -260,6 +263,20 @@ func TestResolveTrustedBinaryRejectsWorldWritable(t *testing.T) {
 	if err := os.WriteFile(badNoExec, []byte("plain"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	wwDir := filepath.Join(dir, "writable-parent")
+	if err := os.MkdirAll(wwDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wwDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	badParentBin := filepath.Join(wwDir, "tool")
+	if err := os.WriteFile(badParentBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badParentBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	if !IsTrustedExecutablePath(good) {
 		t.Fatalf("expected %s to be trusted", good)
@@ -269,6 +286,9 @@ func TestResolveTrustedBinaryRejectsWorldWritable(t *testing.T) {
 	}
 	if IsTrustedExecutablePath(badNoExec) {
 		t.Fatalf("non-executable file must be rejected")
+	}
+	if IsTrustedExecutablePath(badParentBin) {
+		t.Fatalf("binary inside world-writable parent directory must be rejected")
 	}
 	if IsTrustedExecutablePath("relative/iw") {
 		t.Fatalf("relative path must be rejected")

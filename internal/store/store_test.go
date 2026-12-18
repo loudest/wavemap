@@ -65,5 +65,27 @@ func TestStoreAtomicPermissionsAndSymlinkProtection(t *testing.T) {
 		if _, err := st.LoadFloorplan(); err == nil {
 			t.Fatalf("LoadFloorplan must reject symlinks")
 		}
+
+		// Symlink inside recordings/ must be omitted from ListRecordings and rejected by LoadRecording.
+		recLink := filepath.Join(dir, "recordings", "evil-link.jsonl")
+		if err := os.Symlink(decoy, recLink); err != nil {
+			t.Fatal(err)
+		}
+		listed, err := st.ListRecordings()
+		if err != nil {
+			t.Fatalf("ListRecordings failed: %v", err)
+		}
+		for _, r := range listed {
+			if r.Name == "evil-link.jsonl" {
+				t.Fatalf("ListRecordings must omit symlinks")
+			}
+		}
+		if _, err := st.LoadRecording("evil-link.jsonl"); err == nil {
+			t.Fatalf("LoadRecording must reject symlinks")
+		}
+	}
+
+	if fp.Calibration.WallInference.Mode != "edge" {
+		t.Fatalf("PresetFloorplan must initialize WallInference default mode=edge, got %q", fp.Calibration.WallInference.Mode)
 	}
 }

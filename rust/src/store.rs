@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,8 +29,112 @@ impl RecordingInfo {
 
 const MAX_FLOORPLAN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RECORDING_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_RECORDING_LINE_BYTES: usize = 256 * 1024;
 const MAX_REPLAY_FRAMES: usize = 20_000;
+const MAX_LIST_RECORDINGS: usize = 256;
 const MAX_RECORDING_PREFIX_LEN: usize = 48;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_O_NOFOLLOW: i32 = 0x0001_0000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0002_0000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux"
+))]
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(UNIX_O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux"
+)))]
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    File::open(path)
+}
+
+/// Reads one newline-delimited line without allocating beyond `max_len` bytes.
+/// Returns `Ok(None)` at EOF, `Ok(Some(None))` when a line exceeds `max_len` (discarded cleanly),
+/// and `Ok(Some(Some(line)))` for a valid bounded UTF-8 line.
+fn read_bounded_jsonl_line<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<Option<String>>> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !exceeded {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len() + nl > max_len {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = available.len();
+        if !exceeded {
+            if buf.len() + len > max_len {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+    if exceeded {
+        return Ok(Some(None));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8(buf).ok()))
+}
 
 #[cfg(unix)]
 fn create_exclusive_private_file(path: &Path) -> std::io::Result<File> {
@@ -111,19 +215,27 @@ impl Store {
 
     pub fn load_floorplan(&self) -> Result<Floorplan, String> {
         let path = self.floorplan_path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
+        let file = match open_regular_file_nofollow(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let fp = preset_floorplan("room");
                 let _ = self.save_floorplan(&fp);
                 return Ok(fp);
             }
-            Err(e) => return Err(e.to_string()),
+            Err(_) => return Err("invalid floorplan file".to_string()),
         };
+        let meta = file.metadata().map_err(|_| "invalid floorplan file".to_string())?;
         if !meta.file_type().is_file() || meta.len() > MAX_FLOORPLAN_BYTES {
             return Err("invalid floorplan file".to_string());
         }
-        let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut raw_bytes = Vec::new();
+        file.take(MAX_FLOORPLAN_BYTES + 1)
+            .read_to_end(&mut raw_bytes)
+            .map_err(|e| e.to_string())?;
+        if raw_bytes.len() as u64 > MAX_FLOORPLAN_BYTES {
+            return Err("invalid floorplan file".to_string());
+        }
+        let raw = String::from_utf8(raw_bytes).unwrap_or_default();
         let parsed = json::parse(&raw)
             .ok()
             .and_then(|j| Floorplan::from_json(&j))
@@ -255,26 +367,30 @@ impl Store {
         };
         let mut out = Vec::new();
         for entry in entries.flatten() {
+            if out.len() >= MAX_LIST_RECORDINGS {
+                break;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".jsonl") {
+            if !is_safe_recording_filename(&name) {
                 continue;
             }
-            if let Ok(meta) = entry.metadata() {
-                if !meta.is_file() {
-                    continue;
-                }
-                let mod_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                out.push(RecordingInfo {
-                    name,
-                    size_bytes: meta.len(),
-                    mod_time_ms: mod_ms,
-                });
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.len() > MAX_RECORDING_BYTES {
+                continue;
             }
+            let mod_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push(RecordingInfo {
+                name,
+                size_bytes: meta.len(),
+                mod_time_ms: mod_ms,
+            });
         }
         out.sort_by(|a, b| b.mod_time_ms.cmp(&a.mod_time_ms));
         out
@@ -285,24 +401,25 @@ impl Store {
             return Err("invalid recording name".to_string());
         }
         let path = self.record_dir.join(name);
-        let meta = fs::symlink_metadata(&path).map_err(|_| "recording not found".to_string())?;
+        let file = open_regular_file_nofollow(&path).map_err(|_| "recording not found".to_string())?;
+        let meta = file.metadata().map_err(|_| "invalid recording file".to_string())?;
         if !meta.file_type().is_file() || meta.len() > MAX_RECORDING_BYTES {
             return Err("invalid recording file".to_string());
         }
-        let file = File::open(&path).map_err(|_| "recording not found".to_string())?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file.take(MAX_RECORDING_BYTES));
         let mut frames = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
-            if frames.len() >= MAX_REPLAY_FRAMES {
-                break;
-            }
-            if line.len() > 256 * 1024 {
-                continue;
-            }
-            if let Ok(j) = json::parse(&line) {
-                if let Some(fr) = SignalFrame::from_json(&j) {
-                    frames.push(fr);
+        while frames.len() < MAX_REPLAY_FRAMES {
+            match read_bounded_jsonl_line(&mut reader, MAX_RECORDING_LINE_BYTES) {
+                Ok(None) => break,
+                Ok(Some(None)) => continue,
+                Ok(Some(Some(line))) => {
+                    if let Ok(j) = json::parse(&line) {
+                        if let Some(fr) = SignalFrame::from_json(&j) {
+                            frames.push(fr);
+                        }
+                    }
                 }
+                Err(_) => break,
             }
         }
         Ok(frames)
@@ -472,6 +589,31 @@ mod tests {
                 st.load_floorplan().is_err(),
                 "load_floorplan must reject symlinks"
             );
+            // Symlink inside recordings/ must be ignored by list_recordings and rejected by load_recording.
+            let rec_decoy = dir.join("recordings").join("evil-link.jsonl");
+            symlink(&target, &rec_decoy).unwrap();
+            let listed = st.list_recordings();
+            assert!(
+                listed.iter().all(|r| r.name != "evil-link.jsonl"),
+                "list_recordings must ignore symlinks"
+            );
+            assert!(
+                st.load_recording("evil-link.jsonl").is_err(),
+                "load_recording must reject symlinks"
+            );
+
+            // Oversized (>256 KiB) JSONL line is safely skipped without unbounded allocation.
+            let big_name = "oversized-line.jsonl";
+            let big_path = dir.join("recordings").join(big_name);
+            let mut content = "x".repeat(MAX_RECORDING_LINE_BYTES + 4096);
+            content.push('\n');
+            content.push_str(
+                r#"{"timestamp_ms":1000,"source_mode":"simulator","interface":"sim0","samples":[]}"#,
+            );
+            content.push('\n');
+            fs::write(&big_path, content).unwrap();
+            let loaded_frames = st.load_recording(big_name).expect("bounded load");
+            assert_eq!(loaded_frames.len(), 1);
         }
 
         let _ = fs::remove_dir_all(&dir);

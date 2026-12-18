@@ -32,6 +32,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+RestrictRealtime=true
 LockPersonality=true
 RestrictNamespaces=true
 MemoryDenyWriteExecute=true

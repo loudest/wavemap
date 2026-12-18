@@ -115,6 +115,9 @@ func ParseProcWireless(raw string, filterIface string, sourceNode string) []mode
 	var samples []model.SignalSample
 
 	for i, line := range lines {
+		if len(samples) >= 64 {
+			break
+		}
 		// First two lines are table headers.
 		if i < 2 {
 			continue
@@ -123,7 +126,7 @@ func ParseProcWireless(raw string, filterIface string, sourceNode string) []mode
 		if colonIdx < 0 {
 			continue
 		}
-		iface := strings.TrimSpace(line[:colonIdx])
+		iface := SanitizeUntrustedText(line[:colonIdx], 32)
 		if iface == "" {
 			continue
 		}

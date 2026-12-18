@@ -2860,6 +2860,11 @@
   }
 
   function terminateLLMWorker() {
+    if (typeof state.llmAbort === "function") {
+      const abortFn = state.llmAbort;
+      state.llmAbort = null;
+      abortFn(new Error("Browser LLM worker unloaded."));
+    }
     if (state.llmWorker) {
       try {
         state.llmWorker.postMessage({ type: "unload" });
@@ -2940,9 +2945,19 @@
       const worker = ensureLLMWorker();
 
       const workerResult = await new Promise((resolve, reject) => {
+        let timer = null;
+        const resetTimeout = () => {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            cleanup();
+            terminateLLMWorker();
+            reject(new Error("Browser LLM worker timed out after 180s"));
+          }, 180000);
+        };
         const onMessage = (ev) => {
           const msg = ev.data || {};
           if (msg.type === "progress") {
+            resetTimeout();
             const pct = Math.max(5, Math.min(98, Math.round((msg.progress || 0) * 100)));
             if (el.browserLlmProgressBar) el.browserLlmProgressBar.style.width = `${pct}%`;
             if (el.browserLlmStatus) el.browserLlmStatus.textContent = msg.text || "Loading 3B model...";
@@ -2959,9 +2974,22 @@
           reject(new Error(err?.message || "Browser LLM worker failed"));
         };
         const cleanup = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (state.llmAbort === onAbort) {
+            state.llmAbort = null;
+          }
           worker.removeEventListener("message", onMessage);
           worker.removeEventListener("error", onError);
         };
+        const onAbort = (err) => {
+          cleanup();
+          reject(err);
+        };
+        state.llmAbort = onAbort;
+        resetTimeout();
         worker.addEventListener("message", onMessage);
         worker.addEventListener("error", onError);
         worker.postMessage({
