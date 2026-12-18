@@ -31,8 +31,8 @@ Deploy WaveMap as a hardened, non-root Linux systemd service preferring the nati
    ssh -L 8080:127.0.0.1:8080 user@ubuntu-host
    ```
    Then open `http://127.0.0.1:8080` on your workstation. If you explicitly need LAN access on a trusted network, place an authenticated TLS reverse proxy in front of `127.0.0.1:8080` (or override `ExecStart` in a systemd drop-in only on an isolated private LAN).
-5. Optional multi-node UDP CSI ingest:
-   - Send JSON RSSI/CSI frames to UDP `127.0.0.1:5500` (or `POST /api/ingest`).
+5. Optional multi-node UDP CSI ingest (implemented in both backends, disabled in the web UI by default):
+   - Launch with `--mode udp_csi --udp-addr 127.0.0.1:5500` (or send directly to `POST /api/ingest`) to accept JSON RSSI/CSI frames.
    - Test with the built-in generator:
      ```bash
      /usr/local/bin/wavemap emit-udp --target 127.0.0.1:5500 --node node-west --bssid aa:bb:cc:11:22:01 --duration 15

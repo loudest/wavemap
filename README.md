@@ -56,7 +56,7 @@ Both backends embed the exact same zero-build HTML5/Canvas/SSE frontend (`intern
   1. **MacOS CoreWLAN / AirPort Scanner (`macos_wifi`)**: Automatically selected on MacOS. Polls connected AP RSSI, noise, band (2.4 / 5 / 6 GHz), and active Wi-Fi generation (Wi-Fi 1 through Wi-Fi 8) at ~4 Hz while running non-blocking background CoreWLAN / `system_profiler` AP scans (zero Swift, handling MacOS 14+/27+ privacy redaction with persistent band-isolated AP matching).
   2. **Linux `iw` / `nmcli` Scanner (`linux_iw`)**: Automatically selected on Linux when a verified Wi-Fi NIC is detected under `/sys/class/net`, combining non-blocking background BSS scans (`iw dev <iface> scan` / `scan dump`, with `nmcli` fallback from trusted system paths only) with 4 Hz `iw dev <iface> link` polling supporting legacy Wi-Fi 1-3 (802.11b/a/g), Wi-Fi 4/5/6/6E, and Wi-Fi 7/8 (802.11be/bn UHR) MLO multi-link associations.
   3. **Linux `/proc/net/wireless` Poller (`linux_proc`)**: Zero-subprocess kernel reader polling active Wi-Fi link signal and noise levels at ~8-10 Hz.
-  4. **UDP CSI & Multi-Node Sensor Ingest (`udp_csi` + `POST /api/ingest`)**: Receives JSON packets with RSSI and OFDM Channel State Information (CSI) subcarrier amplitude arrays from distributed Linux/MacOS hosts, Raspberry Pis, or ESP32-CSI / Nexmon / PicoScenes nodes.
+  4. **UDP CSI & Multi-Node Sensor Ingest (`udp_csi` + `POST /api/ingest`)** *(disabled in UI by default, implemented in backend)*: Implemented in both Rust and Go backends to receive JSON packets with RSSI and OFDM Channel State Information (CSI) subcarrier amplitude arrays from distributed Linux/MacOS hosts, Raspberry Pis, or ESP32-CSI / Nexmon / PicoScenes nodes. It is disabled and hidden in the Settings UI by default (`UDP_CSI_UI_ENABLED = false` in `internal/server/web/app.js`), and can be used via CLI (`--mode udp_csi --udp-addr 127.0.0.1:5500`) or `POST /api/ingest`.
   5. **Physics-Based Multi-Wall RF Simulator (`simulator`)**: Models Log-Distance Path Loss, Keenan-Motley wall attenuation (drywall, glass, wood, concrete), Fresnel-zone human-body shadowing, and 52-subcarrier OFDM CSI synthesis across 2.4 GHz and 5 GHz for testing and calibration on any machine.
 
 ## Security & Hardening
@@ -122,9 +122,11 @@ sudo setcap cap_net_admin,cap_net_raw+eip ./dist/wavemap
 ./dist/wavemap --listen 127.0.0.1:8080 --mode linux_iw --iface wlan0
 ```
 
-## UDP CSI / Multi-Node Telemetry Protocol
+## UDP CSI & Multi-Node Sensor Ingest (Disabled in UI, Implemented in Backend)
 
-Send JSON packets over UDP to `127.0.0.1:5500` (or `POST /api/ingest`) from any Linux node or ESP32-CSI bridge:
+UDP CSI & Multi-Node Sensor Ingest is implemented in both the Rust and Go backends (UDP listener, `POST /api/ingest`, CSI subcarrier processing, and the `emit-udp` test emitter), but is disabled and hidden in the web UI by default (`UDP_CSI_UI_ENABLED = false` in `internal/server/web/app.js`).
+
+When enabled via CLI (`--mode udp_csi --udp-addr 127.0.0.1:5500`) or `POST /api/ingest`, send JSON packets from any Linux/MacOS node or ESP32-CSI bridge:
 
 ```json
 {
@@ -139,7 +141,7 @@ Send JSON packets over UDP to `127.0.0.1:5500` (or `POST /api/ingest`) from any 
 
 Batch format is also supported using a `"samples": [...]` array.
 
-To test UDP CSI ingestion locally, switch Settings to **UDP CSI / Multi-Node Ingest** and run the built-in test emitter:
+To test UDP CSI ingestion locally, launch WaveMap with `--mode udp_csi --udp-addr 127.0.0.1:5500` and run the built-in test emitter:
 
 ```bash
 ./dist/wavemap emit-udp --target 127.0.0.1:5500 --node node-west --bssid aa:bb:cc:11:22:01 --duration 30
