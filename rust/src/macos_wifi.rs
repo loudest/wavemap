@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
+#[cfg(target_os = "macos")]
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 const MACOS_IFACE_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_REDACTED_SLOTS_PER_BUCKET: usize = 64;
 const MAX_REDACTED_TOTAL_SLOTS: usize = 512;
@@ -13,9 +18,13 @@ const MAX_REDACTED_PAIRS: usize = 4096;
 #[cfg(target_os = "macos")]
 static MACOS_IFACE_CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
 
-use crate::capture::{SourceHealth, is_valid_interface_name, sanitize_untrusted_text};
+#[cfg(any(target_os = "macos", test))]
+use crate::capture::is_valid_interface_name;
+use crate::capture::{SourceHealth, sanitize_untrusted_text};
 use crate::json;
-use crate::model::{SignalFrame, SignalSample, SourceMode, now_ms};
+#[cfg(target_os = "macos")]
+use crate::model::SourceMode;
+use crate::model::{SignalFrame, SignalSample, now_ms};
 use crate::rfmath::rssi_to_quality;
 
 /// Converts Wi-Fi channel number and band hint ("2.4GHz", "5GHz", "6GHz") to MHz.
@@ -111,10 +120,8 @@ pub fn parse_phy_mode_str(raw: &str, band: &str) -> String {
 
 /// Reads the user's preferred/saved Wi-Fi SSIDs on MacOS via `networksetup -listpreferredwirelessnetworks`.
 /// Ordered most-recently-joined first by MacOS.
+#[cfg(target_os = "macos")]
 pub fn list_macos_preferred_ssids(iface: &str) -> Vec<String> {
-    if !cfg!(target_os = "macos") {
-        return Vec::new();
-    }
     let resolved = if iface.is_empty() || iface.eq_ignore_ascii_case("auto") {
         match detect_macos_wireless_interfaces().into_iter().next() {
             Some(d) => d,
@@ -138,6 +145,7 @@ pub fn list_macos_preferred_ssids(iface: &str) -> Vec<String> {
     parse_preferred_ssids(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_preferred_ssids(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
@@ -160,10 +168,8 @@ pub fn parse_preferred_ssids(raw: &str) -> Vec<String> {
 }
 
 /// Checks `networksetup -getairportnetwork` and `ipconfig getsummary` for an unredacted active SSID.
+#[cfg(target_os = "macos")]
 pub fn detect_macos_active_ssid(iface: &str) -> Option<String> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
     let resolved = if iface.is_empty() || iface.eq_ignore_ascii_case("auto") {
         detect_macos_wireless_interfaces().into_iter().next()?
     } else if is_valid_interface_name(iface) {
@@ -207,6 +213,7 @@ pub fn detect_macos_active_ssid(iface: &str) -> Option<String> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacHardwarePort {
     pub port_name: String,
@@ -214,12 +221,14 @@ pub struct MacHardwarePort {
     pub is_wifi: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn has_ascii_word(lower: &str, word: &str) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|part| part == word)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_macos_wifi_port(port_name: &str, device: &str) -> bool {
     let dev = device.trim().to_ascii_lowercase();
     if dev.is_empty()
@@ -252,6 +261,7 @@ fn is_macos_wifi_port(port_name: &str, device: &str) -> bool {
 }
 
 /// Parses `networksetup -listallhardwareports` into structured ports distinguishing Wi-Fi from Ethernet.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_hardware_ports(raw: &str) -> Vec<MacHardwarePort> {
     let mut ports = Vec::new();
     let mut cur_port: Option<String> = None;
@@ -276,6 +286,7 @@ pub fn parse_macos_hardware_ports(raw: &str) -> Vec<MacHardwarePort> {
     ports
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn collect_macos_wifi_ifaces(corewlan_ifaces: &[String], ports: &[MacHardwarePort]) -> Vec<String> {
     let mut out = Vec::new();
     for dev in corewlan_ifaces {
@@ -300,6 +311,7 @@ fn collect_macos_wifi_ifaces(corewlan_ifaces: &[String], ports: &[MacHardwarePor
 }
 
 /// Pure testable validator ensuring a MacOS capture interface is Wi-Fi and NOT Ethernet.
+#[cfg(any(target_os = "macos", test))]
 pub fn validate_macos_wifi_interface_with(
     requested: &str,
     corewlan_ifaces: &[String],
@@ -866,7 +878,9 @@ pub fn run_macos_wifi_loop(
     };
     set_health(&health, false, &requested_display, "initializing MacOS CoreWLAN driver");
 
-    if !cfg!(target_os = "macos") {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = tx;
         set_health(
             &health,
             false,
@@ -882,20 +896,20 @@ pub fn run_macos_wifi_loop(
         return;
     }
 
-    let iface = match validate_macos_wifi_interface(&iface_in) {
-        Ok(valid) => valid,
-        Err(msg) => {
-            set_health(&health, false, &requested_display, &msg);
-            while !stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(200));
-            }
-            return;
-        }
-    };
-    set_health(&health, false, &iface, &format!("initializing MacOS Wi-Fi on {iface}"));
-
     #[cfg(target_os = "macos")]
     {
+        let iface = match validate_macos_wifi_interface(&iface_in) {
+            Ok(valid) => valid,
+            Err(msg) => {
+                set_health(&health, false, &requested_display, &msg);
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                return;
+            }
+        };
+        set_health(&health, false, &iface, &format!("initializing MacOS Wi-Fi on {iface}"));
+
         struct BgMacScanState {
             seq: u64,
             samples: Vec<SignalSample>,
